@@ -144,6 +144,28 @@ def cited_x_account(post, handle, *, lock=False):
     return accounts.first()
 
 
+def cited_company_lines(post, offering, company, excerpt):
+    """Find an existing line explicitly named by this offering under its cited Company."""
+    if not offering or not company or not excerpt or offering not in excerpt or company not in excerpt or excerpt not in (getattr(post, "text", None) or ""):
+        return set()
+    rows = Brand.objects.filter(companies__company__nickname__iexact=company, is_sentinel=False)
+    result = set()
+    for brand in rows.only("nickname", "display_name", "display_name_en", "display_name_zh_cn"):
+        for label in (brand.display_name, brand.display_name_en, brand.display_name_zh_cn):
+            if label and (offering.casefold() == label.casefold() or offering.casefold().startswith(label.casefold() + " ")):
+                result.add(brand.pk)
+    return result
+
+
+def only_official_x_handle(brand_id):
+    from core.models import BrandAccount
+
+    handles = list(BrandAccount.objects.filter(brand_id=brand_id, role_id="official", account__data_source_id="x")
+                   .exclude(account__normalized_handle__isnull=True).exclude(account__normalized_handle="")
+                   .values_list("account__normalized_handle", flat=True).distinct()[:2])
+    return handles[0] if len(handles) == 1 else None
+
+
 @transaction.atomic
 def resolve_release_publisher(*, post, finding, verified_account=None):
     """Resolve the selected P1 issuer. A verified account must come from publisher-owned evidence."""
@@ -207,6 +229,8 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
     owners, companies = official_organization_links(account) if account else ([], [])
     owner_ids = {link.brand_id for link in owners if not link.brand.is_sentinel}
     matches = set(_release_brand_candidates(name).values_list("pk", flat=True)[:2]) if name else set()
+    if name and relation == "attributed_party" and not matches and not owner_ids:
+        matches = cited_company_lines(post, finding.get("observed_name"), name, issuer.get("source_excerpt"))
     # One publisher account can officially represent several catalog lines.
     # P1 may select a specific, already verified member of that set.
     if selected in owner_ids:
@@ -238,6 +262,27 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         state and state.status in {"accepted", "registered"} and approved_name and name
         and approved_name.casefold() == name.casefold()
     ))
+    if not attested and relation == "attributed_party" and account and name and not owner_ids:
+        from core.classified_product_releases import cited_release_sentence
+        from core.models import Post
+        from core.official_company_accounts import build_evidence
+
+        excerpt = issuer.get("source_excerpt") or ""
+        if (excerpt and name.casefold() == (account.display_name or "").strip().casefold()
+                and cited_release_sentence(post.text, finding.get("observed_name"), name,
+                                           account.normalized_handle, finding.get("version")) == excerpt):
+            # Read the publisher's own website from its saved profile, independently
+            # of the reporter. Only read the
+            # bounded profile columns already available to the enrichment role.
+            profiles = Post.objects.filter(author=account, author_profile_bio__isnull=False).order_by(
+                "-fetched_at", "-pk",
+            ).values_list("pk", "author_profile_bio")[:5]
+            evidence = build_evidence(account, [{"id": pk, "profile_bio": bio} for pk, bio in profiles])
+            label = "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if c.isalnum())
+            attested = bool(label and any(
+                domain.count(".") == 1 and domain.partition(".")[0] == label
+                for domain in evidence["domains"]
+            ))
     if not known and name:
         # Discovery keywords (including transliterations), Products and
         # families locate plausible existing identities. They cannot certify

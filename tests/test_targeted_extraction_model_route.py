@@ -104,3 +104,28 @@ def test_targeted_adapter_retains_anthropic_content_block_compatibility():
         "records": [],
         "usage": {"input_tokens": 1, "output_tokens": 1},
     }
+
+
+def test_pulse_release_uses_a_bounded_records_envelope_on_one_request():
+    sent = []
+    client = DeepInfraChatCompletionsClient(
+        api_key="test-key", model=DEEPSEEK_0731_MODEL, request_profile="deepseek_0731",
+        transport=lambda request, timeout: sent.append(request) or _response(request["model"]),
+    )
+    calls = build_targeted_extraction_calls(client=client, roles=TargetedExtractionConfig().roles,
+                                            timeout_seconds=30)
+    for key in ("model-release-extraction-v2", "model_release_extraction", "event_extraction"):
+        assert calls[key]("system", "source", DEEPSEEK_0731_MODEL, 256)["records"] == []
+    assert len(sent) == 3
+    first, legacy, other = sent
+    assert "response_format" not in legacy and "response_format" not in other
+    schema = first["response_format"]["json_schema"]
+    assert schema["strict"] is True
+    root = schema["schema"]
+    assert root["required"] == ["records"] and root["additionalProperties"] is False
+    entries = root["properties"]["records"]
+    assert entries["maxItems"] == 100 and entries["type"] == "array"
+    assert set(entries["items"]["required"]) == {"source_excerpt", "model_name"}
+    # An unnamed release can be saved as a signal without guessing a Product.
+    assert set(entries["items"]["properties"]["model_name"]["type"]) == {"string", "null"}
+    assert entries["items"]["additionalProperties"] is True

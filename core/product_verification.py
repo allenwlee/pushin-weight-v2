@@ -88,7 +88,11 @@ def _walk_strings(value: Any):
 
 def _repo_from_hf_url(value: str) -> str | None:
     candidate = value.strip().rstrip(".,;:!?)]}")
-    if not candidate.startswith(("https://", "http://")):
+    # An expanded X link can spell the exact Hub page with HTTP. Extract its
+    # native identifier only. Metadata clients construct their own HTTPS URL.
+    if candidate.startswith("http://huggingface.co/"):
+        candidate = "https://" + candidate.removeprefix("http://")
+    if not candidate.startswith("https://"):
         return None
     try:
         parsed = urlparse(candidate)

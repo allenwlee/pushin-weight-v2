@@ -307,6 +307,17 @@ def resolve_saved_release_finding(*, claim_id):
 
         finding = replay_saved_publisher(finding, post)
         issuer = finding.get("issuer_evidence")
+    software_update = False
+    if (trusted_finding and finding.get("category") == "other" and finding.get("version")
+            and not finding.get("variant") and issuer and issuer.get("relation") == "attributed_party"
+            and (issuer.get("observed_name") or "").casefold() == name.casefold()):
+        from core.classified_product_releases import cited_release_sentence
+
+        passage = cited_release_sentence(
+            post.text or "", name, issuer["observed_name"], issuer.get("observed_handle"), finding["version"],
+        )
+        software_update = bool(passage and passage == issuer.get("source_excerpt"))
+        identity_is_specific = identity_is_specific or software_update
     attributed_name = (issuer.get("observed_name") if isinstance(issuer, dict) and (
         issuer.get("relation") == "attributed_party"
         or (issuer.get("relation") == "source_author" and (
@@ -315,12 +326,18 @@ def resolve_saved_release_finding(*, claim_id):
         ))
     ) else None)
     upload_source = None
+    catalog_offer = None
     if product is None and trusted_finding and identity_is_specific and not identity_conflict and dossier.current_review_id is None:
-        from core.product_availability_identity import saved_upload_source
+        from core.product_availability_identity import reported_existing_offer, saved_upload_source
 
         upload_source = saved_upload_source(post, finding, claim.pk, dossier)
         if upload_source:
             brand_id, issuer, original_claim_id = upload_source
+        else:
+            catalog_offer = reported_existing_offer(post, finding)
+            if catalog_offer:
+                known_product, issuer = catalog_offer
+                brand_id = known_product.brand_id
     if (
         product is None and trusted_finding and identity_is_specific
         and dossier.current_review_id is None and not identity_conflict and not brand_id and not attributed_name
@@ -358,18 +375,18 @@ def resolve_saved_release_finding(*, claim_id):
                 identity_conflict = True
     if (trusted_finding and product is None and not identity_conflict and identity_is_specific
             and dossier.current_review_id is None and (
-                upload_source or finding.get("novelty") in {"new_release", "historical_release"}
+                upload_source or catalog_offer or software_update or finding.get("novelty") in {"new_release", "historical_release"}
             )):
         from core.publisher_accounts import resolve_release_publisher
 
-        brand_id = (brand_id if upload_source else resolve_release_publisher(post=post, finding=finding))
+        brand_id = (brand_id if upload_source or catalog_offer else resolve_release_publisher(post=post, finding=finding))
         trusted_publisher = bool(brand_id and issuer)
     if (
         product is None
         and not identity_conflict
         and dossier.current_review_id is None
         and post
-        and (upload_source or finding.get("novelty") == "new_release"
+        and (upload_source or catalog_offer or (software_update and trusted_publisher) or finding.get("novelty") == "new_release"
              or (trusted_publisher and finding.get("novelty") == "historical_release"))
         and (trusted_publisher or (
         not trusted_finding and identity_is_specific
@@ -483,10 +500,12 @@ def resolve_saved_release_finding(*, claim_id):
             candidate_ids = resolve_preview_candidates(owner, name, candidate_ids)
             if len(candidate_ids) == 1 and (trusted_publisher or edge_ids == candidate_ids):
                 candidates = Product.objects.select_for_update().filter(pk=next(iter(candidate_ids)))
+                if catalog_offer:
+                    candidates = candidates.filter(pk=known_product.pk)
                 if upload_source:
                     candidates = candidates.filter(product_type=category_row)
                 product = candidates.first()
-            elif not candidate_ids:
+            elif not candidate_ids and not catalog_offer:
                 product, created = find_or_create_product(
                     defaults={
                         "brand_id": owner,
@@ -533,6 +552,7 @@ def resolve_saved_release_finding(*, claim_id):
                     claim_kind="release_context",
                     scope_key="pulse-self-identity-v1:" + finding["finding_key"],
                     assertion_text=("Publisher lists this model in its saved upload post" if upload_source else
+                                    "Source names the existing model and its catalogued publisher" if catalog_offer else
                                     "Classifier identified the offering's publisher" if trusted_publisher
                                     else "Official source identifies its named offering"),
                     source_excerpt=issuer["source_excerpt"],
@@ -728,6 +748,26 @@ def reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit, 
     return result
 
 
+def _release_event_candidate_ids(product, *, identity_hash=None):
+    """Start from the indexed Product claims and reviews, then inspect their events."""
+    from core.models import EventDossier, EventDossierClaim
+
+    members = EventDossierClaim.objects.filter(
+        reported_product_id=product.pk,
+        scope_key__startswith="pulse-event-member-v1:",
+        extraction_version="pulse-event-identity-v1",
+    )
+    if identity_hash:
+        members = members.filter(scope_key__endswith=":" + identity_hash)
+    reviewed = EventDossier.objects.filter(
+        current_review__review_state="confirmed",
+        current_review__product_release__product_id=product.product_key,
+    )
+    return members.order_by().values_list("event_dossier_source__event_dossier_id", flat=True).union(
+        reviewed.order_by().values_list("pk", flat=True), all=True
+    )
+
+
 def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit, max_merges, deadline, statement_ms, lock_ms):
     """Join compatible findings for one exact Product, keeping all source evidence."""
     from time import monotonic
@@ -830,11 +870,7 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
            & Q(bad_review=False))
     )
     candidates = EventDossier.objects.filter(
-        Q(sources__claims__reported_product_id=product_id,
-          sources__claims__scope_key__startswith="pulse-event-member-v1:",
-          sources__claims__scope_key__endswith=":" + wanted_hash,
-          sources__claims__extraction_version="pulse-event-identity-v1")
-        | Q(current_review__review_state="confirmed", current_review__product_release__product_id=product.product_key),
+        pk__in=_release_event_candidate_ids(product, identity_hash=wanted_hash),
         merged_into__isnull=True,
     ).annotate(
         bad_anchors=Exists(bad_anchors), has_anchor=Exists(anchors), bad_review=Exists(bad_review),
@@ -954,8 +990,6 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
     """
     from time import monotonic
 
-    from django.db.models import Q
-
     from core.models import (
         EventDossier,
         EventDossierClaim,
@@ -984,10 +1018,7 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
     product = Product.objects.only("product_key").get(pk=product_id)
     target_name = packet["finding"]["observed_name"].casefold()
     ids = list(EventDossier.objects.filter(
-        Q(sources__claims__reported_product_id=product_id,
-          sources__claims__scope_key__startswith="pulse-event-member-v1:",
-          sources__claims__extraction_version="pulse-event-identity-v1")
-        | Q(current_review__review_state="confirmed", current_review__product_release__product_id=product.product_key),
+        pk__in=_release_event_candidate_ids(product),
         merged_into__isnull=True,
     ).order_by("first_seen_at", "pk").values_list("pk", flat=True).distinct()[:candidate_limit + 1])
     if len(ids) > candidate_limit:
@@ -996,6 +1027,7 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
         return empty
     dossiers = list(EventDossier.objects.select_for_update(of=("self",)).filter(pk__in=ids).order_by("first_seen_at", "pk"))
     eligible = []
+    had_identical_retry = False
     for dossier in dossiers:
         if monotonic() >= deadline:
             raise TimeoutError("Release reconciliation time budget exceeded")
@@ -1023,9 +1055,20 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
         values = []
         if review_detail:
             values.append(tuple((value or "").casefold() for value in (review_detail.version_label, review_detail.variant)))
-        for anchor in anchors:
+        qualified_packets = {}
+        repeated = False
+        for anchor in sorted(anchors, key=lambda row: (row.recorded_at, row.pk), reverse=True):
             saved = _read_pulse_packet(anchor)
             finding = saved["finding"]
+            identity = (anchor.event_dossier_source_id, anchor.scope_key, saved["content_fingerprint"],
+                        saved["extraction_version"])
+            if (not dossier.current_review_id and qualified_packets.get(identity) == finding
+                    and not any(c.source_archive_id == anchor.source_archive_id and c.reported_product_id
+                                for c in claims)):
+                # The same unchanged answer was unresolved before its later exact
+                # Product binding. Keep the archive and all historical decisions.
+                repeated = True
+                continue
             if (finding.get("novelty") == "unresolved"
                     or (finding.get("observed_name") or "").casefold() != target_name
                     or _resolved_anchor_product(anchor, dossier, packet=saved) != product_id):
@@ -1036,18 +1079,22 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
                        and c.event_dossier_source_id == anchor.event_dossier_source_id
                        and c.extraction_version == "pulse-event-identity-v1" for c in claims):
                 break
+            qualified_packets[identity] = finding
             values.append(tuple((finding.get(field) or "").casefold() for field in ("version", "variant")))
         else:
             sources = list(dossier.sources.all()[:candidate_limit + 1])
             if len(sources) > candidate_limit:
                 return empty
             eligible.append((dossier, sources, values))
+            had_identical_retry |= repeated
     if len(eligible) < 2 or not any(item[0].pk == current.pk for item in eligible):
         return empty
     versions = [value for _, _, values in eligible for value in values]
     if any(len({value[i] for value in versions if value[i]}) > 1 for i in (0, 1)):
         return empty
-    if not any(any(value[i] for value in versions) and any(not value[i] for value in versions) for i in (0, 1)):
+    if not had_identical_retry and not any(
+        any(value[i] for value in versions) and any(not value[i] for value in versions) for i in (0, 1)
+    ):
         return empty
     reviewed = [item for item in eligible if item[0].current_review_id]
     consolidated = [item for item in eligible if len(item[1]) > 1]
@@ -1055,7 +1102,8 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
         return empty
     target = reviewed[0] if reviewed else consolidated[0] if consolidated else eligible[0]
     merged = []
-    for dossier, sources, _ in eligible:
+    # With a single merge slot, attach this report before draining older duplicates.
+    for dossier, sources, _ in sorted(eligible, key=lambda item: item[0].pk != current.pk):
         if dossier.pk == target[0].pk:
             continue
         if len(merged) >= max_merges:

@@ -34,6 +34,20 @@ class ReleaseIdentityBusy(ValueError):
     """Another detector is reconciling the same native release."""
 
 
+def retain_github_lead(source, repository, url, *, enqueue):
+    """Keep a cited repository for lookup without assigning ownership."""
+    from core.product_release_acquisition import queue_after_commit
+
+    lead = add_claim(
+        source.pk, claim_kind="release_context",
+        scope_key="github_repo_lead:" + _digest(repository.casefold()),
+        assertion_text=f"Source references GitHub repository {repository}; its role is unresolved",
+        source_excerpt=url, source_locator=url, extraction_version=METHOD,
+    )
+    if enqueue:
+        queue_after_commit(lead.pk, provider="github")
+
+
 def canonical_dossier(dossier_id):
     seen = set()
     while dossier_id not in seen:
@@ -514,17 +528,10 @@ def persist_source(source: StoredSource):
                 if reference.provider == "github" and reference.repository_type == "repository":
                     github_repos.setdefault(reference.native_identifier.casefold(), reference)
             for reference in sorted(github_repos.values(), key=lambda item: item.native_identifier.casefold())[:3]:
-                lead = add_claim(
-                    linked.pk,
-                    claim_kind="release_context",
-                    scope_key="github_repo_lead:" + _digest(reference.native_identifier.casefold()),
-                    assertion_text=f"Source references GitHub repository {reference.native_identifier}; its role is unresolved",
-                    source_excerpt=reference.url,
-                    source_locator=reference.url,
-                    extraction_version=METHOD,
+                retain_github_lead(
+                    linked, reference.native_identifier, reference.url,
+                    enqueue=not latest or latest.outcome not in {"non_release", "scam"},
                 )
-                if not latest or latest.outcome not in {"non_release", "scam"}:
-                    queue_after_commit(lead.pk, provider="github")
             repos = {}
             for reference in candidate.references:
                 if reference.provider != "huggingface" or reference.repository_type != "model":

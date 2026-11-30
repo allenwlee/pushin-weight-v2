@@ -14,7 +14,12 @@ from core.github_metadata_client import GitHubMetadataClient
 from core.measurement_taxonomy import product_measurement_subject
 from core.product_release_acquisition import github_repository_outcome
 from core.release_chart_handoff import lock_catalog_release
-from core.release_provider_identity import bind_release_publisher, release_product_query
+from core.release_provider_identity import (
+    bind_release_publisher,
+    release_product_query,
+    reported_product_repo,
+    verified_hf_card_github_link,
+)
 
 GITHUB_SOURCE_VERSION = "pulse-github-source-v1"
 _GITHUB_URL = re.compile(
@@ -100,7 +105,7 @@ def discover_github_release(release, *, budget):
     }:
         return False
     proofs = _claims(release, product)
-    if not proofs or len(proofs) == 8:
+    if len(proofs) == 8:
         return False
     profiles, repos = {}, {}
     for scope, url, locator in proofs:
@@ -112,6 +117,12 @@ def discover_github_release(release, *, budget):
             profiles[login.casefold()] = (login, locator)
         elif name and scope == "github-repository:" + f"{login}/{name}".casefold():
             repos[f"{login}/{name}".casefold()] = (url, locator)
+    reported = None
+    if not repos:
+        reported = reported_product_repo(release, product, "github")
+        if reported:
+            url = "https://github.com/" + reported
+            repos[reported.casefold()] = (url, url)
     if len(profiles) > 1:
         return False
     profile, locator = next(iter(profiles.values()), (None, None))
@@ -171,7 +182,9 @@ def discover_github_release(release, *, budget):
                         account__normalized_handle=twitter.lstrip("@").casefold(),
                     ).exists()
                 ):
-                    return False
+                    locator = verified_hf_card_github_link(product, full_name, budget)
+                    if not locator:
+                        return False
         if full_name and budget.remaining:
             response = client.repository(full_name)
             candidate = response.payload
@@ -186,10 +199,14 @@ def discover_github_release(release, *, budget):
                 native_repo = candidate
     except (ValueError, httpx.HTTPError):
         # An independently verified profile can survive temporary repo unavailability.
-        if not verified:
+        if not verified or not profile and not accounts:
             return False
+    if reported and not native_repo and not profile:
+        return False
     with transaction.atomic():
         lock_catalog_release(release)
+        if reported and reported_product_repo(release, product, "github") != reported:
+            return False
         if _claims(release, product) != proofs:
             return False
         register_github_source()

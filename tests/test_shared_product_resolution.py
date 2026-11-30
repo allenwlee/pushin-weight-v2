@@ -503,6 +503,49 @@ def test_missing_version_evidence_merges_same_product_event(anchor_index):
     assert EventDossier.objects.filter(merged_into__isnull=True).count() == 1
 
 
+@pytest.mark.parametrize("changed_prior, should_merge", [(False, True), (True, False)])
+def test_exact_unlinked_retry_preceding_a_qualified_version(changed_prior, should_merge):
+    from core.models import Account, Brand, BrandAccount, EventDossier, Post, Role
+    from core.product_identity import (
+        reconcile_product_release_events,
+        resolve_saved_release_finding,
+    )
+    from core.product_release_dossiers import persist_classified_release_findings
+    from tests.test_pulse_finding_persistence import finding
+
+    role, _ = Role.objects.get_or_create(key="official")
+    brand = Brand.objects.create(nickname="historical-retry")
+    account = Account.objects.create(author_id="123456799", handle="publisher")
+    BrandAccount.objects.create(brand=brand, account=account, role=role)
+    for index, version in enumerate((None, "A")):
+        post = Post.objects.create(
+            tweet_id=f"exact-retry-{index}", author=account, text="We released Model A"
+        )
+        item = finding(key=str(index + 1) * 64)
+        item["version"] = version
+        item["issuer_evidence"] = {
+            "relation": "source_author", "source_locator": None,
+            "source_excerpt": post.text, "observed_name": None,
+        }
+        source = {
+            "source": {"kind": "post", "id": post.pk},
+            "content_fingerprint": "c" * 64,
+            "extraction_version": "test",
+        }
+        if index:
+            prior = {**item, "category": "agent"} if changed_prior else item
+            persist_classified_release_findings(**source, revision_id="a" * 64, findings=[prior])
+        saved = persist_classified_release_findings(**source, revision_id="b" * 64, findings=[item])
+        resolved = resolve_saved_release_finding(claim_id=saved["findings"][0]["anchor_claim_id"])
+    result = reconcile_product_release_events(
+        claim_id=resolved["anchor_claim_id"], candidate_limit=10, claim_limit=50,
+        max_merges=1, max_seconds=5.0,
+    )
+    assert bool(result["merged_ids"]) == should_merge
+    assert EventDossier.objects.filter(merged_into__isnull=True).count() == (1 if should_merge else 2)
+
+
+
 @pytest.mark.parametrize("rejected_index", [0, 1])
 def test_rejected_dossier_is_never_merged_or_used_as_target(rejected_index):
     from core.models import Account, Brand, BrandAccount, EventDossier, Post, Role
@@ -1253,3 +1296,32 @@ def test_single_model_gets_a_provisional_family_name(name, expected):
     with transaction.atomic():
         group_id = _ensure_model_family(product, {'observed_name': name}, SimpleNamespace(pk=uuid4()))
     assert ProductGroup.objects.get(pk=group_id).name == expected
+
+
+def test_one_merge_budget_attaches_incoming_report_to_original_first():
+    from core.models import Brand, EventDossier, Post, PostBrandProduct
+    from core.product_identity import reconcile_product_release_events, resolve_saved_release_finding
+    from core.product_release_dossiers import persist_classified_release_findings
+    from tests.test_pulse_finding_persistence import finding
+
+    brand = Brand.objects.create(nickname="version-lab")
+    product = Product.objects.create(brand=brand, display_name="Model A")
+    dossiers = []
+    for index in range(3):
+        post = Post.objects.create(tweet_id=f"ordered-version-{index}", text="We released Model A")
+        item = {**finding(key=str(index + 1) * 64), "version": None if index == 0 else "A"}
+        args = dict(source={"kind": "post", "id": post.pk}, content_fingerprint="c" * 64, extraction_version="test")
+        if index:
+            # Older unqualified copy should not stop the current exact binding.
+            persist_classified_release_findings(**args, revision_id="a" * 64, findings=[item])
+        saved = persist_classified_release_findings(**args, revision_id="b" * 64, findings=[item])
+        anchor = saved["findings"][0]
+        dossiers.append(anchor["dossier_id"])
+        PostBrandProduct.objects.create(post=post, brand=brand, product=product, observed_name="Model A",
+                                        source_evidence={"source": "reviewed"}, verification_policy_version="test")
+        assert resolve_saved_release_finding(claim_id=anchor["anchor_claim_id"])["product_id"] == product.pk
+    result = reconcile_product_release_events(claim_id=anchor["anchor_claim_id"], candidate_limit=10,
+                                              claim_limit=50, max_merges=1, max_seconds=5)
+    assert result["merged_ids"] == [dossiers[2]]
+    assert str(EventDossier.objects.get(pk=dossiers[2]).merged_into_id) == dossiers[0]
+    assert EventDossier.objects.get(pk=dossiers[1]).merged_into_id is None

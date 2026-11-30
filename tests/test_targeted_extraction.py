@@ -2098,3 +2098,41 @@ def test_targeted_capacity_refusal_records_no_provider_attempt(monkeypatch):
     pending = TargetedExtractionState.objects.get(post=post)
     assert pending.status == "pending" and pending.attempts == 0
     assert not pending.attempt_events.exists()
+
+
+@pytest.mark.parametrize("bad, code", [
+    ({"records": [], "untrusted provider text": True}, "release_response_extra_fields"),
+    ({"missing_field": 1}, "release_response_missing_records"),
+    ({"records": {"title": "a model"}}, "release_response_records_type"),
+    ({"records": [None]}, "release_response_record_type"),
+    ([], "release_response_type"),
+    ({"records": [{}] * 101}, "release_response_too_many_records"),
+])
+def test_invalid_release_response_records_only_bounded_reason(monkeypatch, bad, code):
+    from core import classified_product_releases
+
+    post = _post("invalid-release-response", text="Qwen released Qwen4.", brand_ids=("qwen",))
+    monkeypatch.setattr(classified_product_releases, "classifier_owns_release_extraction", lambda _: True)
+    monkeypatch.setattr(classified_product_releases, "selected_release_revision", lambda _: None)
+    result = run_targeted_extractions(
+        post=post, post_types={"releases_updates"}, config=_config(), max_calls=1,
+        calls={"model_release_extraction": lambda *_: bad},
+        release_persist=lambda *_: pytest.fail("invalid release reached the writer"),
+    )
+    assert result.failed_roles == ("model_release_extraction",)
+    assert TargetedExtractionAttempt.objects.get().error_code == code
+    assert TargetedExtractionState.objects.get(post=post).last_error_code == code
+
+
+def test_pulse_writer_dispatches_the_v2_release_contract():
+    post = _post("minimax-wrapper", text="Introducing MiniMax H3-Image.")
+    row = {"model_name": "MiniMax H3-Image", "source_excerpt": post.text}
+    saved = []
+    outcome = run_targeted_extractions(
+        post=post, post_types={"releases_updates"}, config=_config(), max_calls=1,
+        calls={"model_release_extraction": lambda *_: pytest.fail("legacy release request"),
+               "model-release-extraction-v2": lambda *_: {"records": [row]}},
+        release_persist=lambda _, records, version: saved.append((records, version)) or (1, 0, 0),
+    )
+    assert outcome.calls_made == 1 and not outcome.failed_roles
+    assert saved == [([row], "model-release-extraction-v2")]

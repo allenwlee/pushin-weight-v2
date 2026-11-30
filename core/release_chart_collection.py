@@ -524,15 +524,33 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
 
 
 def _discover_public_catalogs(release, budget, result, now):
-    from core.release_catalog_discovery import discover_release_catalogs
+    from core.product_availability_identity import record_saved_weights_availability
+    from core.release_catalog_discovery import confirm_saved_openrouter_ranking, discover_release_catalogs
     from core.release_github_identity import discover_github_release
+    from core.release_provider_identity import discover_reported_hf_model
 
+    try:
+        if record_saved_weights_availability(release, now):
+            result["weights_availability_saved"] = result.get("weights_availability_saved", 0) + 1
+    except ValueError as exc:
+        logging.getLogger(__name__).info("Weights delivery pending for %s: %s", release.dossier_id, type(exc).__name__)
+    try:
+        if budget.remaining and discover_reported_hf_model(release, budget=budget):
+            result["hf_identities_saved"] = result.get("hf_identities_saved", 0) + 1
+    except (ValueError, TimeoutError, httpx.HTTPError) as exc:
+        logging.getLogger(__name__).info("HF identity pending for %s: %s", release.dossier_id, type(exc).__name__)
     try:
         if discover_github_release(release, budget=budget):
             result["github_identities_saved"] = result.get("github_identities_saved", 0) + 1
     except (ValueError, TimeoutError, httpx.HTTPError) as exc:
         logging.getLogger(__name__).info("GitHub identity pending for %s: %s", release.dossier_id, type(exc).__name__)
     outcomes = discover_release_catalogs(release, budget, now=now)
+    if outcomes.get("openrouter") in {"existing", "mapped"}:
+        try:
+            if confirm_saved_openrouter_ranking(release, timezone.now()):
+                result["openrouter_rankings_saved"] = result.get("openrouter_rankings_saved", 0) + 1
+        except ValueError as exc:
+            logging.getLogger(__name__).info("OpenRouter ranking pending for %s: %s", release.dossier_id, type(exc).__name__)
     for source, state in outcomes.items():
         counts = result.setdefault("catalog_checks", {}).setdefault(source, {})
         counts[state] = counts.get(state, 0) + 1

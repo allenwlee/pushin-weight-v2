@@ -42,12 +42,25 @@ def _json_object(body):
     return obj
 
 
+def openrouter_catalog_pair(identifier, canonical_slug):
+    model, canonical = _native_id(identifier), _native_id(canonical_slug)
+    if not model or not canonical or model[1].casefold() != canonical[1].casefold():
+        return False
+    # Public catalog IDs can name routers or moving aliases. A dated revision of
+    # the same model is normal; a different variant behind the alias is not.
+    current, resolved = _slug_key(model[2]), _slug_key(canonical[2])
+    if re.search(r"(?:^|-)(?:latest|auto|free|fallback)(?:-|$)", current):
+        return False
+    return resolved == current or bool(
+        re.fullmatch(re.escape(current) + r"-\d{8}", resolved)
+    )
+
+
 def _router_listing(row, matches, owns):
     identifier = row.get("id")
-    model = _native_id(identifier)
-    canonical = _native_id(row.get("canonical_slug"))
-    if not model or not canonical or model[1].casefold() != canonical[1].casefold():
+    if not openrouter_catalog_pair(identifier, row.get("canonical_slug")):
         return None
+    model = _native_id(identifier)
     if not owns(model[1]):
         return None
     name = row.get("name")
@@ -57,15 +70,6 @@ def _router_listing(row, matches, owns):
     if sep and not owns(issuer):
         return None
     if not _matches_model(label if sep else name, model[2], matches):
-        return None
-    # Public catalog IDs can name routers or moving aliases. A dated revision of
-    # the same model is normal; a different variant behind the alias is not.
-    current, resolved = _slug_key(model[2]), _slug_key(canonical[2])
-    if re.search(r"(?:^|-)(?:latest|auto|free|fallback)(?:-|$)", current):
-        return None
-    if resolved != current and not re.fullmatch(
-        re.escape(current) + r"-\d{8}", resolved
-    ):
         return None
     return (
         identifier,

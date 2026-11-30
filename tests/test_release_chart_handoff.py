@@ -7,6 +7,9 @@ from core.event_dossiers import ClaimDecision, ProductReleaseInput
 from core.models import Brand, Product
 from core.release_chart_handoff import resolve_release
 from tests.test_event_dossiers import claim, dossier, review
+from tests.test_geolocation_access import (
+    serving_login,  # noqa: F401 -- production-style PostgreSQL role
+)
 
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.django_db]
 
@@ -177,3 +180,90 @@ def test_review_accepts_both_launch_and_later_access_update_without_moving_launc
     ), claims=decisions)
     assert resolve_release(event.pk).date == date(2026, 11, 12)
     assert release_page()["entries"][0]["timeline_date"] == date(2026, 11, 12)
+
+
+def _kimi_source(post_id, product, *, version=None, variant=None, update=False, subtype="new_release", second_announcement=False):
+    from core.models import Post, PostBrandProduct
+    from core.product_identity import resolve_saved_release_finding
+    from core.product_release_dossiers import persist_classified_release_findings
+    from tests.test_pulse_finding_persistence import finding
+
+    source_text = f"We released {product.display_name}"
+    if update:
+        source_text = (f"We released {product.display_name} on Nov 4." if second_announcement else
+                       f"Moonshot shipped {product.display_name}'s weights on Nov 4, as promised")
+    post = Post.objects.create(tweet_id=post_id, text=source_text)
+    PostBrandProduct.objects.create(
+        post=post, brand=product.brand, product=product, observed_name=product.display_name,
+        source_evidence={"source": "reviewed"}, verification_policy_version="test",
+    )
+    item = finding(name=product.display_name, key=("2" if update else "1") * 64)
+    item.update(brand_id=product.brand_id, version=version, variant=variant, novelty=subtype)
+    item["assertions"][0].update(
+        claim_kind="availability" if update and not second_announcement else "announcement", effective_precision="day",
+        effective_date="2026-11-04" if update else "2026-10-23",
+        assertion_text=post.text, source_excerpt=post.text,
+    )
+    anchor = persist_classified_release_findings(
+        source={"kind": "post", "id": post.pk}, revision_id="b" * 64, content_fingerprint="c" * 64,
+        extraction_version="test", findings=[item],
+    )["findings"][0]
+    assert resolve_saved_release_finding(claim_id=anchor["anchor_claim_id"])["product_key"] == str(product.product_key)
+    return anchor["dossier_id"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("subtype", ["new_release", "availability_update"])
+def test_kimi_named_version_keeps_original_chart_milestone_with_public_projections(request, subtype):
+    from unittest.mock import patch
+
+    from django.db import connections
+    from django.utils import timezone
+
+    from core.product_release_pipeline import merge_dossiers
+    from core.release_chart_handoff import resolve_catalog_release, selected_p2_product
+
+    product = Product.objects.create(brand=Brand.objects.create(nickname="kimi"), display_name="Kimi K3.1 Pro")
+    launch = _kimi_source("2113680701770068067", product)
+    before_update = timezone.now()
+    first = resolve_release(launch, cutoff=before_update)
+    weights = _kimi_source("2119405957600116873", product, version="K3.1 Pro", update=True, subtype=subtype)
+    merge_dossiers(weights, launch, actor="test", reason="Same product, later weights availability")
+
+    serving, *_ = request.getfixturevalue("serving_login")
+    assert not serving.execute(
+        "SELECT has_column_privilege(current_user, 'collection_evidence_archives', 'body', 'SELECT')"
+    ).fetchone()[0]
+    with patch.object(connections["default"], "connection", serving):
+        current = resolve_release(launch)
+        assert current.product_key == first.product_key == product.product_key
+        assert current.date == first.date == date(2026, 10, 23)
+        assert current.claim_id == first.claim_id
+        assert resolve_release(launch, cutoff=before_update) == first
+        assert resolve_catalog_release(launch).product_key == selected_p2_product(launch).product_key == product.product_key
+
+
+@pytest.mark.parametrize(("original_version", "version", "variant"), [
+    ("K3.1", "K3.1 Pro", None),
+    (None, None, "Pro"),
+])
+def test_kimi_explicit_version_or_variant_conflict_stays_pending(original_version, version, variant):
+    from core.product_release_pipeline import merge_dossiers
+
+    product = Product.objects.create(brand=Brand.objects.create(nickname="kimi"), display_name="Kimi K3.1 Pro")
+    launch = _kimi_source("2113680701770068067", product, version=original_version)
+    update = _kimi_source("2119405957600116873", product, version=version, variant=variant, update=True)
+    merge_dossiers(update, launch, actor="test", reason="Deliberately conflicting identity evidence")
+    with pytest.raises(ValueError, match="unique qualified P2"):
+        resolve_release(launch)
+
+
+def test_kimi_compatible_member_hashes_do_not_clear_conflicting_announcement_dates():
+    from core.product_release_pipeline import merge_dossiers
+
+    product = Product.objects.create(brand=Brand.objects.create(nickname="kimi"), display_name="Kimi K3.1 Pro")
+    launch = _kimi_source("2113680701770068067", product)
+    update = _kimi_source("2119405957600116873", product, version="K3.1 Pro", update=True, second_announcement=True)
+    merge_dossiers(update, launch, actor="test", reason="Same product with conflicting announcements")
+    with pytest.raises(ValueError, match="conflicting dates"):
+        resolve_release(launch)

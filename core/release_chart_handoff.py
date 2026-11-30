@@ -170,9 +170,32 @@ def _assertion_claims(finding, siblings, anchor):
         yield row
 
 
+def _compatible_p2_memberships(product, hashes, observed_names):
+    if len(hashes) == 1:
+        return True
+
+    from core.product_identity import _event_identity_hash
+
+    # The public reader cannot open archives. Prove the second stored hash
+    # against the exact projected name and the original membership hash format.
+    name = (product.display_name or "").casefold()
+    if len(hashes) != 2 or not name or len(name) > 256 or observed_names != {name}:
+        return False
+    omitted = _event_identity_hash(product, {})
+    if omitted not in hashes:
+        return False
+    explicit = next(value for value in hashes if value != omitted)
+    words = list(re.finditer(r"[^\s_-]+", name))
+    return any(
+        _event_identity_hash(product, {"version": name[first.start():last.end()]}) == explicit
+        for index, first in enumerate(words) for last in words[index:]
+    )
+
+
 def _p2_evidence(claims, cutoff):
     """Read exact Product and version membership written by P2 for each declared release."""
-    product_versions = set()
+    membership_hashes = set()
+    observed_names = set()
     identity_hashes = []
     milestones = []
     product = None
@@ -191,18 +214,22 @@ def _p2_evidence(claims, cutoff):
             raise ValueError("Exact P2 release identity is pending or conflicting")
         member = members[0]
         suffix = member.scope_key.removeprefix(prefix)
+        if product is not None and product.pk != member.reported_product_id:
+            raise ValueError("Release has no unique qualified P2 product and milestone")
         product = member.reported_product
         if not re.fullmatch(r"[0-9a-f]{64}", suffix) or anchor.reported_brand_id not in (None, product.brand_id):
             raise ValueError("Product version or owner conflicts with qualified release")
-        product_versions.add((product.product_key, suffix))
+        membership_hashes.add(suffix)
+        observed_names.add(anchor.assertion_text.casefold())
         identity_hashes.append(member.claim_hash)
-        if subtype == "availability_update":
-            continue
         if finding is not None:
             from core.product_identity import _event_identity_hash
 
             if _event_identity_hash(product, finding) != suffix:
                 raise ValueError("Product version conflicts with release archive")
+        if subtype == "availability_update":
+            continue
+        if finding is not None:
             milestones.extend(_assertion_claims(finding, siblings, anchor))
         else:
             # Both projections and assertions were written from the same validated
@@ -211,16 +238,15 @@ def _p2_evidence(claims, cutoff):
             milestones.extend(row for row in siblings if row.extraction_version == anchor.extraction_version
                               and row.scope_key.startswith(assertion_prefix)
                               and re.fullmatch(r"[0-9a-f]{64}", row.scope_key.removeprefix(assertion_prefix)))
-    if len(product_versions) == 1:
-        milestones.extend(row for row in claims if row.extraction_version == "pulse-historical-announcement-v1"
-                          and row.scope_key == f"pulse-history-v1:{product.product_key}"
-                          and row.reported_product_id == product.pk and row.reported_brand_id == product.brand_id
-                          and row.event_dossier_source.post_id is not None
-                          and row.claim_kind_reference.code in {"announcement", "source_stated_release"})
-    if not product_versions:
+    if product is None:
         return None, [], []
-    if len(product_versions) != 1:
+    if not _compatible_p2_memberships(product, membership_hashes, observed_names):
         raise ValueError("Release has no unique qualified P2 product and milestone")
+    milestones.extend(row for row in claims if row.extraction_version == "pulse-historical-announcement-v1"
+                      and row.scope_key == f"pulse-history-v1:{product.product_key}"
+                      and row.reported_product_id == product.pk and row.reported_brand_id == product.brand_id
+                      and row.event_dossier_source.post_id is not None
+                      and row.claim_kind_reference.code in {"announcement", "source_stated_release"})
     return product, milestones, sorted(identity_hashes)
 
 

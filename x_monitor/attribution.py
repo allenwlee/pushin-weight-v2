@@ -4451,6 +4451,7 @@ def classify_batch_pragmatics_full(
     feed_baseline_ids: set[str] | None = None,
     feed_catalog_mode: str = "baseline",
     tail_wait_deadline: Callable[[list[dict[str, Any]]], float | None] | None = None,
+    content_retry_ids: set[str] | None = None,
     on_result: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Classify batches with exactly two disjoint, concurrently scheduled roles.
@@ -4508,6 +4509,10 @@ def classify_batch_pragmatics_full(
         brand_ids = tweet.get("brand_ids") or []
         if not brand_ids or (registry_ids is not None and not set(brand_ids).issubset(registry_ids)):
             continue
+        if selected_0731 and content_retry_ids and str(tweet.get("tweet_id")) in content_retry_ids:
+            # Reuse the scheduled retry on its own slots. Other eligible posts still share their batch.
+            indexed_batches.append(([index], [tweet]))
+            continue
         if kept and (
             len(kept) >= _CLASSIFY_BASE_BATCH_SIZE
             or (selected_0731 and decision_count + len(brand_ids) > MAX_FIXED_DECISION_SLOTS)
@@ -4519,6 +4524,9 @@ def classify_batch_pragmatics_full(
         decision_count += len(brand_ids)
     if kept:
         indexed_batches.append((indexes, kept))
+
+    if content_retry_ids:
+        indexed_batches.sort(key=lambda group: group[0][0])
 
     if selected_0731 and feed_baseline_ids is None:
         for tweet in tweets:
@@ -4598,7 +4606,7 @@ def classify_batch_pragmatics_full(
                 and on_batch_error is not None
             ):
                 on_batch_error(
-                    batch,
+                    [tweet for tweet in batch if str(tweet.get("tweet_id") or tweet.get("id")) not in parsed],
                     ValueError(f"classification_{role}_response_invalid"),
                 )
             return batch, role, parsed

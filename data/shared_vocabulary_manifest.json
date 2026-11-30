@@ -99,9 +99,9 @@
       "provenance": "RG4 existing model choices and readers; api/weights and scoped availability from approved global plan"
     },
     "shared_release_access_channels.csv": {
-      "rows": 2,
-      "sha256": "cc3f578a3d5f2e46cc76b3d690fcddf0a5cda4fa877b1ee0baa272da7a667efa",
-      "provenance": "RG4 existing model choices and readers; api/weights and scoped availability from approved global plan"
+      "rows": 7,
+      "sha256": "b8716badf9e34b6d064464c36f50de04d5be74b027acb5be364fd0c7f4e677e8",
+      "provenance": "Release extractor channel contract (x_monitor/compressed_classifier_prompts.py CHANNEL_MEANINGS)"
     },
     "shared_release_availability_states.csv": {
       "rows": 5,
