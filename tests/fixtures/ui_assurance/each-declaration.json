@@ -1,7 +1,7 @@
 {
   "schema_version": "bridgewright.assurance.declaration/v1",
   "profile": "stateful-ui-assurance/v1",
-  "source_revision": "worktree-sha256:e6c1af05b7544be3beb3570424beed9af4eb035f48966235bb5d1018cf740707",
+  "source_revision": "worktree-sha256:9b9062fd53e9b6cb6255ecaae1599b8973f01fac9baacb6f9e044814a613d4b4",
   "fixture": {
     "path": "tests/fixtures/ui_assurance/each-fixture.json",
     "sha256": "698946a4176a66fac8972c2f97c769dc4c88ccd2a240860f8e1d12fcb9a1d4c4"
