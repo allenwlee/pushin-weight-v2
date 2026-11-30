@@ -37,7 +37,7 @@ class _ArticlePage(HTMLParser):
         self._capture = None
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+        attrs = {key: value or "" for key, value in attrs}
         classes = attrs.get("class", "").split()
         if tag == "h1" and "blog_header_title" in classes:
             self._capture = (tag, self.headings, [])
@@ -127,6 +127,7 @@ def _offering_key(value):
     return re.sub(r"[\s_-]+", "-", value.strip()).casefold()
 
 
+PUBLISHER_IS_HERE = r"\s+is here(?:[!.]?$|,\s*new with\s+\w)"
 _OPEN_SOURCE_VERB = r"(?:today,?\s+)?we\s+open[- ]source"
 
 
@@ -157,7 +158,8 @@ def _announcement_title(title, product):
     return bool(
         literal and re.match(
             rf"^(?:(?:{verbs}|{_OPEN_SOURCE_VERB})\s*[:—-]?\s+{literal}{end_of_name}"
-            rf"|{literal}\s+(?:is (?:now )?(?:available|live)|launches)\b)",
+            rf"|{literal}\s+(?:is (?:now )?(?:available|live)|launches)\b"
+            rf"|{literal}{PUBLISHER_IS_HERE})",
             title, re.IGNORECASE,
         )
     )
@@ -280,7 +282,7 @@ def _original_announcement_line(raw, handle, product):
     for index, line in enumerate(lines[:2]):
         heading = re.sub(
             r"^(?:it['’]s (?:here|official)|here (?:it is|we go))[!.]+\s+",
-            "", line.lstrip("🚀🎉 "), flags=re.IGNORECASE,
+            "", line.lstrip("🚀🎉👋 "), flags=re.IGNORECASE,
         )
         if _announcement_title(heading, product):
             return line
@@ -708,17 +710,30 @@ def _saved_originals(handle, product, report, *, github_only=False):
             | Q(author_entities__icontains="github.com/")
             | Q(author_profile_bio__icontains="github.com/")
         )
-    rows = rows.select_related("author").order_by("created_at", "pk")[:24]
-    for row in rows:
+    rows = rows.order_by("created_at", "pk")
+    originals = {row.pk: row for row in rows.select_related("author")[:24]}
+    if not github_only:
+        # A publisher may quote its original launch after many earlier posts
+        # already mentioned the product. Follow the native ID to the actual
+        # author and timestamp. The quoting account cannot vouch for a third party.
+        quotes = rows.filter(
+            is_quote=True, quoted_status_id__author_id=account_id,
+            quoted_status_id__created_at__lte=F("created_at"),
+        ).select_related("quoted_status_id__author")[:4]
+        for quote in quotes:
+            parent = quote.quoted_status_id
+            originals[parent.pk] = parent
+    for row in sorted(originals.values(), key=lambda row: (row.created_at, row.pk)):
         raw = {
             **{
                 key: getattr(row, key)
                 for key in (
                     "author_handle", "text", "entities", "author_url", "author_profile_bio",
-                    "author_entities", "is_quote", "is_retweet", "quoted_status_id",
+                    "author_entities", "is_quote", "is_retweet",
                 )
             },
             "author_id": row.author.author_id,
+            "quoted_status_id": row.quoted_status_id_id,
         }
         if product.casefold() in row.text.casefold() or _original_post(raw, handle, product):
             yield row, raw
@@ -1470,6 +1485,11 @@ def recover_release_publisher(
                 if date_saved or owner_saved:
                     return True
         if not handle or not product or len(product) < 2:
+            if product and not handle and not dossier.current_review_id:
+                from core.product_release_github_readme import recover_model_link
+
+                if recover_model_link(dossier, product, budget):
+                    return True
             continue
 
         histories = claims.filter(
@@ -1480,6 +1500,17 @@ def recover_release_publisher(
             histories.values_list("event_dossier_source__post_id", "source_locator")
         )
         existing_dates = {post_id for post_id, _ in dated_sources}
+        if not existing_dates and issuer.get("relation") == "source_author":
+            from core.product_availability_identity import _weights_delivery_excerpt
+            from core.product_release_pipeline import recover_prior_publisher_announcement
+
+            if "weights" in (report.text or "").partition("\n")[0].casefold():
+                confirmed = _confirmed_original_product(report, report.author, product)
+                if (confirmed and _weights_delivery_excerpt(report, product, repo_id=confirmed.repo_id)
+                        and recover_prior_publisher_announcement(
+                            dossier=dossier, product=confirmed, finding=finding, post=report,
+                        )):
+                    return True
         github_scopes = set()
         if not revisit_saved_articles:
             # When another source already confirmed the Product the original may

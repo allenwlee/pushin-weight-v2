@@ -2243,6 +2243,7 @@ def test_collection_clock_follows_physical_request_through_cached_page_use():
 
 @pytest.mark.parametrize("launch_text", [
     "Introducing Qwen4: our new model.",
+    "👋Qwen4 is here, new with vision.",
     "正式发布 Qwen4：我们的新模型。",
     "正式發布 Qwen4：我們的新模型。",
     "Qwen4を正式にリリースしました。",

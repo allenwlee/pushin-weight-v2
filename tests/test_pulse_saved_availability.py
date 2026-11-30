@@ -351,3 +351,22 @@ def test_saved_weights_delivery_is_a_separate_pulse_date(settings, monkeypatch, 
         report_source.claims.get(scope_key="pulse-novelty-v1:saved-new").assertion_text
         == "new_release"
     )
+
+
+@pytest.mark.parametrize("weights, expected", [
+    ("https://huggingface.co/tencent/Hy4", True),
+    ("https://huggingface.co/AngelSlim/Hy4-GGUF", False),
+    ("https://huggingface.co/OtherLab/Hy4", False),
+    ("https://huggingface.co/spaces/tencent/Hy4", False),
+])
+def test_labeled_open_weights_link_is_distinct_from_sibling_and_demo(weights, expected):
+    from types import SimpleNamespace
+
+    from core.product_availability_identity import _weights_delivery_excerpt
+
+    opening = "Today, we’re releasing the open weights for Hy4."
+    post = SimpleNamespace(text=opening + "\nWeights: https://t.co/w\nGGUF：https://t.co/q\nBase model: https://t.co/base",
+        entities={"urls": [{"url": "https://t.co/w", "expanded_url": weights},
+                           {"url": "https://t.co/q", "expanded_url": "https://huggingface.co/AngelSlim/Hy4-GGUF"},
+                           {"url": "https://t.co/base", "expanded_url": "https://huggingface.co/tencent/Hy4"}]})
+    assert _weights_delivery_excerpt(post, "Hy4", repo_id="tencent/Hy4") == (opening if expected else None)

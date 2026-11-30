@@ -764,3 +764,47 @@ def test_publisher_page_rotates_overflow_after_first_half_hour():
         assert len(page) <= 4
         seen.update(page)
     assert seen == pending
+
+
+def test_first_reading_uses_launch_evidence_saved_during_this_invocation(settings, monkeypatch):
+    from core.collection_jobs import register_job
+    from core.collection_scheduling import take_metric_authority
+    from core.release_chart_collection import collect_due_release_metrics
+    from tests import test_collection_scheduling
+
+    def register_release_job(**kwargs):
+        kwargs["job_key"] = f"release-metric:{kwargs['contract'].pk}:hf"
+        return register_job(**kwargs)
+
+    monkeypatch.setattr(test_collection_scheduling, "register_job", register_release_job)
+    job = scheduled(settings)
+    take_metric_authority(job.pk)
+    product = job.contract.mappings.get().subject.product
+    event = dossier("newly-qualified")
+    start = timezone.now() + timedelta(days=1)
+    start = start.replace(hour=12)
+    saved_at = start + timedelta(seconds=2)
+    clock = [start]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+
+    def recover(candidate, **kwargs):
+        assert candidate == event
+        if clock[0] == saved_at:
+            return False
+        clock[0] = saved_at
+        evidence = claim(event, key="launch", effective_precision="day", effective_date=start.date())
+        review(event, evidence, review_state="confirmed", product_release=ProductReleaseInput(
+            observed_name="Model", product_key=product.product_key, disclosure_state="announced",
+            availability_state="available",
+        ))
+        return True
+
+    monkeypatch.setattr("core.release_publisher_recovery.recover_release_publisher", recover)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"id": "lab/Model", "downloads": 37, "downloadsAllTime": 100},
+    ))) as provider:
+        first = collect_due_release_metrics(client=provider, dossier_ids=[event.pk])
+        repeated = collect_due_release_metrics(client=provider, dossier_ids=[event.pk])
+    assert first["qualified"] == 1 and first["applied"] == 1
+    assert repeated["applied"] == 0
+    assert MetricValue.objects.get(source_metric__metric_key="downloads").integer_value == 37

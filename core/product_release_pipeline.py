@@ -206,12 +206,14 @@ def _named_announcement_dossier(source, candidate):
     return target_id, target.current_review_id
 
 
+@transaction.atomic
 def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     """Find a dated publisher announcement in saved posts, including unclassified ones."""
     from django.db.models import Exists, Func, OuterRef, Q, TextField, Value
     from django.db.models.functions import Length, Trim
 
     from core.product_release_intake import _FUTURE, _NEGATED
+    from core.release_publisher_recovery import PUBLISHER_IS_HERE
 
     name = (finding.get("observed_name") or "").strip()
     if not (post and post.created_at and product.brand_id and len(name) >= 3
@@ -221,6 +223,7 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     if any(value and value.casefold() not in name.casefold()
            for value in (finding.get("version"), finding.get("variant"))):
         return
+    dossier = models.EventDossier.objects.select_for_update().get(pk=dossier.pk)
     if dossier.current_review_id or dossier.merged_into_id:
         return
     official = models.BrandAccount.objects.filter(brand_id=product.brand_id, role_id="official").values("account_id")
@@ -240,6 +243,7 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     )
     boundary = r"(?=$|[,:!—，：。！]|\.(?:\s|$)|\s+(?:today|on \d{4}-\d{2}-\d{2})(?:\s|[.!]|$))"
     statement = (r"^[^\w\s]*\s*(?:" + before_name + exact_name + boundary
+                 + "|" + exact_name + PUBLISHER_IS_HERE
                  + "|" + exact_name + r"\s*を(?:正式に)?(?:リリース|公開)しました(?=$|[。！]))")
     # Restrict the indexed name/author search to actual announcement subjects
     # before applying the row budget. PostgreSQL spells a word boundary `\y`.
@@ -269,7 +273,7 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
                   effective_precision="day" if dated else "datetime",
                   effective_date=dated.effective_date if dated else None,
                   effective_at=None if dated else prior.created_at)
-        return
+        return True
 
 
 def _observed_publisher(source, linked, candidate):

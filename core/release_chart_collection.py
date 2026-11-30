@@ -685,8 +685,11 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
         and job_ids
         and budget.deadline - budget.clock() >= 1
     ):
+        # Live recovery can establish the launch after selection began. The dispatcher's
+        # independent release check must see that evidence. Historical checks keep their cutoff.
         rows = dispatch_due(
-            job_ids=job_ids, execute=True, budget=budget, limit=1, now=now, allow_initial_release=live
+            job_ids=job_ids, execute=True, budget=budget, limit=1,
+            now=timezone.now() if live else now, allow_initial_release=live,
         )
         result["applied"] = sum(row["applied"] for row in rows)
     if not history_first and not result["applied"]:

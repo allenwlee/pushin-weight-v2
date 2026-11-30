@@ -226,28 +226,38 @@ def saved_upload_source(post, finding, claim_id, dossier):
 WEIGHTS_DELIVERY_VERSION = "pulse-official-weights-v1"
 
 
-def _weights_delivery_excerpt(post, name):
+def _weights_delivery_excerpt(post, name, *, repo_id=None):
     """A present-tense publisher delivery must link the exact named weights."""
     from core.product_verification import _repo_from_hf_url
     from core.release_publisher_recovery import _offering_key, _urls
 
     line = (post.text or "").strip().partition("\n")[0].strip()
-    if not re.fullmatch(
-        r"(?:(?:we are|we['’]re|I am|I['’]m) )?releasing (?:the |our )?(?:model )?"
-        r"weights (?:of|for) " + re.escape(name) + r"\s*[:—-]?\s+https://[^\s]+",
-        line,
-        re.IGNORECASE,
-    ):
+    heading = re.fullmatch(
+        r"(?:today,?\s+)?(?:(?:we are|we['’]re|I am|I['’]m) )?releasing (?:the |our )?(?:model |open )?"
+        r"weights (?:of|for) " + re.escape(name) + r"(?:\s*[:—-]?\s+(https://[^\s]+)|[.!]?)",
+        line, re.IGNORECASE,
+    )
+    if not heading:
         return None
-    urls = _urls({"text": line, "entities": post.entities})
+    if heading[1]:
+        link = heading[1]
+    else:
+        # An announcement can also link a converted sibling or demo. Read
+        # only the URL explicitly labeled as the announced product's weights.
+        links = re.findall(r"^\s*(?:open |model )?weights\s*[:：]\s*(https://[^\s]+)\s*$",
+                           post.text, re.MULTILINE | re.IGNORECASE)
+        if len(links) != 1:
+            return None
+        link = links[0]
+    urls = _urls({"text": link, "entities": post.entities})
     repos = {
         repo.casefold()
         for url in urls
         if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
     }
-    if len(repos) != 1 or _offering_key(repos.pop().split("/")[1]) != _offering_key(
-        name
-    ):
+    if len(repos) != 1 or (repo_id and repo_id.casefold() not in repos):
+        return None
+    if _offering_key(repos.pop().split("/")[1]) != _offering_key(name):
         return None
     return line
 
@@ -295,7 +305,7 @@ def record_saved_weights_availability(release, now):
         created_at__lte=reported_at,
         text__icontains=product.display_name,
     ).filter(
-        text__iregex=r"^\s*((we are|we['’]re|I am|I['’]m) )?releasing (the |our )?(model )?weights "
+        text__iregex=r"^\s*(today,?\s+)?((we are|we['’]re|I am|I['’]m) )?releasing (the |our )?(model |open )?weights "
     )
     sources = (
         sources.exclude(is_quote=True)
@@ -306,7 +316,7 @@ def record_saved_weights_availability(release, now):
     for source in sources.only(
         "pk", "text", "entities", "created_at", "author_handle", "tweet_url"
     )[:8]:
-        excerpt = _weights_delivery_excerpt(source, product.display_name)
+        excerpt = _weights_delivery_excerpt(source, product.display_name, repo_id=product.repo_id)
         if not excerpt:
             continue
         with transaction.atomic():
@@ -318,7 +328,7 @@ def record_saved_weights_availability(release, now):
                 .first()
             )
             excerpt = (
-                _weights_delivery_excerpt(source, product.display_name)
+                _weights_delivery_excerpt(source, product.display_name, repo_id=product.repo_id)
                 if source
                 else None
             )

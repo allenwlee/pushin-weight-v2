@@ -1165,7 +1165,8 @@ def _source_bound_hf_repo(claim):
 
     post = claim.event_dossier_source.post
     if post is None:
-        return None
+        from core.product_release_github_readme import readme_claim_repo
+        return readme_claim_repo(claim)
     candidates = []
     packet = None
     if claim.source_locator:

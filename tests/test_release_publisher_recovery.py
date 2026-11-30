@@ -37,6 +37,19 @@ def test_article_rejects_wrong_identity_scope_and_dates(old, new):
     )
 
 
+def test_valueless_html_attributes_do_not_break_a_verified_launch_article():
+    from core.release_publisher_recovery import publisher_article
+
+    links = (
+        '<a href="https://huggingface.co/Other" rel></a>'
+        '<a class="social-link" aria-label href="https://github.com/Other"></a>'
+        '<div class></div>'
+    )
+    expected = publisher_article(ARTICLE.encode(), "Soma-1X Lite", "AminiTech")
+    assert expected is not None
+    assert publisher_article((links + ARTICLE).encode(), "Soma-1X Lite", "AminiTech") == expected
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.requires_postgres
 @pytest.mark.parametrize(
@@ -850,3 +863,47 @@ def test_source_linked_model_card_and_dedicated_x_account_resolve_only_the_exact
         ).exists()
     else:
         assert not models.Brand.objects.filter(display_name="SulphurAI").exists()
+
+
+@pytest.mark.parametrize("opening, expected", [
+    ("👋Hy4 is here, new with vision.", True),
+    ("Hy4 Flash is here, new with vision.", False),
+    ("Hy4 is here to help.", False),
+    ("Hy4 is here?", False),
+    ("Someone says Hy4 is here.", False),
+])
+def test_first_party_model_introduction(opening, expected):
+    from core.release_publisher_recovery import _original_announcement_line
+
+    raw = {"author_id": "1810933558703493120", "author_handle": "TencentHunyuan", "text": opening}
+    assert _original_announcement_line(raw, "TencentHunyuan", "Hy4") == (opening if expected else None)
+    assert _original_announcement_line({**raw, "is_quote": True}, "TencentHunyuan", "Hy4") is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("same_owner", [True, False])
+def test_saved_quote_checks_the_original_post_id_and_publisher(same_owner):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from core import models
+    from core.release_publisher_recovery import _saved_originals
+    from tests.test_release_publisher_identity import account
+
+    today = timezone.now()
+    author = account("1810933558703493120", "TencentHunyuan", "Tencent")
+    other = account("9804001", "Unrelated", "Other")
+    parent = models.Post.objects.create(tweet_id="2117870250838630539", author=author if same_owner else other,
+        author_handle=author.handle if same_owner else other.handle, text="👋Hy4 is here, new with vision.",
+        created_at=today - timedelta(days=16, hours=1))
+    # Earlier discussion exhausts the ordinary 24-row text search. The quoted post
+    # must still resolve by its own ID, without applying the quote's timestamp.
+    models.Post.objects.bulk_create([models.Post(tweet_id=str(8100000+i), author=author,
+        author_handle=author.handle, text="Prior discussion of Hy4", created_at=today-timedelta(days=20)) for i in range(24)])
+    models.Post.objects.create(tweet_id="2117887087815139440", author=author, author_handle=author.handle,
+        text="Introducing Hy4 https://t.co/q", is_quote=True, quoted_status_id=parent, created_at=today-timedelta(days=16))
+    report = models.Post.objects.create(tweet_id="2123625549147070538", author=author, author_handle=author.handle,
+        text="Today, we’re releasing the open weights for Hy4.", created_at=today)
+    found = [p.pk for p, _ in _saved_originals(author.handle, "Hy4", report)]
+    assert (parent.pk in found) == same_owner
