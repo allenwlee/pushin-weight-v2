@@ -59,12 +59,68 @@ nothing.
 
 ## Set delivery authority once
 
-Delivery policy (who selects a target, which route applies, what to do when
-staging is occupied, and how cleanup works) lives in `AGENTS.md` under "Plans
-and delivery". This guide covers the commands only. Record an owner selection
-in the plan with `ollija annotate-plan <plan-path>` and the target, route, and
-opt-out flags under [Persist routes and opt-outs](#persist-routes-and-opt-outs).
-No later Ollija authorization or browser code exists.
+Record the selected endpoint in the existing plan. Use the flags under
+[Persist routes and opt-outs](#persist-routes-and-opt-outs).
+
+## Delivery policy
+
+Delivery follows the user's current requested endpoint, including LFG and goal. Preserve an existing explicit
+selection across status questions and authorized continuations; ask only when the endpoint
+is genuinely missing. Commit-and-push requests finish at remote branch verification and do
+not imply staging, merge, or production. Record the request in the existing plan. Ordinary planning retains
+`delivery_target: on-request`; it grants no deployment authority.
+
+For managed staging/production delivery, record `delivery_target` and
+`delivery_selected_by_user: true`. The default route is staged through the staging branch.
+Explicit owner selection can instead use `delivery_route: direct` for production, or staged
+`staging_transport: commit`, with `delivery_route_selected_by_user: true`. Direct delivery
+omits `staging_transport`, and owner-selected direct production does not require staging.
+An occupied staging branch is not a dependency between independent changes. Exact-commit
+staging still requires checking the service/database is available.
+
+**Occupied staging (owner default, 2026-11-09).** When production is authorized and a
+staged route finds the shared `staging` branch, or its service or database, in use by an
+unrelated release, go direct to production. Do not wait for staging or ask again. Record the
+switch by rerunning `ollija annotate-plan <plan-path> --delivery-route direct --delivery-route-selected-by-user`
+and adding a Delivery Exceptions line that cites this default. A staging-only target is
+outside this default.
+
+Current explicit owner instructions override local delivery defaults, including a saved
+continuation. Record exceptions and reflect route changes in metadata; never recreate a waived requirement in a manual checklist.
+To opt out, retain `ollija: {enabled: false, branch: <branch>}` and remove the generated guide.
+Annotation/check and checkout discovery preserve that plan without creating a replacement.
+Disabled plans need no generated-guide gate. Re-enable only on explicit owner direction.
+
+Before following a managed guide for a Git or deployment mutation, read the selected scope,
+route, and Delivery Exceptions, then run `ollija annotate-plan <plan-path> --check`.
+Repair stale guidance within the authorized scope; after a template change, rerunning
+`ollija annotate-plan <plan-path>` refreshes the guide. An annotation result supplies no new
+permission and cannot cancel existing permission. Ollija does not execute delivery.
+
+Project delivery owns the endpoint after implementation. For an explicitly authorized
+production request, the parent continues through applicable review/checks, authorized merge
+or non-forced production push, and observed deployment. An open PR is an intermediate result.
+Carry scope and owner exceptions to child skills. If a plugin cannot carry the endpoint, use
+this documented project continuation after its implementation/review result; do not reopen a
+PR or ask for the same authorization. Missing credentials and occupied environments require
+cause-specific repair, not empty commits. Waived checks remain waived, never passed.
+
+**Checks and failures.** Complete the applicable, unwaived checks for the selected route.
+Product defects return to the parent implementation workflow; after a fix, repeat only the
+checks it invalidated. Environment failures require repairing the environment, not a new
+source commit. Retry only after a relevant fact changes; never run an endless retry loop or
+start a persistent Ollija process. SSH, shell, environment, or multi-machine failures use the
+repository infra/multi-machine skill first. The change ledger in `docs/ollija/CHANGES.md` is
+advisory; do not validate or enforce it.
+
+After exact-SHA production verification, the generated guide directs the
+parent workflow to run guarded `git worktree remove` cleanup only for the
+canonical linked worktree. Require it to remain registered, clean, unlocked,
+and at the verified candidate SHA; run from the authoritative root without
+`--force` and preserve feature branches. Make removal the final filesystem
+action. Never force-remove a worktree. Retain staging-only, failed,
+unauthorized, dirty, locked, noncanonical, or candidate-mismatched worktrees.
+Ollija provides guidance and does not remove the worktree itself.
 
 ## Deliver from the plan
 
@@ -77,7 +133,7 @@ ollija annotate-plan <plan-path> --check
 
 A stale result after a template or contract change is repaired by rerunning
 `ollija annotate-plan <plan-path>`. The generated guide lists the delivery
-steps for the plan's route; follow them under the policy in `AGENTS.md`.
+steps for the plan's route; follow them under the [delivery policy](#delivery-policy).
 
 Worktrees intended for delivery belong under
 `<authoritative-repo>/.worktrees/<branch>`. Outside worktrees receive

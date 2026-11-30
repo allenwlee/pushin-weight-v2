@@ -90,8 +90,7 @@ does not block Git; the hook prints an installation or recovery message.
 ## Delivery choices
 
 Delivery policy (targets, routes, the occupied-staging default, checks, and
-guarded worktree cleanup) lives in [`AGENTS.md`](../../AGENTS.md) under "Plans
-and delivery", and nowhere else. The commands that record a target, route, or
+guarded worktree cleanup) lives in the [operations guide](../operations/ollija.md#delivery-policy). The commands that record a target, route, or
 opt-out are in [operations](../operations/ollija.md#persist-routes-and-opt-outs).
 
 ## Change ownership

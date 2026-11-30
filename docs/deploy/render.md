@@ -166,6 +166,39 @@ Read-only feed page-fill/performance preflight, immutable exact-cohort quality,
 and the supplemental detailed latest-50 report are defined in the acceptance
 runbook rather than duplicated here.
 
+## Protect the live web service
+
+The production web service serves visitors and has limited memory. Commands
+launched through `render ssh pushinweight-web` run inside the same service and
+share its memory.
+
+- Do not run imports, backfills, tests, batch scripts, large file transfers,
+  media processing, or other substantial one-off work inside the live web
+  service.
+- Use Render logs and bounded, read-only database queries for diagnosis.
+  Read-only scripts can still consume significant memory; do not assume they
+  are safe merely because they make no writes.
+- Run authorized one-off work outside the live web service, using an isolated,
+  appropriately sized environment and the project's approved database and
+  storage access.
+- Before production work, identify the execution host, target database,
+  expected resource use, and effect on active services.
+- Do not pause or degrade the web service or harvesting to make a batch easier.
+  If no suitable execution environment is available, stop that operation and
+  arrange one; do not substitute the live web service.
+
+### One-off release commands
+
+Deployment commands, when required by the release procedure, must run in an
+appropriate isolated execution environment, not a shell inside the live web
+service. Confirm the target database and release context before running them:
+```bash
+python manage.py migrate --noinput
+python manage.py collectstatic --noinput
+python manage.py load_seed
+python manage.py seed_i18n_labels
+```
+
 ## Deployed reality
 
 Production harvesting is synchronous and has one scheduler:
@@ -279,6 +312,28 @@ environment value after a Blueprint sync, so the release owner must verify the
 resolved database identity on every service after sync and manually inject the
 same managed credential through Render if a service did not update. Never
 commit a connection string to source control.
+
+### MiniMax project credential
+
+PushinWeight MiniMax requests, including agent experiments, must use
+`PUSHINWEIGHT_MINIMAX_API_KEY`. The local secret store on fuchitalee is
+`/Users/fuchitalee/.env.secrets`; the assignment may use `export`.
+Read this exact variable from the request process's environment, or parse only
+its literal assignment from that file without executing the file. Never print
+the value, dump the secret file, or include credentials in saved requests.
+
+If the project variable is absent or empty, stop before making the request.
+Never fall back to `MINIMAX_API_TOKEN`, `MINIMAX_API_KEY`, or an Anthropic token:
+the existing shared MiniMax credential belongs to other applications. Do not
+replace it or change other apps' configuration. For H3, the project key must
+have funded pay-as-you-go access.
+
+This is agent discovery guidance, not an automatic application loader. Django
+currently loads the repository `.env`, not `~/.env.secrets`; a caller must
+explicitly resolve the project variable. If MiniMax is later deployed, configure
+the same variable on the intended Render service under that task's authority.
+Historical experiment scripts/receipts retain their original credential names
+as evidence and must not be rerun unchanged.
 
 ### Historical X batch jobs and safe handover
 
