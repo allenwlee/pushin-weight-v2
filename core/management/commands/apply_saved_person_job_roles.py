@@ -19,9 +19,10 @@ from core.staff_assets.job_history_apply import (
 from core.staff_assets.job_history_identity import IdentityHold, apply_identity_records
 from core.staff_assets.manifest import unique_json_object
 
-RESOURCE = "dpg-dbona93m8hqs73ef70mg-a"
-DATABASE = "pushinweight_save_person_job"
-HOSTS = {RESOURCE, RESOURCE + ".oregon-postgres.render.com"}
+RESOURCE = "save-person-job-local"
+DATABASE = "pushinweight_save_person_job_local"
+PORT = "55483"
+SOCKET = Path.home() / ".local/share/pushinweight/save-person-job-staging/socket"
 PRODUCTION_RESOURCE = "dpg-d9koekqjobas73fvjqng-a"
 PRODUCTION_DATABASE = "pushinweight_shadow"
 
@@ -139,7 +140,7 @@ def verify_target(payload, resource):
         database = PRODUCTION_DATABASE
         hosts = {resource, resource + ".oregon-postgres.render.com"}
     else:
-        database, hosts = DATABASE, HOSTS
+        database, hosts = DATABASE, {str(SOCKET)}
     if (
         resource not in {RESOURCE, PRODUCTION_RESOURCE}
         or os.environ.get("PUSHINWEIGHT_SAVE_PERSON_JOB_DB_RESOURCE") != resource
@@ -152,11 +153,24 @@ def verify_target(payload, resource):
     if (
         binding.get("database_name") != database
         or binding.get("database_host") not in hosts
-        or (production and binding.get("resource") != resource)
+        or binding.get("resource") != resource
+        or (
+            not production
+            and (
+                target.get("database") != database
+                or str(binding.get("database_port")) != PORT
+            )
+        )
     ):
         raise CommandError("Prepared inventory is not bound to the task database")
-    if connection.settings_dict.get("HOST") not in hosts:
-        raise CommandError("Configured database host is not the task database")
+    if production:
+        configured_host = connection.settings_dict.get("HOST")
+        if configured_host not in hosts:
+            raise CommandError("Configured database host is not the task database")
+    else:
+        params = connection.get_connection_params()
+        if params.get("host") not in hosts or str(params.get("port")) != PORT:
+            raise CommandError("Configured database socket or port is not local staging")
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT current_database(), current_setting('transaction_read_only')"
@@ -167,6 +181,16 @@ def verify_target(payload, resource):
     if production:
         verify_import_schema()
         return
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT current_setting('port'), "
+            "inet_server_addr() IS NULL, EXISTS ("
+            "SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase "
+            "WHERE d.datname = current_database() AND s.setrole = 0 AND %s = ANY(s.setconfig))",
+            [f"pushinweight.staging_target={RESOURCE}"],
+        )
+        if cursor.fetchone() != (PORT, True, True):
+            raise CommandError("Connected server is not the local staging instance")
     executor = MigrationExecutor(connection)
     if executor.migration_plan(executor.loader.graph.leaf_nodes()):
         raise CommandError("Task database has pending migrations")

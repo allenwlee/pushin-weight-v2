@@ -608,6 +608,60 @@ def test_production_guard_accepts_only_matching_confirmed_target(monkeypatch):
     schema.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    "mismatch",
+    [None, "resource", "inventory_database", "packet_port", "connection_port", "server_marker"],
+)
+def test_local_staging_guard_binds_packet_and_connected_server(monkeypatch, mismatch):
+    from unittest.mock import MagicMock
+
+    from core.management.commands import apply_saved_person_job_roles as command
+
+    monkeypatch.setenv("PUSHINWEIGHT_SAVE_PERSON_JOB_DB_RESOURCE", command.RESOURCE)
+    binding = {
+        "resource": command.RESOURCE,
+        "database_name": command.DATABASE,
+        "database_host": str(command.SOCKET),
+        "database_port": command.PORT,
+    }
+    if mismatch == "resource":
+        binding["resource"] = "dpg-dbona93m8hqs73ef70mg-a"
+    if mismatch == "packet_port":
+        binding["database_port"] = "5432"
+    params = {
+        "host": str(command.SOCKET),
+        "port": "5432" if mismatch == "connection_port" else command.PORT,
+    }
+    monkeypatch.setattr(command.connection, "get_connection_params", lambda: params)
+    cursor = MagicMock()
+    cursor.__enter__.return_value.fetchone.side_effect = [
+        (command.DATABASE, "off"),
+        (command.PORT, True, mismatch != "server_marker"),
+    ]
+    monkeypatch.setattr(command.connection, "cursor", lambda: cursor)
+    executor = MagicMock()
+    executor.return_value.migration_plan.return_value = []
+    monkeypatch.setattr(command, "MigrationExecutor", executor)
+    payload = {
+        "target": {
+            "database": (
+                "pushinweight_save_person_job"
+                if mismatch == "inventory_database"
+                else command.DATABASE
+            ),
+            "read_only": "on",
+            "binding": binding,
+        }
+    }
+    if mismatch:
+        with pytest.raises(CommandError):
+            command.verify_target(payload, command.RESOURCE)
+        executor.assert_not_called()
+    else:
+        command.verify_target(payload, command.RESOURCE)
+        executor.assert_called_once_with(command.connection)
+
+
 def test_import_schema_accepts_actual_branch_database():
     from core.management.commands.apply_saved_person_job_roles import (
         verify_import_schema,
