@@ -16,10 +16,12 @@ from uuid import UUID
 from django.core import signing
 from django.db.models import (
     BinaryField,
+    BooleanField,
     Count,
     Exists,
     F,
     FilteredRelation,
+    Func,
     OuterRef,
     Q,
     Subquery,
@@ -193,6 +195,16 @@ def _events(cutoff):
         claim_kind_reference__code="release_report",
         source_archive__capture_kind="product_release_intake",
         source_archive__encoding="selected-json-canonical-v1",
+    )
+    # Merging a corrected dossier preserves its older source claims. Count only
+    # the names still selected on that post; independent legacy reports remain.
+    reports = reports.alias(current_keys=Subquery(
+        _latest_release_manifest(OuterRef("event_dossier_source__post_id"), cutoff=cutoff)
+    )).filter(
+        ~Q(extraction_version__startswith="pulse-classified-findings-v1:")
+        | Q(current_keys__isnull=True)
+        | Q(Func(F("current_keys"), Substr("scope_key", len("pulse-finding-v1:") + 1),
+                 function="jsonb_exists", output_field=BooleanField()))
     )
     # Only these explicit writer conventions name the released subject. HF
     # base-product claims also reference Products, but describe lineage.

@@ -373,3 +373,150 @@ def test_saved_official_github_announcement_enriches_dated_release_once(
             list(date_claims.values_list("pk", "effective_at", "effective_date"))
             == old_dates
         )
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "ownership, card_links_repo, expected",
+    [
+        (True, "own", {"hf", "github"}),
+        (True, "variant", {"hf"}),
+        (True, "comparison", {"hf"}),
+        (False, "own", set()),
+    ],
+)
+def test_reporter_release_repositories_checked_before_date(
+    settings, monkeypatch, ownership, card_links_repo, expected
+):
+    from core import models
+    from core.account_identity import upsert_account
+    from core.release_chart_collection import collect_due_release_metrics
+    from tests.product_factory import product_type_fields
+    from tests.test_release_chart_metric_collection import release_for
+
+    settings.BENCHMARK_COLLECTION_ENABLED = False
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    monkeypatch.setattr("core.release_catalog_discovery.CATALOGS", {})
+    brand, _ = models.Brand.objects.get_or_create(nickname="sensenova")
+    company, _ = models.Company.objects.get_or_create(nickname="sensetime")
+    models.BrandCompany.objects.get_or_create(brand=brand, company=company)
+    product = models.Product.objects.create(
+        brand=brand,
+        display_name="SenseNova 6.8 Code2Video",
+        **product_type_fields(models.Product, "model-other"),
+    )
+    if ownership:
+        from core.publisher_accounts import register_publisher
+
+        register_publisher(
+            source="hf", identifier="sensenova", company=company, confirmed=True
+        )
+    else:
+        upsert_account(source="hf", external_identifier="sensenova", handle="sensenova")
+    _, claim = release_for(product, key="2119429592985563277", exact_date=False)
+    post = claim.event_dossier_source.post
+    model = "SenseNova-6.8-Code2Video"
+    hf = f"https://huggingface.co/sensenova/{model}"
+    gh = f"https://github.com/OpenSenseNova/{model}"
+    post.text = "SenseNova 6.8 Code2Video is here. Hugging Face: https://t.co/awD1jgx9lh GitHub: https://t.co/TMrXSNiS5n"
+    post.entities = {
+        "urls": [
+            {"url": "https://t.co/awD1jgx9lh", "expanded_url": hf + "/tree/main"},
+            {"url": "https://t.co/TMrXSNiS5n", "expanded_url": gh},
+            {
+                "url": "https://t.co/notInPost",
+                "expanded_url": hf.replace("sensenova/", "OpenSenseNova/"),
+            },
+        ]
+    }
+    post.save(update_fields=["text", "entities"])
+    models.PostBrandProduct.objects.create(
+        post=post,
+        product=product,
+        brand=brand,
+        observed_name=product.display_name,
+        verification_policy_version="reviewed-release-v1",
+    )
+    owner = {
+        "login": "OpenSenseNova",
+        "id": 175909011,
+        "type": "Organization",
+        "html_url": "https://github.com/OpenSenseNova",
+        "twitter_username": None,
+    }
+    seen = []
+
+    def respond(request):
+        seen.append(str(request.url))
+        if request.url.path == "/api/models/sensenova/" + model:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sensenova/" + model,
+                    "_id": "6adc751474207f6405821816",
+                    "createdAt": "2026-10-24T09:06:28.000Z",
+                    "author": "sensenova",
+                    "private": False,
+                    "downloads": 199,
+                },
+            )
+        if request.url.path == "/sensenova/" + model + "/raw/main/README.md":
+            target = gh + "-Flash" if card_links_repo == "variant" else gh
+            label = (
+                "Competing project"
+                if card_links_repo == "comparison"
+                else "GitHub repository"
+            )
+            return httpx.Response(
+                200, text=f"Setup steps are in the [{label}]({target})."
+            )
+        if request.url.path == "/users/OpenSenseNova":
+            return httpx.Response(200, json=owner)
+        if request.url.path == "/repos/OpenSenseNova/" + model:
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "OpenSenseNova/" + model,
+                    "owner": owner,
+                    "id": 1431952867,
+                    "html_url": gh,
+                    "fork": False,
+                    "private": False,
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        first = collect_due_release_metrics(client=client, confirm_identities=True)
+        assert first["selected"] == 1 and first["qualified"] == 0
+        mappings = models.SourceSubjectMapping.objects.filter(
+            subject__product=product, purpose="catalog"
+        )
+        assert set(mappings.values_list("source_id", flat=True)) == expected
+        assert (
+            set(
+                models.BrandAccount.objects.filter(brand=brand).values_list(
+                    "account__data_source_id", flat=True
+                )
+            )
+            == expected
+        )
+        assert (
+            set(
+                models.CompanyAccount.objects.filter(
+                    company=company, ownership_confirmed=True
+                ).values_list("account__data_source_id", flat=True)
+            )
+            == expected
+        )
+        product.refresh_from_db()
+        assert product.repo_id == ("sensenova/" + model if ownership else None)
+        assert not models.Account.objects.filter(
+            data_source_id="hf", normalized_identifier="opensensenova"
+        ).exists()
+        if expected == {"hf", "github"}:
+            before = list(seen)
+            collect_due_release_metrics(client=client, confirm_identities=True)
+            assert seen == before
+            assert mappings.count() == 2

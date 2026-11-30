@@ -287,3 +287,60 @@ def test_identity_confirmation_remains_enabled_without_chart_measurements(
         and result["requests"] == 0
         and result["status"] == "identity_only"
     )
+
+
+@pytest.mark.parametrize("location", [
+    "/api/models/PrunaAI/P-Image-OSS",
+    "/api/models/AnotherLab/P-Image-OSS",
+    "https://example.org/api/models/PrunaAI/P-Image-OSS",
+    "/login", "/api/models/PrunaAI/P-Image-OSS?download=1",
+])
+def test_official_hub_model_move_keeps_the_old_citation_and_one_canonical_product(location):
+    from core.collection_budgets import invocation_budget
+    from core.release_chart_handoff import resolve_release
+    from core.release_provider_identity import discover_verified_hf_model
+
+    setup_spec()
+    old, current = "PrunaAI/P-H3-Image", "PrunaAI/P-Image-OSS"
+    brand = models.Brand.objects.create(nickname="pruna", display_name="Pruna AI")
+    account = models.Account.objects.create(author_id="1647142216857419776", handle="PrunaAI")
+    role, _ = models.Role.objects.get_or_create(key="official")
+    models.BrandAccount.objects.create(brand=brand, account=account, role=role)
+    product = models.Product.objects.create(
+        brand=brand, display_name="P-H3-Image", **product_type_fields(models.Product, "model-other"),
+    )
+    _, announcement = release_for(product)
+    add_claim(
+        announcement.event_dossier_source_id, claim_kind="release_context",
+        scope_key="official-hf-model:" + old, reported_product_id=product.pk,
+        assertion_text="https://huggingface.co/" + old, source_excerpt="https://huggingface.co/" + old,
+        extraction_version="pulse-publisher-source-v1",
+    )
+    release = resolve_release(announcement.event_dossier_source.event_dossier_id, cutoff=timezone.now())
+    requests = []
+
+    def respond(request):
+        requests.append(str(request.url))
+        if request.url.path == "/api/models/" + old:
+            return httpx.Response(307, headers={"Location": location})
+        assert str(request.url) == "https://huggingface.co/api/models/" + current
+        return httpx.Response(200, json={
+            "id": current, "_id": "6ae06c0a47bfb08eb1bba8c7", "private": False,
+            "createdAt": "2026-10-27T09:16:58Z", "downloads": 3397,
+        })
+
+    valid = location == "/api/models/" + current
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert discover_verified_hf_model(release, budget=invocation_budget(client, requests=2, seconds=4)) is valid
+        if valid:
+            assert not discover_verified_hf_model(release, budget=invocation_budget(client, requests=2, seconds=4))
+    product.refresh_from_db()
+    assert len(requests) == (2 if valid else 1)
+    mappings = models.SourceSubjectMapping.objects.filter(source_id="hf", purpose="catalog", subject__product=product)
+    if valid:
+        mapping = mappings.get()
+        assert product.repo_id == mapping.external_identifier == current
+        assert mapping.identifier_metadata["aliases"] == [old]
+        assert models.Product.objects.filter(brand=brand).count() == 1
+    else:
+        assert product.repo_id is None and not mappings.exists()

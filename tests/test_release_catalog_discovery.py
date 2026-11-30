@@ -207,3 +207,108 @@ def test_conflicting_company_account_cannot_supply_provider_issuer():
     assert not models.SourceSubjectMapping.objects.filter(
         external_identifier="wrongpublisher/glm-5.4"
     ).exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["confirmed", "catalog_only", "batch_listing", "batch_ranking", "changed_listing"],
+)
+def test_openrouter_catalog_needs_the_exact_saved_daily_rankings_row(
+    settings, monkeypatch, case
+):
+    from core.benchmark_metric_store import persist_source
+    from core.measurement_taxonomy import digest
+    from core.release_chart_collection import (
+        _metric_mappings,
+        collect_due_release_metrics,
+    )
+    from tests.test_benchmark_download_persistence import provider_contract
+
+    release = replay_announcement()
+    settings.BENCHMARK_COLLECTION_ENABLED = False
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    catalog_id = "z-ai/glm-5.4"
+    canonical = catalog_id + "-20261023"
+    routed = catalog_id + ":batch" if case == "batch_listing" else catalog_id
+    if case == "changed_listing":
+        from core import release_catalog_discovery as discovery
+
+        lock = discovery.lock_catalog_release
+
+        def change_listing(release):
+            selected = lock(release)
+            models.SourceSubjectMapping.objects.filter(
+                source_id="openrouter",
+                identifier_scope__code="catalog_id",
+                subject__product_id=release.product_key,
+            ).update(identifier_metadata={"canonical_slug": canonical + "-changed"})
+            return selected
+
+        monkeypatch.setattr(discovery, "lock_catalog_release", change_listing)
+    monkeypatch.setattr(
+        "core.release_catalog_discovery.CATALOGS",
+        {
+            "openrouter": lambda *_: [
+                (
+                    routed,
+                    "catalog_id",
+                    "https://openrouter.ai/" + routed,
+                    {"canonical_slug": canonical},
+                )
+            ]
+        },
+    )
+    if case != "catalog_only":
+        contract = provider_contract("openrouter", ["total_tokens"])
+        ranked = canonical + ":batch" if case == "batch_ranking" else canonical
+        run = persist_source(
+            contract,
+            "openrouter",
+            digest(ranked),
+            {
+                "status": "ok",
+                "meta": {"version": "v1"},
+                "as_of": "2026-10-25T06:30:00Z",
+                "rows": [
+                    {
+                        "date": "2026-10-24",
+                        "model_permaslug": ranked,
+                        "total_tokens": "120",
+                    }
+                ],
+            },
+        )
+        proof = run.observations.get(source_identifier=ranked)
+    models.DataSource.objects.filter(pk="openrouter").update(enabled=True)
+    product_count = models.Product.objects.count()
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(404))
+    ) as client:
+        for _ in range(2):
+            collect_due_release_metrics(
+                client=client, dossier_ids=[release.dossier_id], confirm_identities=True
+            )
+    mapped = models.SourceSubjectMapping.objects.filter(
+        subject__product_id=release.product_key, source_id="openrouter"
+    )
+    assert (
+        mapped.get(
+            purpose="catalog", identifier_scope__code="catalog_id"
+        ).external_identifier
+        == routed
+    )
+    ranking = mapped.filter(
+        purpose="catalog", identifier_scope__code="rankings_permaslug"
+    )
+    if case == "confirmed":
+        entry = ranking.get()
+        assert entry.external_identifier == canonical
+        assert entry.identifier_metadata["rankings_observation_id"] == proof.pk
+        assert [
+            m.external_identifier
+            for m in _metric_mappings(release)
+            if m.source_id == "openrouter"
+        ] == [canonical]
+    else:
+        assert not ranking.exists()
+    assert models.Product.objects.count() == product_count

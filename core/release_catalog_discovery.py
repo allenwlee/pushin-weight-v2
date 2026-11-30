@@ -24,7 +24,11 @@ from core.product_preview_names import chart_preview_names, preview_redirects
 from core.release_arena_catalog import arena_candidates
 from core.release_chart_handoff import lock_catalog_release
 from core.release_provider_identity import release_product_query
-from core.release_usage_catalogs import opencode_candidates, openrouter_candidates
+from core.release_usage_catalogs import (
+    opencode_candidates,
+    openrouter_candidates,
+    openrouter_catalog_pair,
+)
 from scripts.benchmark_download_collector.sources import (
     ARENA_LATEST,
     OPENROUTER_MODELS_URL,
@@ -235,6 +239,89 @@ def _store(release, product, evidence, source, candidate, now):
         identifier_metadata=metadata,
     )
     return "mapped"
+
+
+def confirm_saved_openrouter_ranking(release, now):
+    """Relate a reviewed listing to a separately observed numeric rankings identity."""
+    catalog = models.SourceSubjectMapping.objects.filter(
+        subject__product_id=release.product_key,
+        purpose="catalog",
+        source_id="openrouter",
+        source_subject_kind="model",
+    )
+    ranked = catalog.filter(identifier_scope__code="rankings_permaslug")
+    if ranked.exists():
+        return False
+    listings = list(
+        catalog.filter(
+            identifier_scope__code="catalog_id", reviewed_at__lte=now
+        ).select_related("subject", "source", "publisher_account")[:2]
+    )
+    if len(listings) != 1 or not dedicated_product_mapping(listings[0]):
+        return False
+    listing = listings[0]
+    canonical = listing.identifier_metadata.get("canonical_slug")
+    if not listing.publisher_account_id or not openrouter_catalog_pair(
+        listing.external_identifier, canonical
+    ):
+        return False
+    # idx_obs_native_chart covers these as-yet unassigned native observations.
+    # A retained top-50 numeric row supplies the independently observed permaslug.
+    observation_id = (
+        models.CollectionObservation.objects.filter(
+            mapping__isnull=True,
+            source_subject_kind="model",
+            source_identifier=canonical,
+            status="ok",
+            observed_at__lte=now,
+            run__job__source_id="openrouter",
+            run__job__purpose="metric",
+            run__status__in=("success", "partial"),
+            values__source_metric__source_id="openrouter",
+            values__source_metric__metric_key="total_tokens",
+            values__integer_value__gte=0,
+            values__period_label_date__isnull=False,
+        )
+        .order_by("-pk")
+        .values_list("pk", flat=True)
+        .first()
+    )
+    if observation_id is None:
+        return False
+    with transaction.atomic():
+        lock_catalog_release(release)
+        current = list(
+            catalog.select_for_update(of=("self",))
+            .filter(identifier_scope__code="catalog_id")
+            .values_list("pk", "mapping_hash", "identifier_metadata__canonical_slug")[
+                :2
+            ]
+        )
+        if (
+            current != [(listing.pk, listing.mapping_hash, canonical)]
+            or ranked.exists()
+        ):
+            return False
+        from scripts.benchmark_download_collector.sources import OPENROUTER_URL
+
+        review_catalog_mapping(
+            source=listing.source,
+            subject=listing.subject,
+            external_identifier=canonical,
+            source_subject_kind="model",
+            identifier_scope="rankings_permaslug",
+            publisher_account=listing.publisher_account,
+            role=listing.identity_snapshot["role"],
+            version_selector=None,
+            evidence_url=OPENROUTER_URL,
+            reviewed_by="pulse-saved-openrouter-rankings-v1",
+            identity_snapshot={},
+            identifier_metadata={
+                "catalog_mapping_hash": listing.mapping_hash,
+                "rankings_observation_id": observation_id,
+            },
+        )
+    return True
 
 
 def discover_release_catalogs(release, budget, *, now, catalogs=None):

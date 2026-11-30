@@ -4695,6 +4695,14 @@ class CycleRunner:
             # Deferred replies must retain the exact packet used for submission.
             if getattr(classifier_client, "deferred_requests", False) is True:
                 catalog_mode = "baseline"
+            else:
+                retry_ids = {
+                    str(state.pk) for state in claimed_states
+                    if state.classification_attempts > 0 and str(state.pk) in classification_publish_ids
+                    and state.classification_error_code == "classification_content_response_invalid"
+                }
+                if retry_ids:
+                    feed_catalog_kwargs["content_retry_ids"] = retry_ids
             if catalog_mode != "baseline":
                 feed_catalog_kwargs["feed_catalog_mode"] = catalog_mode
             if classification_tweets:

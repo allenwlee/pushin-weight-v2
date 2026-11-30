@@ -21,7 +21,7 @@ from core.models import (
     PostBrandClassificationJudgment,
     PostBrandClassificationState,
 )
-from core.product_release_findings import SCHEMA, cited_publisher_handle, finding_identity
+from core.product_release_findings import SCHEMA, cited_builder, cited_publisher_handle, finding_identity
 
 OUTPUT_MANIFEST_SCHEMA = "pulse-classified-release-output-v1"
 TARGETED_RELEASE_REVISION = "model-release-extraction-v2"
@@ -381,12 +381,45 @@ def prepare_publication_findings(*, post, tweet, result):
     return findings, _output_manifest(findings)
 
 
+def _quoted_lab_publisher(name, publisher, excerpt):
+    """Keep the source spelling when an attributed model names its lab in an appositive."""
+    if not name or not isinstance(publisher, str) or not publisher:
+        return None
+    phrase = re.match(re.escape(name) + r",\s+from ([^,;!?\n]{2,140}),", excerpt, re.IGNORECASE)
+    if not phrase:
+        return None
+    quoted = phrase.group(1).strip()
+    without_possessive = re.sub(r"(?<=\w)['’]s(?=\s)", "", quoted, flags=re.IGNORECASE)
+    return quoted if without_possessive.casefold() == publisher.strip().casefold() else None
+
+
 def _named_launch_publishers(name, excerpt):
     return {(m.group(1), m.group(2).casefold()) for m in re.finditer(
         rf"(?:^|(?<=[.!?\n]))[ \t]*([\w.-]+(?: [A-Z][\w.-]*){{0,4}}) "
         rf"\(@([A-Za-z0-9_]{{1,15}})\) (?:released|launched|introduced|announced) "
         rf"{re.escape(name)}(?![\w-])", excerpt,
     )}
+
+
+def cited_release_sentence(post_text, name, publisher, handle, version=None):
+    """Bind the named publisher to its version or introduced companion in one sentence."""
+    if not all(isinstance(value, str) and value for value in (post_text, name, publisher, handle)):
+        return None
+    if cited_publisher_handle(publisher, post_text) != handle.casefold():
+        return None
+    attribution = (re.escape(publisher) + r"\s*\(@" + re.escape(handle) + r"\)"
+                   + r"(?:, [^,;!?\n]{1,100},)?\s+")
+    if name.casefold() == publisher.casefold() and version:
+        if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+            return None
+        predicate = r"(?:released|shipped|launched)\s+version\s+" + re.escape(version) + r"(?!\w|\.\d)"
+    else:
+        predicate = (r"(?:(?:released|shipped|launched)\s+version\s+\d+(?:\.\d+){1,3}\b"
+                     r"[^;!?\n]{0,250}?\band introducing\s+|(?:introduced|launched|released)\s+)"
+                     + re.escape(name) + r"(?![\w-])")
+    statements = re.split(r"(?<=[.!?])\s+(?=[A-Z])|\n+", post_text)
+    matches = [s.strip() for s in statements if re.match(attribution + predicate, s.strip(), re.I)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _cited_launch_profile(issuer, name, handle, profile):
@@ -415,6 +448,13 @@ def replay_saved_publisher(finding, post):
         return finding
     issuer = finding.get("issuer_evidence") or {}
     if issuer.get("observed_name"):
+        if (finding.get("category") == "other" and issuer.get("relation") == "attributed_party"
+                and not issuer.get("observed_handle") and issuer.get("source_locator") == locator
+                and issuer.get("source_excerpt") and issuer["source_excerpt"] in (post.text or "")):
+            handle = cited_publisher_handle(issuer["observed_name"], post.text)
+            quote = cited_release_sentence(post.text, name, issuer["observed_name"], handle, finding.get("version"))
+            if quote and handle != (post.author_handle or "").casefold():
+                return {**finding, "issuer_evidence": {**issuer, "observed_handle": handle, "source_excerpt": quote}}
         return finding
     witnesses = [a["source_excerpt"] for a in finding.get("assertions", ())
                  if a.get("source_locator") == locator and a.get("source_excerpt") in (post.text or "")]
@@ -478,9 +518,56 @@ def _targeted_lineage(relations, child, passages, limits):
     return supported
 
 
+def _versioned_handle_name(excerpt, name, handle):
+    """Keep the contiguous publisher handle when the extracted name is just a version."""
+    if (not isinstance(name, str) or not isinstance(handle, str) or not isinstance(excerpt, str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle.lstrip("@"))
+            or not re.fullmatch(r"v?\d+(?:\.\d+)+(?: [A-Za-z0-9-]+){0,3}", name)):
+        return name
+    pattern = r"(?<![\w@])@(" + re.escape(handle.lstrip("@")) + r" " + re.escape(name) + r")(?![\w.-])"
+    matches = list(re.finditer(pattern, excerpt, re.IGNORECASE))
+    return matches[0][1] if len(matches) == 1 else name
+
+
+def _quote_matches(passages, excerpt):
+    from core.product_release_findings import visible_version_text
+
+    words = visible_version_text(excerpt).strip().split()
+    # Restore the literal source span, tolerating only whitespace and an
+    # invisible break after a decimal point between two digits.
+    def word_pattern(word):
+        return r"\u200b?".join(re.escape(part) for part in re.split(r"(?<=\d\.)(?=\d)", word))
+    pattern = re.compile(r"\s+".join(word_pattern(word) for word in words))
+    return [(key, match) for key, text in passages.items() for match in pattern.finditer(text)]
+
+
+def _offering_quote(passages, excerpt, name):
+    """Recover the original span only when the same words occur in one place."""
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        raise ValueError("targeted_release_excerpt_missing")
+    if name is not None and not isinstance(name, str):
+        raise ValueError("targeted_release_name_not_in_excerpt")
+    from core.product_release_findings import visible_version_text
+
+    matches = _quote_matches(passages, excerpt)
+    if len(matches) != 1:
+        raise ValueError("targeted_release_excerpt_ambiguous")
+    key, match = matches[0]
+    original = match.group()
+    if not name or name in original or name in visible_version_text(original):
+        return key, original
+    # A standalone offering title followed immediately by the quoted release
+    # sentence can carry the name. Never reach across intervening commentary.
+    heading = re.search(r"(?:^|\n)[ \t]*(" + re.escape(name)
+                        + r"(?: is here| is out)?[.!:]?[ \t]*\n\s*)\Z", passages[key][:match.start()])
+    if heading:
+        return key, passages[key][heading.start(1):match.end()]
+    raise ValueError("targeted_release_name_not_in_excerpt")
+
+
 def targeted_release_findings(*, post, tweet, records):
     """Convert source-quoted release extraction into the shared finding contract."""
-    from core.product_release_findings import parse_release_findings
+    from core.product_release_findings import parse_release_findings, visible_version_text
     from x_monitor.compressed_classifier import RELEASE_LIMITS, sources
     from x_monitor.compressed_classifier_prompts import CHANNEL_MEANINGS
 
@@ -491,18 +578,16 @@ def targeted_release_findings(*, post, tweet, records):
     raw = []
     owners = []
     for record in records:
-        excerpt = record.get("source_excerpt")
-        if not isinstance(excerpt, str) or not excerpt.strip():
-            raise ValueError("targeted_release_excerpt_missing")
         name = record.get("model_name") or None
-        if name is not None and (not isinstance(name, str) or name not in excerpt):
-            raise ValueError("targeted_release_name_not_in_excerpt")
-        matches = [key for key, value in passages.items() if excerpt in value]
-        if len(matches) != 1:
-            raise ValueError("targeted_release_excerpt_ambiguous")
-        locator = matches[0]
+        locator, excerpt = _offering_quote(passages, record.get("source_excerpt"), name)
+        name = _versioned_handle_name(excerpt, name, record.get("organization_handle"))
         relation = record.get("publisher_relation")
         organization = record.get("organization_name")
+        software_quote = None
+        if relation == "attributed_party" and locator == "post" and record.get("categories") == ["other"]:
+            software_quote = cited_release_sentence(
+                passages["post"], name, organization, record.get("organization_handle"), record.get("version"),
+            )
         if name and locator == "post":
             subjects = _named_launch_publishers(name, excerpt)
             if len(subjects) == 1:
@@ -511,6 +596,11 @@ def targeted_release_findings(*, post, tweet, records):
                     relation, organization = "attributed_party", named_party
             elif subjects:
                 relation = None
+        builder = cited_builder(name, excerpt) if locator == "post" else None
+        if builder and relation in {None, "attributed_party"}:
+            relation, organization = "attributed_party", builder
+        if relation == "attributed_party" and locator == "post":
+            organization = _quoted_lab_publisher(name, organization, excerpt) or organization
         issuer = None
         if relation == "source_author" and locator == "post":
             issuer = {
@@ -518,16 +608,18 @@ def targeted_release_findings(*, post, tweet, records):
                 "source_excerpt": excerpt, "observed_name": None,
             }
         elif (relation == "attributed_party" and isinstance(organization, str)
-              and organization.strip() and organization in excerpt):
+              and organization.strip() and organization in (software_quote or excerpt)):
             issuer = {
                 "relation": relation, "source_locator": locator,
-                "source_excerpt": excerpt, "observed_name": organization,
+                "source_excerpt": software_quote or excerpt, "observed_name": organization,
             }
         categories = record.get("categories") or []
         if not isinstance(categories, list):
             raise ValueError("targeted_release_categories_invalid")
         category = categories[0] if len(categories) == 1 else None
         novelty = record.get("novelty")
+        if software_quote and name.casefold() == organization.casefold() and record.get("version"):
+            novelty = "availability_update"
         if novelty not in {"new_release", "historical_release", "availability_update", "unresolved"}:
             novelty = "unresolved"
         precision = record.get("release_precision")
@@ -567,12 +659,19 @@ def targeted_release_findings(*, post, tweet, records):
             quote = milestone.get("source_excerpt")
             locations = [key for key, text in passages.items()
                          if isinstance(quote, str) and quote.strip() and quote in text]
+            if isinstance(quote, str) and quote.strip() and any("\u200b" in value for value in passages.values()):
+                matches = _quote_matches(passages, quote)
+                if len(matches) == 1:
+                    key, match = matches[0]
+                    locations, quote = [key], match.group()
+                elif matches:
+                    raise ValueError("targeted_release_milestone_excerpt_ambiguous")
             if len(locations) != 1:
                 raise ValueError("targeted_release_milestone_excerpt_ambiguous")
             # An explicitly named different owner is evidence for that owner,
             # not for the offering in this finding.
             possessive = re.search(r"\b([A-Z][\w.-]*)[’']s\b", quote)
-            named_offering = bool(name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", quote, re.IGNORECASE))
+            named_offering = bool(name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", visible_version_text(quote), re.IGNORECASE))
             if possessive and name and not named_offering:
                 continue
             if not named_offering and re.search(r"\b(?:for|of)\s+[A-Z][\w.-]*", quote):
@@ -635,9 +734,15 @@ def targeted_release_findings(*, post, tweet, records):
                     issuer["observed_name"] = profile["display_name"].strip()
                     finding["publisher_profile"] = profile
         else:
-            handle = cited_publisher_handle(issuer["observed_name"], issuer["source_excerpt"])
+            handle = cited_publisher_handle(issuer["observed_name"], issuer["source_excerpt"], offering=finding["observed_name"])
             if handle:
                 issuer["observed_handle"] = handle
+            from core.publisher_accounts import cited_company_lines
+
+            lines = cited_company_lines(post, finding["observed_name"], issuer["observed_name"], issuer["source_excerpt"])
+            if len(lines) == 1:
+                finding["brand_id"] = lines.pop()
+                continue
             if not isinstance(owner, str):
                 continue
             entry = next((row for row in tweet.get("tracked_brand_catalog", [])

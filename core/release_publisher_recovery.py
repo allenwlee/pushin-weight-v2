@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -126,20 +127,38 @@ def _offering_key(value):
     return re.sub(r"[\s_-]+", "-", value.strip()).casefold()
 
 
+_OPEN_SOURCE_VERB = r"(?:today,?\s+)?we\s+open[- ]source"
+
+
+def _qualified_open_source_statement(title):
+    if not re.match(_OPEN_SOURCE_VERB + r"\s", title, re.IGNORECASE):
+        return True
+    statement = re.split(r"(?<=[.!?])\s+", title, maxsplit=1)[0]
+    return not re.search(
+        r"\b(?:if|tomorrow|next (?:week|month|year)|soon|pending approval|"
+        r"on (?:\d{4}-\d{2}-\d{2}|[a-z]+day|[a-z]+ \d+))\b|[?？]",
+        statement, re.IGNORECASE,
+    )
+
+
 def _announcement_title(title, product):
     if not isinstance(title, str):
         return False
+    title = unicodedata.normalize("NFKC", title).strip()
+    if not _qualified_open_source_statement(title):
+        return False
+    product = unicodedata.normalize("NFKC", product)
     separator = r"[\s_-]+"
     literal = separator.join(
         re.escape(word) for word in re.split(separator, product) if word
     )
+    verbs = r"(?:we(?:['’]re| are)?\s+)?(?:introduc(?:ing|e)|announc(?:ing|e)|releas(?:ing|ed)|launch(?:ing|ed))"
+    end_of_name = r"(?=$|[,!:—]|\.(?:\s|$)|\s+(?:today|on |weights|model|is |a |[-—:]))"
     return bool(
-        literal
-        and re.match(
-            rf"^(?:(?:we(?:['’]re| are)?\s+)?(?:introduc(?:ing|e)|announc(?:ing|e)|releas(?:ing|ed)|launch(?:ing|ed))"
-            rf"\s*[:—-]?\s+{literal}(?=$|[,!:—]|\.(?:\s|$)|\s+(?:today|on |weights|model|is |a |[-—:]))|{literal}\s+(?:is (?:now )?(?:available|live)|launches)\b)",
-            title.strip(),
-            re.IGNORECASE,
+        literal and re.match(
+            rf"^(?:(?:{verbs}|{_OPEN_SOURCE_VERB})\s*[:—-]?\s+{literal}{end_of_name}"
+            rf"|{literal}\s+(?:is (?:now )?(?:available|live)|launches)\b)",
+            title, re.IGNORECASE,
         )
     )
 
@@ -156,6 +175,35 @@ def _model_repo(links, product, publisher_handle, *other_namespaces):
             ):
                 matching.add(repo)
     return matching.pop() if len(matching) == 1 else None
+
+
+def _confirmed_original_product(report, publisher_account, name):
+    """The reporter's exact P2 edge and the original author's official Brand must agree."""
+    from django.db.models import F
+
+    from core.models import BrandAccount, PostBrandProduct
+
+    if not publisher_account or publisher_account.data_source_id != "x":
+        return None
+    brands = BrandAccount.objects.filter(account=publisher_account, role_id="official").values("brand_id")
+    edges = list(PostBrandProduct.objects.filter(
+        post=report, product__display_name__iexact=name, brand_id=F("product__brand_id"), brand_id__in=brands
+    ).select_related("product")[:2])
+    return edges[0].product if len(edges) == 1 else None
+
+
+def _publisher_model_repo(urls, name, handle, product):
+    from core.release_provider_identity import known_hf_publisher
+
+    namespaces = {
+        repo.split("/")[0] for url in urls if (repo := _repo_from_hf_url(url))
+        and _offering_key(repo.split("/")[1]) == _offering_key(name)
+    }
+    qualified = (
+        [ns for ns in namespaces if known_hf_publisher(product, ns)]
+        if product else []
+    )
+    return _model_repo(urls, name, handle, *qualified)
 
 
 def publisher_article(body, product, handle):
@@ -224,10 +272,34 @@ def _publisher_post(raw, handle):
     )
 
 
+def _original_announcement_line(raw, handle, product):
+    """Return the original quoted line, including its spelling and typography."""
+    if not _publisher_post(raw, handle):
+        return None
+    lines = [line.strip() for line in (raw.get("text") or "").splitlines() if line.strip()]
+    for index, line in enumerate(lines[:2]):
+        heading = re.sub(
+            r"^(?:it['’]s (?:here|official)|here (?:it is|we go))[!.]+\s+",
+            "", line.lstrip("🚀🎉 "), flags=re.IGNORECASE,
+        )
+        if _announcement_title(heading, product):
+            return line
+        # One introductory sentence may precede the heading. A quotation or
+        # attribution lead-in cannot turn the next speaker's words into the author's.
+        if index == 0 and (
+            not line.endswith((".", "!", "?", "。", "！", "？"))
+            or re.search(
+                r"\b(?:according to|reported(?:ly)?|says?|said|wrote|claimed?|rumou?r)\b",
+                unicodedata.normalize("NFKC", line),
+                re.IGNORECASE,
+            )
+        ):
+            break
+    return None
+
+
 def _original_post(raw, handle, product):
-    return _publisher_post(raw, handle) and _announcement_title(
-        (raw.get("text") or "").lstrip("🚀🎉 \n").split("\n", 1)[0], product
-    )
+    return bool(_original_announcement_line(raw, handle, product))
 
 
 def _urls(raw):
@@ -459,7 +531,7 @@ def _publisher_page(raw, product, handle, budget, *, publisher_name=None):
     return None
 
 
-def _search_publisher(handle, product, budget, report_id=None):
+def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profile=False, period=None):
     """A single separately reserved X lookup in the explicitly guarded pilot window."""
     import hashlib
     import os
@@ -500,7 +572,12 @@ def _search_publisher(handle, product, budget, report_id=None):
 
     # Reserve a named search instruction and its cost together. A timeout or
     # process exit after dispatch still consumes the same single pilot slot.
-    query = f'from:{handle} "{product}"'
+    query = f'profile:{handle}' if profile else f'from:{handle} "{product}"'
+    if period:
+        start, end = period
+        if profile or not (0 < end - start <= 7 * 86400):
+            raise ValueError("invalid publisher search window")
+        query = f"from:{handle} since_time:{start} until_time:{end}"
     digest = hashlib.sha256(query.casefold().encode()).hexdigest()
     query_id = f"pulse-publisher-search-v1:{window}:{digest}"
     # One deliberately selected source can retry the changed article parser
@@ -547,8 +624,10 @@ def _search_publisher(handle, product, budget, report_id=None):
     )
     # Charge the full allowed response allowance, including an interrupted response.
     try:
+        if profile:
+            return api.user_info(handle)
         rows, _ = api.run_search(
-            f'from:{handle} "{product}"', max_results=20, max_pages=1
+            query, max_results=20, max_pages=1
         )
     except (
         RequestException,
@@ -564,7 +643,37 @@ def _search_publisher(handle, product, budget, report_id=None):
     return rows
 
 
+def _search_publisher(handle, product, budget, report_id=None):
+    return _metered_publisher_lookup(handle, product, budget, report_id)
+
+
+def _card_account_evidence(handle, name, namespace, report, issuer, budget):
+    from core.publisher_accounts import cited_x_account
+
+    for saved, raw in _originals(handle, name.replace("-", " "), report, issuer, budget):
+        if not _publisher_post(raw, handle):
+            continue
+        author = (saved.author_name if saved else None) or raw.get("author_name") or raw.get("author_display_name")
+        repo = _model_repo(_urls(raw), name, handle, namespace)
+        if author and author.casefold() == namespace.casefold() and repo:
+            yield saved, raw, None
+
+    # The publisher explicitly linked this account on its own exact model card.
+    # A matching stable X profile confirms the account independently of whether
+    # the historical announcement can still be found in X search.
+    account = cited_x_account(report, handle)
+    profile = ({"id": account.author_id, "handle": account.handle, "name": account.display_name}
+               if account and account.display_name else _metered_publisher_lookup(handle, name, budget, profile=True))
+    if (isinstance(profile, dict) and str(profile.get("id") or "").isascii()
+            and str(profile.get("id") or "").isdigit()
+            and (profile.get("handle") or "").casefold() == handle
+            and _offering_key(profile.get("name") or "") == _offering_key(namespace)):
+        yield None, None, profile
+
+
 def _saved_originals(handle, product, report, *, github_only=False):
+    from django.db.models import F, Func, Q, TextField
+
     from core.models import Post
     from core.publisher_accounts import cited_x_account
 
@@ -578,12 +687,20 @@ def _saved_originals(handle, product, report, *, github_only=False):
         if account is None:
             return
         account_id = account.pk
-    rows = Post.objects.filter(
-        author_id=account_id, text__icontains=product, created_at__lte=report.created_at
+    # Keep the older literal search. Compare styled Unicode spellings against
+    # the same account's recent posts only; the stored text remains evidence.
+    rows = Post.objects.filter(author_id=account_id, created_at__lte=report.created_at).alias(
+        normalized_text=Func(
+            F("text"), template="NORMALIZE(%(expressions)s, NFKC)", output_field=TextField()
+        )
+    ).filter(
+        Q(text__icontains=product)
+        | Q(
+            created_at__gte=report.created_at - timedelta(days=30),
+            normalized_text__icontains=unicodedata.normalize("NFKC", product),
+        )
     )
     if github_only:
-        from django.db.models import Q
-
         rows = rows.filter(
             Q(text__icontains="github.com/")
             | Q(entities__icontains="github.com/")
@@ -593,27 +710,18 @@ def _saved_originals(handle, product, report, *, github_only=False):
         )
     rows = rows.select_related("author").order_by("created_at", "pk")[:24]
     for row in rows:
-        if row.author_id:
-            yield (
-                row,
-                {
-                    **{
-                        key: getattr(row, key)
-                        for key in (
-                            "author_handle",
-                            "text",
-                            "entities",
-                            "author_url",
-                            "author_profile_bio",
-                            "author_entities",
-                            "is_quote",
-                            "is_retweet",
-                            "quoted_status_id",
-                        )
-                    },
-                    "author_id": row.author.author_id,
-                },
-            )
+        raw = {
+            **{
+                key: getattr(row, key)
+                for key in (
+                    "author_handle", "text", "entities", "author_url", "author_profile_bio",
+                    "author_entities", "is_quote", "is_retweet", "quoted_status_id",
+                )
+            },
+            "author_id": row.author.author_id,
+        }
+        if product.casefold() in row.text.casefold() or _original_post(raw, handle, product):
+            yield row, raw
 
 
 def _originals(handle, product, report, issuer, budget):
@@ -627,6 +735,9 @@ def _originals(handle, product, report, issuer, budget):
 def _announcement_effective(text, published_at):
     from core.product_release_milestones import extract_milestones
 
+    text = unicodedata.normalize("NFKC", text)
+    if not _qualified_open_source_statement(text):
+        return None
     dates = {
         row.effective_date
         for row in extract_milestones(text, published_at=published_at)
@@ -828,7 +939,17 @@ def _record_source(
         ):
             transaction.set_rollback(True)
             return False
-        owner = resolve_release_publisher(
+        # An independent reporter need not know the official handle. P2 already
+        # bound this announcement to one Product and its Brand; authenticate the
+        # original author's native X account and its differently named HF namespace.
+        linked_product = None
+        if source_repo and _original_post(raw, source_post.author_handle, finding["observed_name"]):
+            candidate = _confirmed_original_product(report, source_post.author, finding["observed_name"])
+            if candidate and _publisher_model_repo(
+                _urls(raw), finding["observed_name"], source_post.author_handle, candidate
+            ) == source_repo:
+                linked_product = candidate
+        owner = linked_product.brand_id if linked_product else resolve_release_publisher(
             post=report,
             finding=finding,
             verified_account=source_post.author if article or repo else None,
@@ -841,7 +962,7 @@ def _record_source(
             transaction.set_rollback(True)
             return False
         product = Product.objects.get(pk=result["product_id"])
-        if product.brand_id != owner:
+        if product.brand_id != owner or (linked_product and product.pk != linked_product.pk):
             transaction.set_rollback(True)
             return False
         linked = attach_source(result["dossier_id"], post_id=source_post.pk)
@@ -849,7 +970,8 @@ def _record_source(
             source_post.tweet_url
             or f"https://x.com/{source_post.author_handle}/status/{source_post.pk}"
         )
-        title = (raw["text"] or "").strip().splitlines()[0][:512]
+        original_line = _original_announcement_line(raw, source_post.author_handle, finding["observed_name"])
+        title = (original_line or (raw["text"] or "").strip().splitlines()[0])[:512]
         if article:
             url, page = article
             title = page.title
@@ -861,8 +983,8 @@ def _record_source(
         effective = (
             {"effective_precision": "day", "effective_date": article[1].day}
             if article
-            else _announcement_effective(title, source_post.created_at)
-            if _original_post(raw, source_post.author_handle, finding["observed_name"])
+            else _announcement_effective(original_line, source_post.created_at)
+            if original_line
             else None
         )
         existing_date = EventDossierClaim.objects.filter(
@@ -919,13 +1041,15 @@ def _record_source(
         bound = False
         if payload and (not profile or profile_account is not None):
             try:
-                bound = bind_hf_model(product, payload, url)
+                bound = bind_hf_model(product, payload, url, cited_repo=source_repo)
             except ValueError as exc:
                 # bind_hf_model rolls back just the disputed mapping.
                 logging.getLogger(__name__).info(
                     "HF model mapping deferred for product %s: %s", product.pk, exc
                 )
         if repo and (source_repo or bound):
+            # Preserve the publisher’s literal link when its repository has since moved.
+            repo = source_repo or repo
             repo_url = f"https://huggingface.co/{repo}"
             add_claim(
                 linked.pk,
@@ -944,6 +1068,336 @@ def _record_source(
                 ),
             )
         return True
+
+
+def _card_publisher_contact(markdown):
+    """Read an explicitly self-described contact. Credits and bare links do not qualify."""
+    lines = markdown.splitlines()
+    contact = re.compile(
+        r"\s*(?:follow us on|our (?:official )?(?:X|Twitter)(?: account)?\s*:)\s*"
+        r"(?:\*\*)?\[(?:X|Twitter|@\w+)\]\(https://(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/?\)(?:\*\*)?[.!]?\s*",
+        re.IGNORECASE,
+    )
+    handles = {
+        match[1].casefold() for line in lines if (match := contact.fullmatch(line))
+    }
+    if len(handles) != 1:
+        return None
+    media = any(
+        re.match(
+            r"^\s*(?:an? |our |this is an? )?(?:[\w-]+ ){0,3}"
+            r"(?:video|image|audio) generation model (?:based on|trained|for)\b",
+            line,
+            re.IGNORECASE,
+        )
+        and not re.match(r"^\s*(?:we |they |their |we evaluated)", line, re.IGNORECASE)
+        for line in lines
+    )
+    return handles.pop(), "model-other" if media else None
+
+
+def _reported_card_contact(anchor, report, name, budget):
+    """Use the reported model URL and its publisher's pinned card before looking up X."""
+    from contextlib import closing
+
+    from core import models
+    from core.product_release_hf_card import card_documents
+    from core.release_provider_identity import hf_model_metadata
+
+    urls = _urls({"text": report.text, "entities": report.entities})
+    repos = {
+        repo
+        for url in urls
+        if (repo := _repo_from_hf_url(url))
+        and _offering_key(repo.split("/")[1]) == _offering_key(name)
+    }
+    if len(repos) != 1:
+        return None
+    repo = repos.pop()
+    dossier_id = anchor.event_dossier_source.event_dossier_id
+    from django.utils.dateparse import parse_datetime
+
+    from core.product_release_acquisition import hf_exact_observation_documents
+
+    captures = models.CollectionObservation.objects.filter(
+        source_identifier__iexact=repo,
+        run__job__dossier_claim_links__claim__event_dossier_source__event_dossier_id=dossier_id,
+    )
+    exact = (
+        captures.filter(projection_kind="hf-release-exact-v1")
+        .order_by("-observed_at")
+        .first()
+    )
+    if exact:
+        metadata, _, _ = hf_exact_observation_documents(exact)
+        created = parse_datetime(str(metadata.get("createdAt", "")))
+        if (
+            not created
+            or created.tzinfo is None
+            or metadata.get("private") is not False
+            or metadata.get("disabled")
+        ):
+            return None
+        native = bytes(exact.inputs.get().input_request.archive.body), metadata, created
+    else:
+        native = hf_model_metadata(repo, budget)
+    if (
+        not native
+        or str(native[1].get("author", "")).casefold()
+        != repo.partition("/")[0].casefold()
+    ):
+        return None
+    retained = (
+        captures.filter(
+            projection_kind="hf-release-card-v1",
+            run__job__dossier_claim_links__claim__event_dossier_source__event_dossier_id=dossier_id,
+        )
+        .order_by("-observed_at")
+        .first()
+    )
+    if retained:
+        card, _, _ = card_documents(retained)
+        markdown, revision = card["text"], card["revision"]
+    else:
+        revision = native[1].get("sha")
+        if not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{40}", revision):
+            return None
+        url = f"https://huggingface.co/{repo}/raw/{revision}/README.md"
+        request = budget.public_request(url)
+        with closing(
+            budget.client.send(request, stream=True, follow_redirects=False, auth=None)
+        ) as response:
+            if response.status_code != 200:
+                return None
+            markdown = budget.response_bytes(response).decode("utf-8-sig")
+    contact = _card_publisher_contact(markdown)
+    if contact is None:
+        return None
+    handle, category = contact
+    return (
+        repo,
+        handle,
+        category,
+        f"https://huggingface.co/{repo}/blob/{revision}/README.md",
+        native,
+        markdown,
+    )
+
+
+def _recover_card_owner(anchor, finding, report, budget, now):
+    """An exact model card identifies a contact; the contact must independently identify the publisher."""
+    from django.db import transaction
+
+    from core import models
+    from core.classified_product_releases import read_publication_findings
+    from core.event_dossiers import add_claim
+    from core.product_identity import register_hf_product, resolve_saved_release_finding
+    from core.publisher_accounts import resolve_release_publisher
+    from core.release_provider_identity import bind_hf_model
+    from monitor.cycle import persist_x_post
+
+    name = finding["observed_name"]
+    lead = _reported_card_contact(anchor, report, name, budget)
+    if not lead:
+        return False
+    repo, handle, category, locator, native, markdown = lead
+    namespace = repo.partition("/")[0]
+    # Record the specific card and its declared public contact, even if the X
+    # search is unavailable. Do not infer a Brand or launch date from that link.
+    contact_line = next(
+        line
+        for line in markdown.splitlines()
+        if (_card_publisher_contact(line) or (None,))[0] == handle
+    )
+    add_claim(
+        anchor.event_dossier_source_id,
+        claim_kind="release_context",
+        scope_key=f"hf-card-publisher:{repo.casefold()}:{handle}",
+        assertion_text=f"{repo} lists @{handle} as its X contact",
+        source_excerpt=contact_line,
+        source_locator=locator,
+        extraction_version="pulse-hf-card-publisher-v1",
+    )
+    issuer = {
+        "relation": "attributed_party",
+        "observed_name": namespace,
+        "observed_handle": handle,
+        "source_excerpt": name,
+        "source_locator": locator,
+    }
+    for saved, raw, profile in _card_account_evidence(handle, name, namespace, report, issuer, budget):
+        if raw and (_model_repo(_urls(raw), name, handle, namespace) or "").casefold() != repo.casefold():
+            continue
+        with transaction.atomic():
+            d = models.EventDossier.objects.select_for_update().get(
+                pk=anchor.event_dossier_source.event_dossier_id
+            )
+            if (
+                d.current_review_id
+                or d.merged_into_id
+                or not any(
+                    row["anchor_claim_id"] == str(anchor.pk)
+                    and row["finding"] == finding
+                    for row in read_publication_findings(report.pk) or ()
+                )
+            ):
+                return False
+            if profile:
+                from core.account_identity import upsert_account
+                from core.publisher_accounts import cited_x_account
+                existing = cited_x_account(report, handle, lock=True)
+                if existing and str(existing.author_id) != str(profile["id"]):
+                    return False
+                account = existing or upsert_account(source="x", external_identifier=str(profile["id"]), handle=profile["handle"])
+                if not account.display_name:
+                    account.display_name = profile["name"]
+                    account.save(update_fields=["display_name"])
+                original = None
+            else:
+                original = saved or persist_x_post(raw)[0]
+                if not original.author_id or not original.created_at or original.created_at > min(report.created_at, now):
+                    transaction.set_rollback(True)
+                    continue
+                account = original.author
+            proof = {**finding, "brand_id": None, "issuer_evidence": issuer}
+            owner = resolve_release_publisher(
+                post=report, finding=proof, verified_account=account
+            )
+            if not owner:
+                transaction.set_rollback(True)
+                return False
+            candidates = models.Product.objects.select_for_update().filter(
+                brand_id=owner, display_name__iexact=name
+            )
+            if candidates.exclude(repo_id__iexact=repo).exists():
+                transaction.set_rollback(True)
+                return False
+            product, _ = register_hf_product(
+                repo, defaults={"display_name": name, "hf_type": "model"}
+            )
+            product = models.Product.objects.select_for_update().get(pk=product.pk)
+            kind = category or finding["category"]
+            if product.brand_id not in (
+                None,
+                owner,
+            ) or product.product_type_code not in (None, kind):
+                transaction.set_rollback(True)
+                return False
+            product.brand_id = owner
+            product.product_type = models.ProductType.objects.get(code=kind)
+            product.save(update_fields=["brand", "product_type"])
+            if not bind_hf_model(product, native, locator, cited_repo=repo):
+                transaction.set_rollback(True)
+                return False
+            models.PostBrandProduct.objects.get_or_create(
+                post=report,
+                brand_id=owner,
+                product=product,
+                defaults={
+                    "observed_name": name,
+                    "verification_policy_version": "pulse-hf-card-publisher-v1",
+                    "source_evidence": {"card": locator, **({"publisher_post": original.pk} if original else {"publisher_account_id": str(account.author_id)})},
+                },
+            )
+            linked = resolve_saved_release_finding(claim_id=anchor.pk)
+            if linked["product_id"] != product.pk:
+                transaction.set_rollback(True)
+                return False
+            add_claim(anchor.event_dossier_source_id, claim_kind="release_context",
+                      scope_key=f"official-hf-model:{repo}", assertion_text=f"https://huggingface.co/{repo}",
+                      source_excerpt=contact_line, source_locator=locator, extraction_version="pulse-publisher-source-v1",
+                      reported_brand_id=owner, reported_product_id=product.pk)
+            if original is None:
+                return True
+            from core.event_dossiers import attach_source
+
+            source = attach_source(d.pk, post_id=original.pk)
+            line = _original_announcement_line(raw, handle, name)
+            if line:
+                effective = _announcement_effective(line, original.created_at)
+                if effective:
+                    add_claim(
+                        source.pk,
+                        claim_kind="announcement",
+                        scope_key=f"pulse-history-v1:{product.product_key}",
+                        assertion_text=line,
+                        source_excerpt=line,
+                        source_locator=original.tweet_url,
+                        extraction_version="pulse-historical-announcement-v1",
+                        reported_brand_id=owner,
+                        reported_product_id=product.pk,
+                        **effective,
+                    )
+            return True
+    return False
+
+
+def _confirmed_card_announcement(anchor, report, finding, budget, now):
+    """Recover launch timing separately from a card-confirmed Product and account."""
+    from django.db import transaction
+
+    from core import models
+    from core.event_dossiers import add_claim, attach_source
+    from core.publisher_accounts import only_official_x_handle
+    from monitor.cycle import persist_x_post
+
+    links = list(models.PostBrandProduct.objects.select_related("product").filter(
+        post=report, observed_name=finding["observed_name"], verification_policy_version="pulse-hf-card-publisher-v1"
+    )[:2])
+    if len(links) != 1 or not links[0].product.repo_id:
+        return False
+    edge = links[0]
+    product = edge.product
+    handle = only_official_x_handle(edge.brand_id)
+    if not handle:
+        return False
+    account = models.Account.objects.get(data_source_id="x", normalized_handle=handle)
+    history = f"pulse-history-v1:{product.product_key}"
+    dossier_id = anchor.event_dossier_source.event_dossier_id
+    if models.EventDossierClaim.objects.filter(event_dossier_source__event_dossier_id=dossier_id,
+                                               scope_key=history).exists():
+        return False
+    # Search the issuer's product stem when the punctuation or spacing of a version varies.
+    # The returned announcement must still identify the exact version and stable account.
+    name = finding["observed_name"]
+    stem = re.sub(r"[ _-]+v?\d+(?:\.\d+)*$", "", name, flags=re.IGNORECASE)
+    term = stem if len(stem) >= 4 else name
+    def originals():
+        yield from _originals(handle, term, report, {"relation":"attributed_party"}, budget)
+        # A publisher can name the model only in a link or media, so a keyword query
+        # alone misses announcements even on the verified account.
+        end = int(min(report.created_at, now).timestamp()) + 1
+        for raw in _metered_publisher_lookup(handle, term, budget, period=(end - 7 * 86400, end)):
+            yield None, raw
+
+    for saved, raw in originals():
+        if not _publisher_post(raw, handle) or str(raw["author_id"]) != str(account.author_id):
+            continue
+        cited_repos = {repo.casefold() for url in _urls(raw) if (repo := _repo_from_hf_url(url))}
+        if cited_repos and product.repo_id.casefold() not in cited_repos:
+            continue
+        line = _original_announcement_line(raw, handle, name)
+        if not line:
+            continue
+        with transaction.atomic():
+            dossier = models.EventDossier.objects.select_for_update().get(pk=dossier_id)
+            if dossier.current_review_id or dossier.merged_into_id or not models.PostBrandProduct.objects.filter(
+                pk=edge.pk, product=product, brand_id=edge.brand_id).exists():
+                return False
+            original = saved or persist_x_post(raw)[0]
+            if not original.created_at or original.created_at > min(report.created_at, now):
+                transaction.set_rollback(True)
+                continue
+            effective = _announcement_effective(line, original.created_at)
+            if not effective:
+                transaction.set_rollback(True)
+                continue
+            source = attach_source(dossier.pk, post_id=original.pk)
+            add_claim(source.pk, claim_kind="announcement", scope_key=history, assertion_text=line, source_excerpt=line,
+                      source_locator=original.tweet_url, reported_product_id=product.pk, reported_brand_id=edge.brand_id,
+                      extraction_version="pulse-historical-announcement-v1", **effective)
+            return True
+    return False
 
 
 def recover_release_publisher(
@@ -989,14 +1443,32 @@ def recover_release_publisher(
             continue
         finding = replay_saved_publisher(finding, report)
         issuer = finding.get("issuer_evidence") or {}
-        handle = (
-            report.author_handle
-            if issuer.get("relation") == "source_author"
-            else issuer.get("observed_handle")
-            if issuer.get("relation") == "attributed_party"
-            else None
-        )
+        from core.product_availability_identity import reported_existing_offer
+        from core.publisher_accounts import cited_company_lines, only_official_x_handle
+
+        catalog_offer = reported_existing_offer(report, finding)
+        if catalog_offer:
+            catalog_product, issuer = catalog_offer
+            handle = only_official_x_handle(catalog_product.brand_id)
+        elif issuer.get("relation") == "source_author":
+            handle = report.author_handle
+        elif issuer.get("relation") == "attributed_party":
+            handle = issuer.get("observed_handle")
+            if not handle and finding.get("brand_id") and cited_company_lines(
+                report, finding.get("observed_name"), issuer.get("observed_name"), issuer.get("source_excerpt")
+            ) == {finding["brand_id"]}:
+                handle = only_official_x_handle(finding["brand_id"])
+        else:
+            handle = None
         product = finding.get("observed_name")
+        if not handle and not issuer and not dossier.current_review_id and product and len(product) >= 2:
+            owner_saved = not proven_hf and _recover_card_owner(anchor, finding, report, budget, now)
+            if owner_saved or proven_hf:
+                # A newly qualified account can supply its own announcement in
+                # this pass. Preserve its identity even if the date is unavailable.
+                date_saved = _confirmed_card_announcement(anchor, report, finding, budget, now)
+                if date_saved or owner_saved:
+                    return True
         if not handle or not product or len(product) < 2:
             continue
 
@@ -1044,7 +1516,7 @@ def recover_release_publisher(
         for saved, raw in originals:
             if not _publisher_post(raw, handle):
                 continue
-            original = _original_post(raw, handle, product)
+            original = _original_announcement_line(raw, handle, product)
             article = None
             if revisit_saved_articles or not saved or saved.pk not in verified_articles:
                 article = _publisher_page(
@@ -1057,37 +1529,11 @@ def recover_release_publisher(
             urls = _urls(raw)
             repo = None
             if any(_repo_from_hf_url(url) for url in urls):
-                from core.models import BrandAccount, PostBrandProduct
-
-                # P2 can already have confirmed a first-party release even when
-                # its announcement did not begin with an English launch formula.
-                confirmed = (
-                    PostBrandProduct.objects.filter(
-                        post=report,
-                        product__display_name__iexact=product,
-                        brand__in=BrandAccount.objects.filter(
-                            account_id=report.author_id, role_id="official"
-                        ).values("brand_id"),
-                    )
-                    .values_list("brand_id", flat=True)
-                    .distinct()[:2]
-                    if saved
-                    and saved.pk == report.pk
-                    and issuer.get("relation") == "source_author"
-                    else ()
-                )
-                brands = list(confirmed)
-                namespaces = (
-                    BrandAccount.objects.filter(
-                        brand_id=brands[0],
-                        role_id="official",
-                        account__data_source_id="hf",
-                    ).values_list("account__external_identifier", flat=True)
-                    if len(brands) == 1
-                    else ()
-                )
-                if original or len(brands) == 1:
-                    repo = _model_repo(urls, product, handle, *namespaces)
+                confirmed = _confirmed_original_product(report, saved.author, product) if saved else None
+                if original or (
+                    confirmed and saved.pk == report.pk and issuer.get("relation") == "source_author"
+                ):
+                    repo = _publisher_model_repo(urls, product, handle, confirmed)
             if not (original or article or repo):
                 continue
             if article and article[1].repo and repo and repo != article[1].repo:
@@ -1100,9 +1546,8 @@ def recover_release_publisher(
                     and not existing_dates
                     and saved
                     and saved.created_at
-                    and _announcement_effective(
-                        raw["text"].splitlines()[0], saved.created_at
-                    )
+                    and original
+                    and _announcement_effective(original, saved.created_at)
                 ):
                     fallback = (saved, raw)
                 continue

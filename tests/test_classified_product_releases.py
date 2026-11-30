@@ -3307,3 +3307,257 @@ def test_v3_retry_preserves_v2_brand_and_release_while_sibling_improves(monkeypa
     assert sibling.selected_final_judgment.prompt_version == "compressed8-pulse-merge-v4"
     assert read_publication_findings(state.pk)[0]["finding"] == old_release[0]["finding"]
     assert selected_release_revision(state.pk)["content_fingerprint"] == old_fingerprint
+
+
+def test_release_evidence_uses_unique_source_span_and_credited_builder():
+    from core.classified_product_releases import targeted_release_findings
+
+    text = "Introducing P-H3-Image.\nBuilt by @PrunaAI, powered by MiniMax H3 open weights."
+    post = models.Post.objects.create(tweet_id="p-h3-evidence", text=text)
+    record = {"model_name": "P-H3-Image", "categories": ["model-other"], "novelty": "new_release",
+              "source_excerpt": text.replace("\n", " "), "publisher_relation": "attributed_party"}
+    [finding] = targeted_release_findings(post=post, tweet={"text": text}, records=[record])
+    assert finding["assertions"][0]["source_excerpt"] == text
+    assert finding["issuer_evidence"]["observed_handle"] == "prunaai"
+    assert finding["issuer_evidence"]["relation"] == "attributed_party"
+    with pytest.raises(ValueError):
+        targeted_release_findings(post=post, tweet={"text": text, "context": {"stored_quote": text}}, records=[record])
+
+
+def test_release_evidence_binds_adjacent_product_heading_only():
+    from core.classified_product_releases import targeted_release_findings
+
+    evidence = "SenseTime just open-sourced the industry’s first major model built specifically for code-driven video generation."
+    text = "SenseNova 6.8 Code2Video is here.\n\n" + evidence
+    post = models.Post.objects.create(tweet_id="code2video-evidence", text=text)
+    record = {"model_name": "SenseNova 6.8 Code2Video", "categories": ["model-other"], "source_excerpt": evidence}
+    [finding] = targeted_release_findings(post=post, tweet={"text": text}, records=[record])
+    assert finding["assertions"][0]["source_excerpt"] == text
+    unrelated = text.replace("is here.\n\n", "is here. Another product launched.\n")
+    with pytest.raises(ValueError):
+        targeted_release_findings(post=post, tweet={"text": unrelated}, records=[record])
+
+
+@pytest.mark.parametrize("existing_product", [False, True])
+def test_saved_software_patch_and_desktop_launch_bind_the_independently_cited_publisher(
+    monkeypatch, tmp_path, settings, existing_product,
+):
+    import httpx
+
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import pulse_control
+    from tests.test_u18_two_role_foundation import FixedSlotTwoRoleTransport
+
+    class ReleaseTransport(FixedSlotTwoRoleTransport):
+        def messages_create(self, **kwargs):
+            response = super().messages_create(**kwargs)
+            for decision in response["decisions"].values():
+                if "post_types" in decision:
+                    decision["post_types"] = ["releases_updates"]
+            return response
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    state, runner, _ = setup_cycle(monkeypatch, sentinel=True)
+    report = ("Open WebUI (@OpenWebUI), the self-hosted AI chat platform, released version 0.13.1 on Sunday, "
+              "bringing coding agents such as Claude Code, Codex and Pi into its model picker and introducing "
+              "Tether, a new desktop companion app.")
+    detail = "Tether: an app for macOS, Windows and Linux that links your own computer to Open WebUI, with no ports to open"
+    state.post.text = report + "\n\n" + detail
+    state.post.save(update_fields=["text"])
+    publisher = models.Account.objects.create(author_id="1735429419010031616", handle="OpenWebUI", display_name="Open WebUI")
+    models.Post.objects.create(tweet_id="2125641509727019243", author=publisher, text="Thank you to our community",
+                               author_profile_bio={"entities": {"url": {"urls": [{"expanded_url": "https://openwebui.com"}]}}})
+    prior = None
+    if existing_product:
+        brand = models.Brand.objects.create(nickname="open_web_ui", display_name="Open WebUI")
+        prior = models.Product.objects.create(brand=brand, display_name="Open WebUI",
+                                             product_type=models.ProductType.objects.get(code="other"))
+
+    def reported(name, quote, version=None):
+        return {"model_name": name, "brand_id": "_unattributed", "organization_name": "Open WebUI",
+                "organization_handle": "OpenWebUI", "publisher_relation": "attributed_party", "categories": ["other"],
+                "novelty": "new_release", "source_excerpt": quote, "version": version,
+                "claim_kind": "availability", "access_channel": "software_download", "milestones": [
+                    {"claim_kind": "availability", "source_excerpt": quote, "access_channel": "software_download"}]}
+
+    runner.cfg.llm.classifier_pipeline = "two_role"
+    runner.cfg.targeted_extraction.enabled = True
+    runner._post_fetch_clients["classification"] = ReleaseTransport()
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {
+        "records": [reported("Open WebUI", report, "0.13.1"), reported("Tether", detail)],
+    }
+    companies_before = set(models.Company.objects.values_list("pk", flat=True))
+    runner._run_post_fetch([], run_id="reported-software-pair")
+    saved = {row["finding"]["observed_name"]: row["finding"] for row in read_publication_findings(state.pk)}
+    assert set(saved) == {"Open WebUI", "Tether"}
+    assert saved["Tether"]["issuer_evidence"]["source_excerpt"] == report
+    assert saved["Tether"]["issuer_evidence"]["observed_handle"] == "openwebui"
+    assert (saved["Open WebUI"]["novelty"], saved["Tether"]["novelty"]) == ("availability_update", "new_release")
+    brand = models.BrandAccount.objects.get(account=publisher, role_id="official").brand
+    assert set(models.PostBrandProduct.objects.filter(post=state.post, brand=brand).values_list(
+        "product__display_name", "product__product_type__code")) == {("Open WebUI", "other"), ("Tether", "other")}
+    if prior:
+        assert models.PostBrandProduct.objects.get(post=state.post, observed_name="Open WebUI").product_id == prior.pk
+    assert not models.CollectionJob.objects.filter(targets__target_role="exact_model").exists()
+    assert models.BrandAccount.objects.filter(role_id="official", brand=brand).count() == 1
+    assert set(models.Company.objects.values_list("pk", flat=True)) == companies_before
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    with httpx.Client(transport=httpx.MockTransport(lambda request: pytest.fail(f"Software triggered {request.url}"))) as client:
+        collection = collect_due_release_metrics(client=client, confirm_identities=True,
+            dossier_ids=[row["dossier_id"] for row in read_publication_findings(state.pk)])
+    assert collection["selected"] == 2
+    assert collection["requests"] == collection["qualified"] == collection["linked_jobs"] == 0
+    assert not models.ProductGroupMembership.objects.filter(product__brand=brand).exists()
+    assert models.PostBrandClassificationState.objects.get(post=state.post).outcome == "classified"
+
+
+def test_old_software_report_reuses_only_an_explicit_publisher_passage():
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from core.classified_product_releases import replay_saved_publisher
+
+    label = "Harbor Labs (@HarborLabs)"
+    named = label + ", the platform, released version 1.2.0, adding a new menu and introducing Dock, a desktop app."
+    detail = "Dock links the computer to Harbor Labs"
+    url = "https://x.com/Report/status/123"
+    finding = {"observed_name": "Dock", "category": "other",
+               "issuer_evidence": {"relation": "attributed_party", "observed_name": "Harbor Labs",
+                                   "source_excerpt": detail, "source_locator": url},
+               "assertions": [{"source_excerpt": detail, "source_locator": url}]}
+    original = deepcopy(finding)
+    def post(*lines):
+        return SimpleNamespace(text="\n\n".join(lines), tweet_url=url, tweet_twitter_url=None,
+                               author_handle="Report", is_retweet=False)
+    recovered = replay_saved_publisher(finding, post(named, detail))
+    assert recovered["issuer_evidence"]["observed_handle"] == "harborlabs"
+    assert recovered["issuer_evidence"]["source_excerpt"] == named
+    assert finding == original
+    assert replay_saved_publisher(finding, post(named, named, detail)) is finding
+    competitor = named.replace("adding a new menu and introducing Dock", "adding a new menu. Other Labs is introducing Dock")
+    assert replay_saved_publisher(finding, post(competitor, detail)) is finding
+    different_publisher = named + "\nHarbor Labs (@OtherOwner) introduced Dock."
+    assert replay_saved_publisher(finding, post(different_publisher, detail)) is finding
+
+
+@pytest.mark.parametrize("text,name,handle,expected", [
+    ("@seedance 2.5 Flash is now available on Clico!", "2.5 Flash", "seedance", "seedance 2.5 Flash"),
+    ("@seedance preview: 2.5 Flash is available", "2.5 Flash", "seedance", "2.5 Flash"),
+    ("@other 2.5 Flash is here", "2.5 Flash", "seedance", "2.5 Flash"),
+    ("@seedance 2.5 Flash and @seedance 2.5 Flash", "2.5 Flash", "seedance", "2.5 Flash"),
+    ("@seedance 2.5 Flashier is here", "2.5 Flash", "seedance", "2.5 Flash"),
+    ("@seedance Pixel 2 is here", "Pixel 2", "seedance", "Pixel 2"),
+])
+def test_source_attached_publisher_handle_completes_a_version_only_offering(text, name, handle, expected):
+    from core.classified_product_releases import _versioned_handle_name
+
+    assert _versioned_handle_name(text, name, handle) == expected
+
+
+def test_hosting_update_uses_literal_evidence_with_unprinted_version_separator():
+    from core.classified_product_releases import targeted_release_findings
+
+    name = "Kimi K3.1 Pro"
+    sentence = f"{name} from Moonshot AI is now available on Amazon Bedrock."
+    title = f"Introducing {name} on Amazon Bedrock: {sentence}"
+    source = title.replace("3.1", "3.\u200b1")
+    post = models.Post.objects.create(tweet_id="bedrock-citation", text=source)
+    record = {"model_name": name, "version": "K3.1 Pro", "categories": ["model-llm"],
+              "source_excerpt": title, "novelty": "availability_update", "milestones": [
+                  {"claim_kind": "availability", "access_channel": "api", "source_excerpt": sentence}]}
+    finding, = targeted_release_findings(post=post, tweet={"text":source}, records=[record])
+    assert finding["observed_name"] == name
+    assert {a["source_excerpt"] for a in finding["assertions"]} == {source, sentence.replace("3.1", "3.\u200b1")}
+    with pytest.raises(ValueError, match="ambiguous"):
+        targeted_release_findings(post=post, tweet={"text":source,"context":[{"text":title}]}, records=[record])
+
+
+@pytest.mark.parametrize("earlier_excerpt,expected_visible", [
+    ("@seedance 2.5 Flash is now available on Clico!", 1),
+    ("@another 2.5 Flash is now available on Clico!", 2),
+])
+def test_only_the_same_version_and_source_quote_collapse_on_name_correction(earlier_excerpt, expected_visible):
+    from core.product_release_dossiers import persist_classified_release_findings, read_saved_release_findings
+    from core.targeted_extraction import _merge_corrected_version_dossier
+    from tests.test_pulse_finding_persistence import finding
+
+    full = "@seedance 2.5 Flash is now available on Clico!"
+    post = models.Post.objects.create(tweet_id="hosting-correction", text=earlier_excerpt+"\n"+full)
+    source = {"kind": "post", "id": post.pk}
+    saved = []
+    for token, name, excerpt in [("a", "2.5 Flash", earlier_excerpt), ("b", "seedance 2.5 Flash", full)]:
+        item = finding()
+        item.update(finding_key=token*64, observed_name=name, version="2.5 Flash", novelty="availability_update")
+        item["assertions"][0].update(source_excerpt=excerpt, assertion_text=excerpt)
+        persist_classified_release_findings(source=source, revision_id=token*64, content_fingerprint="c"*64,
+                                            findings=[item], extraction_version="targeted")
+        saved.extend(read_saved_release_findings(source=source, revision_id=token*64))
+    for _ in range(2):
+        _merge_corrected_version_dossier(post, saved[-1])
+    assert models.EventDossier.objects.filter(merged_into__isnull=True).count() == expected_visible
+    for token in ("a", "b"):
+        assert len(read_saved_release_findings(source=source, revision_id=token*64)) == 1
+
+
+def test_hosted_distribution_reuses_only_the_named_catalog_models_publisher():
+    from core.product_availability_identity import reported_existing_offer
+
+    brand = models.Brand.objects.create(nickname="bedrock-test-publisher", display_name="Moonshot Kimi")
+    company = models.Company.objects.create(nickname="bedrock-test-company")
+    models.CompanyLabel.objects.create(company=company, locale_id="und", label="Moonshot AI")
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    product = models.Product.objects.create(brand=brand, display_name="Kimi K3.1 Pro")
+    source = "https://x.com/a/status/912818180"
+    quote = "Introducing Kimi K3.\u200b1 Pro on Amazon Bedrock: Kimi K3.\u200b1 Pro from Moonshot AI is now available on Amazon Bedrock."
+    post = models.Post.objects.create(tweet_id="912818180", text=quote, tweet_url=source)
+    item = {"observed_name":"Kimi K3.1 Pro","category":"model-llm","novelty":"availability_update",
+            "issuer_evidence":{"observed_name":"Moonshot AI"},"assertions":[{"source_excerpt":quote,"source_locator":source}]}
+    assert reported_existing_offer(post, item)[0] == product
+    assert reported_existing_offer(post, {**item,"issuer_evidence":{"observed_name":"Amazon"}}) is None
+    post.text = "It would be nice if " + quote
+    assert reported_existing_offer(post, item) is None
+    headline = "Kimi K3.1 Pro from Moonshot AI now available on Amazon Bedrock."
+    for prefix, quoted_prefix, supported in (
+        ("NEWS: ", "NEWS: ", True),
+        ("NEWS: ", "", True),
+        ("RUMOR: ", "", False),
+        ("Might happen: ", "", False),
+    ):
+        post.text = prefix + headline
+        answer = {**item, "assertions": [{"source_excerpt": quoted_prefix + headline, "source_locator": source}]}
+        assert bool(reported_existing_offer(post, answer)) is supported
+
+
+@pytest.mark.parametrize("repo, expect_lead", [("UniversityLab/SurfaceMap", True), ("UniversityLab/Framework", False)])
+def test_classified_research_model_preserves_reported_lab_and_exact_project_lead(repo, expect_lead):
+    from core.classified_product_releases import targeted_release_findings
+    from core.product_release_dossiers import persist_classified_release_findings
+
+    text = "SurfaceMap, from Example University’s CAD Lab, reconstructs faces. The team has released code and checkpoints."
+    post = models.Post.objects.create(
+        tweet_id="research-model-release", text=text + " https://t.co/project https://t.co/demo",
+        tweet_url="https://x.com/reporter/status/91001", author_handle="reporter",
+        entities={"urls": [{"url": "https://t.co/project", "expanded_url": "https://github.com/" + repo},
+                           {"url": "https://t.co/demo", "expanded_url": "https://huggingface.co/spaces/UniversityLab/SurfaceMap"}]},
+    )
+    record = {"model_name": "SurfaceMap", "source_excerpt": text, "novelty": "new_release",
+              "publisher_relation": "attributed_party", "organization_name": "Example University CAD Lab",
+              "candidate_repo_id": repo, "categories": ["model-other"]}
+    item, = targeted_release_findings(post=post, tweet={"text": post.text}, records=[record])
+    assert item["issuer_evidence"]["observed_name"] == "Example University’s CAD Lab"
+    assert not item.get("brand_id") and not item.get("candidate_repo_id")
+    # The persistence boundary receives the absolute original post locator.
+    item["issuer_evidence"]["source_locator"] = post.tweet_url
+    for assertion in item["assertions"]:
+        assertion["source_locator"] = post.tweet_url
+    for _ in range(2):
+        persist_classified_release_findings(source={"kind": "post", "id": post.pk}, revision_id="b"*64,
+            content_fingerprint="c"*64, findings=[item], extraction_version="targeted")
+    links = models.EventDossierClaim.objects.filter(scope_key__startswith="github_repo_lead:")
+    assert list(links.values_list("source_locator",flat=True)) == (["https://github.com/" + repo] if expect_lead else [])
+    if expect_lead:
+        from core.product_release_acquisition import queue_github_repository
+        assert queue_github_repository(links.get().pk).targets.get().native_identifier == repo
+    assert not models.PostBrandProduct.objects.filter(post=post).exists()

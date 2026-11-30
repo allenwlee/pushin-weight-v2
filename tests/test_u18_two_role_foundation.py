@@ -695,3 +695,63 @@ def test_selected_cycle_uses_validated_english_timestamp_and_full_catalog(monkey
         }]
     post.refresh_from_db()
     assert post.text_en == saved_english
+
+
+def test_invalid_content_retry_gets_its_own_slots_and_keeps_fresh_posts_together():
+    from x_monitor.attribution import classify_batch_pragmatics_full
+
+    tweets = _tweets(3)
+    tweets[1].update(tweet_id="2119798507867644076", text="Introducing ERNIE Evolve.",
+                     brand_ids=["ernie", "wenxin"])
+    transport = FixedSlotTwoRoleTransport()
+    rows = classify_batch_pragmatics_full(tweets, [], transport, content_retry_ids={tweets[1]["tweet_id"]})
+    assert all(row["valid"] for row in rows)
+    for role in ("content", "brand_interpretation"):
+        groups = [[p["evidence"]["source_text"] for p in c["payload"]["cases"].values()]
+                  for c in transport.calls if c["role"] == role]
+        assert sorted(groups) == sorted([["post 0", "post 2"], ["Introducing ERNIE Evolve."]])
+
+
+def test_invalid_content_retry_cannot_exceed_existing_pair_budget():
+    from monitor.cycle import _BoundedClassifierClient
+    from x_monitor.attribution import _MAX_RETRIES, classify_batch_pragmatics_full
+
+    transport = FixedSlotTwoRoleTransport()
+    client = _BoundedClassifierClient(transport, maximum_calls=2 * _MAX_RETRIES, pause_seconds=0)
+    rows = classify_batch_pragmatics_full(_tweets(3), [], client, content_retry_ids={"0"})
+    assert [row["valid"] for row in rows] == [True, False, False]
+    assert len(transport.calls) == 2
+
+
+def test_invalid_promotion_evidence_retries_only_the_post_that_failed():
+    from x_monitor.attribution import classify_batch_pragmatics_full
+
+    class BadQuoteInSharedPacket(FixedSlotTwoRoleTransport):
+        def messages_create(self, **kwargs):
+            response = super().messages_create(**kwargs)
+            if "post_promotions" in response and len(response["post_promotions"]) == 2:
+                response["post_promotions"]["P02"] = ["general"]
+                response["promoted_subjects"]["P02"] = [{
+                    "name": "ERNIE Evolve", "handle": None, "account_handle": None,
+                    "domain": None, "evidence": "This sentence is absent from the source.",
+                }]
+            return response
+
+    kimi, ernie = _tweets(2)
+    kimi.update(tweet_id="2120344750003785801", text="Kimi K3.1 Pro is on Amazon Bedrock.")
+    ernie.update(tweet_id="2119798507867644076", text="Introducing ERNIE Evolve.",
+                 brand_ids=["ernie", "wenxin"])
+    errors = []
+    transport = BadQuoteInSharedPacket()
+    initial = classify_batch_pragmatics_full(
+        [kimi, ernie], [], transport,
+        on_batch_error=lambda group, exc: errors.append(([t["tweet_id"] for t in group], str(exc))),
+    )
+    assert [row["valid"] for row in initial] == [True, False]
+    assert errors == [([ernie["tweet_id"]], "classification_content_response_invalid")]
+    assert len(transport.calls) == 2
+    retried = classify_batch_pragmatics_full(
+        [ernie, *_tweets(1)], [], transport, content_retry_ids={ernie["tweet_id"]},
+    )
+    assert all(row["valid"] for row in retried)
+    assert all("Kimi K3.1 Pro" not in str(c["payload"]["cases"]) for c in transport.calls[2:])

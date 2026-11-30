@@ -14,6 +14,69 @@ _UPLOAD_LIST = re.compile(
 _LIST_ITEM = re.compile(r"(?:[-*•]\s+)?([\w][\w.-]*)")
 
 
+def reported_existing_offer(post, finding):
+    """Reuse an exact model when its catalogued owner is the subject of the release statement."""
+    from django.db.models import Q
+
+    from core.models import Product
+    from core.product_release_findings import visible_version_text
+
+    name = finding.get("observed_name")
+    issuer = finding.get("issuer_evidence") or {}
+    if (not name or post.is_retweet or finding.get("brand_candidate_id")
+            or finding.get("category") not in {"model-llm", "model-other"}
+            or finding.get("novelty") == "unresolved"):
+        return None
+    statement = re.compile(
+        r"(?P<publisher>[\w.-]+(?: [A-Z][\w.-]*){0,4}) (?:just |has )?"
+        r"(?:released|shipped|launched|open-sourced) " + re.escape(name) + r"(?![\w.-])"
+    )
+    # A host is distinct from the model publisher explicitly named after "from".
+    hosting = re.compile(r"(?:NEWS:\s*)?(?:Introducing " + re.escape(name) + r" on [^:\n]{1,80}:\s*)?"
+                         + re.escape(name) + r" from (?P<publisher>[\w.-]+(?: [\w.-]+){0,4}?) "
+                         r"(?:is (?:now )?|now )available on [\w]", re.IGNORECASE)
+    evidence = {}
+    for assertion in finding.get("assertions", ()):
+        excerpt = assertion["source_excerpt"]
+        locator = assertion["source_locator"]
+        if not locator or locator not in {post.tweet_url, post.tweet_twitter_url} or not excerpt:
+            continue
+        # The assertion must start a sentence in the stored post. A clipped
+        # quotation after "might", for example, cannot establish the publisher.
+        if (post.text or "").count(excerpt) != 1:
+            continue
+        before = post.text[:post.text.index(excerpt)].rstrip(" \t")
+        match = (hosting.match(visible_version_text(excerpt))
+                 if finding.get("novelty") == "availability_update" else None)
+        if issuer.get("observed_name"):
+            if not match or issuer["observed_name"].casefold() != match["publisher"].casefold():
+                continue
+        else:
+            match = match or statement.match(excerpt)
+        at_sentence_start = not before or before.endswith((".", "!", "?", "\n"))
+        if match and (at_sentence_start or (
+            finding.get("novelty") == "availability_update" and before.strip().casefold() == "news:"
+        )):
+            evidence.setdefault(match["publisher"], (locator, excerpt))
+    if len(evidence) != 1:
+        return None
+    [(publisher, (locator, excerpt))] = evidence.items()
+    products = list(Product.objects.filter(display_name__iexact=name, brand__is_sentinel=False)
+                    .select_related("brand")[:2])
+    if len(products) != 1:
+        return None
+    product = products[0]
+    if finding.get("brand_id") and finding["brand_id"] != product.brand_id:
+        return None
+    if (publisher.casefold() not in {str(label or "").casefold() for label in
+            (product.brand_id, product.brand.display_name, product.brand.display_name_en, product.brand.display_name_zh_cn)}
+            and not product.brand.companies.filter(Q(company__nickname__iexact=publisher)
+                    | Q(company__labels__label__iexact=publisher)).exists()):
+        return None
+    return product, {"relation": "attributed_party", "observed_name": publisher,
+                     "source_excerpt": excerpt, "source_locator": locator}
+
+
 def names_uploaded_model(text, finding):
     issuer = finding.get("issuer_evidence") or {}
     lines = (text or "").strip().splitlines()
@@ -158,3 +221,124 @@ def saved_upload_source(post, finding, claim_id, dossier):
         row["finding"]["issuer_evidence"],
         row["anchor_claim_id"],
     )
+
+
+WEIGHTS_DELIVERY_VERSION = "pulse-official-weights-v1"
+
+
+def _weights_delivery_excerpt(post, name):
+    """A present-tense publisher delivery must link the exact named weights."""
+    from core.product_verification import _repo_from_hf_url
+    from core.release_publisher_recovery import _offering_key, _urls
+
+    line = (post.text or "").strip().partition("\n")[0].strip()
+    if not re.fullmatch(
+        r"(?:(?:we are|we['’]re|I am|I['’]m) )?releasing (?:the |our )?(?:model )?"
+        r"weights (?:of|for) " + re.escape(name) + r"\s*[:—-]?\s+https://[^\s]+",
+        line,
+        re.IGNORECASE,
+    ):
+        return None
+    urls = _urls({"text": line, "entities": post.entities})
+    repos = {
+        repo.casefold()
+        for url in urls
+        if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
+    }
+    if len(repos) != 1 or _offering_key(repos.pop().split("/")[1]) != _offering_key(
+        name
+    ):
+        return None
+    return line
+
+
+def record_saved_weights_availability(release, now):
+    """Attach the authenticated delivery to the existing release, independently of launch."""
+    from django.db import transaction
+    from django.db.models import Max
+
+    from core.event_dossiers import add_claim, attach_source
+    from core.models import EventDossierClaim
+    from core.release_chart_handoff import lock_catalog_release
+    from core.release_provider_identity import release_product_query
+
+    product = release_product_query().get(product_key=release.product_key)
+    if (
+        not product.display_name
+        or product.brand_id != release.brand_id
+        or product.product_type_code not in {"model-llm", "model-other"}
+    ):
+        return False
+    scope = f"pulse-weights-availability-v1:{product.product_key}"
+    prior = EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=release.dossier_id,
+        reported_product=product,
+        scope_key=scope,
+        extraction_version=WEIGHTS_DELIVERY_VERSION,
+    )
+    if prior.exists():
+        return False
+    reported_at = Post.objects.filter(
+        event_dossier_sources__event_dossier_id=release.dossier_id,
+        product_edges__product=product,
+        product_edges__brand_id=release.brand_id,
+        text__icontains="weights",
+        created_at__lte=now,
+    ).aggregate(latest=Max("created_at"))["latest"]
+    if reported_at is None:
+        return False
+    owners = BrandAccount.objects.filter(
+        brand_id=release.brand_id, role_id="official", account__data_source_id="x"
+    ).values("account_id")
+    sources = Post.objects.filter(
+        author_id__in=owners,
+        created_at__lte=reported_at,
+        text__icontains=product.display_name,
+    ).filter(
+        text__iregex=r"^\s*((we are|we['’]re|I am|I['’]m) )?releasing (the |our )?(model )?weights "
+    )
+    sources = (
+        sources.exclude(is_quote=True)
+        .exclude(is_retweet=True)
+        .filter(quoted_status_id__isnull=True)
+        .order_by("created_at", "pk")
+    )
+    for source in sources.only(
+        "pk", "text", "entities", "created_at", "author_handle", "tweet_url"
+    )[:8]:
+        excerpt = _weights_delivery_excerpt(source, product.display_name)
+        if not excerpt:
+            continue
+        with transaction.atomic():
+            lock_catalog_release(release)
+            source = (
+                sources.select_for_update()
+                .filter(pk=source.pk)
+                .only("text", "entities", "created_at", "tweet_url")
+                .first()
+            )
+            excerpt = (
+                _weights_delivery_excerpt(source, product.display_name)
+                if source
+                else None
+            )
+            if prior.exists() or not excerpt:
+                return False
+            linked = attach_source(release.dossier_id, post_id=source.pk)
+            locator = source.tweet_url or f"https://x.com/i/status/{source.pk}"
+            add_claim(
+                linked.pk,
+                claim_kind="availability",
+                access_channel="weights",
+                scope_key=scope,
+                assertion_text=excerpt,
+                source_excerpt=excerpt,
+                source_locator=locator,
+                effective_precision="datetime",
+                effective_at=source.created_at,
+                reported_product_id=product.pk,
+                reported_brand_id=release.brand_id,
+                extraction_version=WEIGHTS_DELIVERY_VERSION,
+            )
+            return True
+    return False

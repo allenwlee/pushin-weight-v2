@@ -151,6 +151,11 @@ def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def visible_version_text(text):
+    """Remove the zero-width line break some publishers insert inside a decimal version."""
+    return re.sub(r"(?<=\d\.)\u200b(?=\d)", "", text)
+
+
 def finding_identity(source, *, observed_name, version, variant, assertions):
     """Identity of validated source passages, before mapping keys to URLs."""
     anchors = sorted({(fact["source_locator"], fact["source_excerpt"], fact["claim_kind"]) for fact in assertions})
@@ -159,13 +164,25 @@ def finding_identity(source, *, observed_name, version, variant, assertions):
     return hashlib.sha256(_encoded(packet).encode()).hexdigest()
 
 
-def cited_publisher_handle(name, excerpt):
+def cited_builder(offering, excerpt):
+    if not offering or not isinstance(excerpt, str):
+        return None
+    match = re.match(r"Introducing\s+" + re.escape(offering)
+                     + r"[.!]\s+Built by @([A-Za-z0-9_]{1,15})(?=[.!](?:\s|$)|,?\s+powered by\b|\n|$)",
+                     excerpt, re.IGNORECASE)
+    return match[1] if match else None
+
+
+def cited_publisher_handle(name, excerpt, *, offering=None):
     """A handle directly paired with the cited publisher in its source passage."""
     if not isinstance(name, str) or not name or not isinstance(excerpt, str):
         return None
     matches = {handle.lower() for handle in re.findall(
         rf"(?<![\w@]){re.escape(name)}\s*\(@([A-Za-z0-9_]{{1,15}})\)", excerpt
     )}
+    builder = cited_builder(offering, excerpt)
+    if builder == name:
+        matches.add(builder.casefold())
     return matches.pop() if len(matches) == 1 else None
 
 
@@ -286,7 +303,7 @@ def parse_release_findings(value, *, source, passages, allowed_channels, limits)
             fact_keys.add(fact_key)
             facts.append(fact)
         for name in names.values():
-            if name is not None and not any(name in passage for passage in cited_passages):
+            if name is not None and not any(name in passage or name in visible_version_text(passage) for passage in cited_passages):
                 raise ValueError("finding_name_not_supplied")
         finding_key = finding_identity(canonical_source, **names, assertions=facts)
         if finding_key in keys:

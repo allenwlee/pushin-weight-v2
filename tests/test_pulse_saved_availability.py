@@ -186,3 +186,168 @@ def test_saved_upload_needs_unambiguous_compatible_evidence(velqora_evidence, sc
     assert not models.PostBrandProduct.objects.filter(
         post_id=follow_up, observed_name=NAMES[0]
     ).exists()
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "case", ["actual", "planned", "reporter", "sibling", "after_report"]
+)
+def test_saved_weights_delivery_is_a_separate_pulse_date(settings, monkeypatch, case):
+    from datetime import UTC, date, datetime
+
+    import httpx
+    from django.utils import timezone
+
+    from core import models
+    from core.event_dossiers import ProductReleaseInput, add_claim, attach_source
+    from core.pulse_readers import _dates
+    from core.release_chart_collection import collect_due_release_metrics
+    from core.release_chart_handoff import resolve_release
+    from core.release_provider_identity import bind_hf_publisher
+    from tests.product_factory import product_type_fields
+    from tests.test_event_dossiers import claim, dossier, review
+
+    settings.BENCHMARK_COLLECTION_ENABLED = False
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    monkeypatch.setattr("core.release_catalog_discovery.CATALOGS", {})
+    brand, _ = models.Brand.objects.get_or_create(nickname="moonshot_kimi")
+    bind_hf_publisher(brand.pk, "moonshotai", "https://huggingface.co/moonshotai")
+    model = "Kimi K3.1 Pro"
+    product = models.Product.objects.create(
+        brand=brand,
+        display_name=model,
+        **product_type_fields(models.Product, "model-llm"),
+    )
+    publisher = models.Account.objects.create(
+        author_id="1863959670169501696", handle="Kimi_Moonshot"
+    )
+    reporter = models.Account.objects.create(
+        author_id="2103747262266347520", handle="newsroom"
+    )
+    official_role, _ = models.Role.objects.get_or_create(pk="official")
+    models.BrandAccount.objects.create(
+        brand=brand, account=publisher, role=official_role
+    )
+    event = dossier("kimi-weights-launch")
+    launch_day = date(2026, 10, 23)
+    launch = claim(
+        event,
+        key="original-launch",
+        effective_date=launch_day,
+        effective_precision="day",
+    )
+    review(
+        event,
+        launch,
+        review_state="confirmed",
+        product_release=ProductReleaseInput(
+            observed_name=model,
+            product_key=product.product_key,
+            disclosure_state="announced",
+            availability_state="available",
+        ),
+    )
+    plan = add_claim(
+        launch.event_dossier_source_id,
+        claim_kind="availability",
+        scope_key="planned-weights",
+        assertion_text="We will release the weights on Nov 4",
+        source_excerpt="We will release the weights on Nov 4",
+        access_channel="weights",
+        effective_precision="unknown",
+        extraction_version="classifier",
+    )
+    report = models.Post.objects.create(
+        tweet_id="2119405957600116873",
+        author=reporter,
+        created_at=datetime(2026, 11, 8, tzinfo=UTC),
+        text="Moonshot shipped Kimi K3.1 Pro's weights on Nov 4, as promised.",
+    )
+    report_source = attach_source(event.pk, post_id=report.pk)
+    add_claim(
+        report_source.pk,
+        claim_kind="release_context",
+        scope_key="pulse-novelty-v1:saved-new",
+        assertion_text="new_release",
+        source_excerpt=report.text,
+        extraction_version="retained",
+    )
+    models.PostBrandProduct.objects.create(
+        post=report,
+        product=product,
+        brand=brand,
+        observed_name=model,
+        verification_policy_version="exact-catalog-match-v1",
+    )
+    posted = datetime(2026, 11, 4, 16, 0, 35, tzinfo=UTC)
+    line = (
+        "Releasing the model weights of "
+        + (model + " Turbo" if case == "sibling" else model)
+        + ": https://t.co/tJXcYUeSCj"
+    )
+    if case == "planned":
+        line = "We will be releasing the model weights of Kimi K3.1 Pro tomorrow."
+    actual = models.Post.objects.create(
+        tweet_id="2118010528123773297",
+        author=reporter if case == "reporter" else publisher,
+        author_handle="newsroom" if case == "reporter" else "Kimi_Moonshot",
+        text=line + "\nWe'll keep advancing open intelligence.",
+        entities={
+            "urls": [
+                {
+                    "url": "https://t.co/tJXcYUeSCj",
+                    "expanded_url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro",
+                }
+            ]
+        },
+        created_at=datetime(2026, 11, 9, tzinfo=UTC)
+        if case == "after_report"
+        else posted,
+    )
+
+    def respond(request):
+        if request.url.path == "/api/models/moonshotai/Kimi-K3.1-Pro":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "moonshotai/Kimi-K3.1-Pro",
+                    "author": "moonshotai",
+                    "_id": "6adc751474207f6405821817",
+                    "private": False,
+                    "createdAt": "2026-10-24T01:00:00Z",
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        for _ in range(2):
+            result = collect_due_release_metrics(client=client, confirm_identities=True)
+            assert result["selected"] == 1
+    dates = models.EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier=event,
+        claim_kind_reference__code="availability",
+        release_access_channel_reference__code="weights",
+    )
+    assert dates.filter(pk=plan.pk, effective_precision="unknown").exists()
+    delivered = dates.filter(event_dossier_source__post=actual)
+    if case == "actual":
+        assert list(
+            delivered.values_list(
+                "effective_precision", "effective_at", "source_excerpt"
+            )
+        ) == [("datetime", posted, line)]
+        assert any(
+            r["kind"] == "availability" and r["access_channel"] == "weights"
+            for r in _dates([event.pk], timezone.now())[event.pk]
+        )
+    else:
+        assert not delivered.exists()
+    product.refresh_from_db()
+    assert product.repo_id == ("moonshotai/Kimi-K3.1-Pro" if case == "actual" else None)
+    assert resolve_release(event.pk).date == launch_day
+    assert models.EventDossier.objects.count() == 1
+    assert (
+        report_source.claims.get(scope_key="pulse-novelty-v1:saved-new").assertion_text
+        == "new_release"
+    )

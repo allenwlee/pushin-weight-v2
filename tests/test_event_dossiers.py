@@ -322,6 +322,38 @@ def test_availability_claim_keeps_independent_channel_and_timezone():
     assert "access_channel_id" not in shown[0]
 
 
+def test_every_extractor_access_channel_survives_the_dossier_write():
+    from core.shared_vocabulary import load_seed_rows, seed_shared_vocabulary
+    from x_monitor.compressed_classifier_prompts import CHANNEL_MEANINGS
+
+    event = dossier("all-extractor-channels")
+    source = attach_source(event.pk, post_id=post("channel-evidence").pk)
+    existing = dict(models.ReleaseAccessChannel.objects.values_list("code", "pk"))
+    seed = load_seed_rows()["release_access_channels"]
+    assert {row["code"] for row in seed} == set(CHANNEL_MEANINGS)
+    seed_shared_vocabulary(catalogues=("release_access_channels",))
+
+    for channel, description in CHANNEL_MEANINGS.items():
+        values = {
+            "claim_kind": "availability",
+            "scope_key": "channel",
+            "assertion_text": description,
+            "source_excerpt": description,
+            "extraction_version": "test-v1",
+            "access_channel": channel,
+        }
+        saved = add_claim(source.pk, **values)
+        assert saved.release_access_channel_reference.code == channel
+        assert add_claim(source.pk, **values).pk == saved.pk
+
+    channels = dict(models.ReleaseAccessChannel.objects.values_list("code", "pk"))
+    assert existing.items() <= channels.items()
+    current = read_current_evidence(event.pk)
+    assert {row["access_channel"] for row in current["claims"]} == set(CHANNEL_MEANINGS)
+    with pytest.raises(ValueError, match="Unknown release access channel"):
+        add_claim(source.pk, **{**values, "access_channel": "unregistered"})
+
+
 def test_post_backed_observation_canonicalizes_to_post_membership():
     from tests.test_benchmark_download_db_models import measurement
 

@@ -318,6 +318,29 @@ def project_finding_novelty(anchor, finding):
               source_archive_id=anchor.source_archive_id)
 
 
+
+def _persist_reported_model_repo(source, finding):
+    from core.product_release_pipeline import retain_github_lead
+    from core.release_github_identity import _path
+    from core.release_publisher_recovery import _offering_key, _urls
+
+    post = source.post
+    name = finding.get("observed_name")
+    if (not name or post.is_retweet or finding.get("novelty") not in
+            {"new_release", "availability_update", "historical_release"}):
+        return
+    matches = {}
+    for url in _urls({"text": post.text, "entities": post.entities}):
+        parts = _path(url)
+        if parts and parts[1] and _offering_key(parts[1]) == _offering_key(name):
+            repository = "/".join(parts)
+            matches.setdefault(repository.casefold(), (repository, url))
+    if len(matches) == 1:
+        latest = source.event_dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
+        repository, url = next(iter(matches.values()))
+        retain_github_lead(source, repository, url, enqueue=not latest or latest.outcome not in {"non_release", "scam"})
+
+
 @transaction.atomic
 def persist_classified_release_findings(
     *, source, revision_id, content_fingerprint, findings, extraction_version
@@ -408,7 +431,7 @@ def persist_classified_release_findings(
                 or ("observed_handle" in issuer and (
                     issuer["relation"] != "attributed_party" or not issuer["observed_handle"]
                     or issuer["observed_handle"] != cited_publisher_handle(
-                        issuer["observed_name"], issuer["source_excerpt"])
+                        issuer["observed_name"], issuer["source_excerpt"], offering=finding["observed_name"])
                 ))
                 or issuer["relation"] not in {"source_author", "attributed_party"}
             ):
@@ -550,6 +573,7 @@ def persist_classified_release_findings(
             from core.product_release_acquisition import queue_after_commit
 
             queue_after_commit(anchor.pk, exact_only=True)
+            _persist_reported_model_repo(linked, finding)
         claim_ids = []
         if issuer is not None:
             issuer_claim = add_claim(

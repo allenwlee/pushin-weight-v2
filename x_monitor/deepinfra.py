@@ -536,6 +536,7 @@ class DeepInfraChatCompletionsClient:
         seed: int | None = None,
         reasoning_effort: str | None = None,
         response_schema: dict[str, Any] | None = None,
+        response_schema_name: str | None = None,
         **_ignored: Any,
     ) -> dict[str, Any]:
         if model is not None and model != self.model:
@@ -572,7 +573,14 @@ class DeepInfraChatCompletionsClient:
                     "schema": deepcopy(response_schema),
                 },
             }
-        elif response_schema is not None:
+        elif (self.request_profile == "deepseek_0731" and response_schema_name == "product_release_records"
+              and isinstance(response_schema, dict) and response_schema.get("type") == "object"):
+            request["response_format"] = {
+                "type": "json_schema", "json_schema": {
+                    "name": response_schema_name, "strict": True, "schema": deepcopy(response_schema),
+                },
+            }
+        elif response_schema is not None or response_schema_name is not None:
             raise DeepInfraPermanentError("deepinfra_response_schema_unsupported")
         elif self.request_profile and self.request_profile.startswith("headline_"):
             request["service_tier"] = profile["service_tier"]

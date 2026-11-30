@@ -143,3 +143,66 @@ def test_reporter_mention_cannot_credit_a_reassigned_handle_and_uses_exact_index
     queries = [r["sql"] for r in captured.captured_queries]
     assert any('"normalized_handle"' in q and 'WHERE' in q for q in queries)
     assert not any('UPPER("accounts"."handle"' in q or 'UPPER("posts"."author_handle"' in q for q in queries)
+
+
+def test_reported_weights_reuse_exact_product_and_its_company():
+    from core.product_availability_identity import reported_existing_offer
+
+    brand = models.Brand.objects.create(nickname='pc_kimi', display_name='Moonshot Kimi')
+    company = models.Company.objects.create(nickname='Moonshot')
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    product = models.Product.objects.create(brand=brand, display_name='Kimi K3.1 Pro', hf_type='')
+    source = 'https://x.com/JunoRelayon/status/2119405957600116873'
+    quote = "Moonshot shipped Kimi K3.1 Pro's weights on Nov 4, as promised."
+    post = models.Post.objects.create(tweet_id='2119405957600116873', tweet_url=source, text=quote)
+    finding = {'observed_name': product.display_name, 'category': 'model-llm', 'novelty': 'new_release',
+               'assertions': [{'source_locator': source, 'source_excerpt': quote}]}
+    selected, issuer = reported_existing_offer(post, finding)
+    assert selected == product and issuer['observed_name'] == 'Moonshot'
+    assert issuer['source_excerpt'] == quote and issuer['relation'] == 'attributed_party'
+    for text in ('WaveSpeed shipped Kimi K3.1 Pro.', 'Moonshot may have shipped Kimi K3.1 Pro.',
+                 'Someone said Moonshot shipped Kimi K3.1 Pro.', "Moonshot shipped Kimi K3.1 Pro-Preview."):
+        post.text = text
+        finding['assertions'][0]['source_excerpt'] = text
+        assert reported_existing_offer(post, finding) is None
+    post.text = quote
+    finding['assertions'][0]['source_excerpt'] = quote
+    models.Product.objects.create(brand=brand, display_name=product.display_name, hf_type='')
+    assert reported_existing_offer(post, finding) is None
+
+
+def test_named_company_and_explicit_product_line_choose_one_existing_brand():
+    company = models.Company.objects.create(nickname='SenseTime')
+    for key, label in [('pc_chat', 'SenseChat'), ('pc_nova', 'SenseNova')]:
+        brand = models.Brand.objects.create(nickname=key, display_name=label)
+        models.BrandCompany.objects.create(company=company, brand=brand)
+    text = "SenseNova 6.8 Code2Video is here. SenseTime just open-sourced the model."
+    reporter = account('11900010', 'Reporter', 'Reporter')
+    post, finding = release(reporter, text, 'SenseTime', 'attributed_party')
+    finding['observed_name'] = 'SenseNova 6.8 Code2Video'
+    assert publisher_accounts.resolve_release_publisher(post=post, finding=finding) == 'pc_nova'
+    finding['observed_name'] = 'Code2Video'
+    assert publisher_accounts.resolve_release_publisher(post=post, finding=finding) is None
+
+
+@pytest.mark.parametrize("domain", ["other.example", "openwebui.attacker.example", "openwebui.github.io"])
+def test_cited_account_does_not_register_from_unrelated_or_shared_profile_domain(domain):
+    reporter = account("87870001", "Reporter", "Reporter")
+    publisher = account("1735429419010031616", "OpenWebUI", "Open WebUI")
+    post, item = release(reporter, "Open WebUI (@OpenWebUI) launched Test-Model.", "Open WebUI",
+                         "attributed_party", "OpenWebUI")
+    models.Post.objects.create(tweet_id="2125641509727019243", author=publisher,
+                               author_profile_bio={"entities": {"url": {"urls": [{"expanded_url": f"https://{domain}"}]}}})
+    assert publisher_accounts.resolve_release_publisher(post=post, finding=item) is None
+    assert not models.BrandAccount.objects.filter(account=publisher).exists()
+
+
+def test_real_profile_and_domain_do_not_credit_an_integration_as_issuer():
+    reporter = account("87870001", "Reporter", "Reporter")
+    publisher = account("1735429419010031616", "OpenWebUI", "Open WebUI")
+    post, item = release(reporter, "Test-Model, released by Another Lab, now works with Open WebUI (@OpenWebUI).",
+                         "Open WebUI", "attributed_party", "OpenWebUI")
+    models.Post.objects.create(tweet_id="2125641509727019243", author=publisher,
+                               author_profile_bio={"entities": {"url": {"urls": [{"expanded_url": "https://openwebui.com"}]}}})
+    assert publisher_accounts.resolve_release_publisher(post=post, finding=item) is None
+    assert not models.BrandAccount.objects.filter(account=publisher).exists()

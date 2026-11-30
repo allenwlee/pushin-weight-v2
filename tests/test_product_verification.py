@@ -465,6 +465,22 @@ def test_source_repo_evidence_requires_exact_safe_hf_link():
     assert source_repo_evidence(post, "MiniMaxAI/Other")["exact_hf_repo_link"] is False
 
 
+def test_x_expanded_http_hub_link_identifies_only_the_exact_public_model():
+    post = Post.objects.create(
+        tweet_id="expanded-http-hub", text="Weights https://t.co/weights",
+        entities={"urls": [{"url": "https://t.co/weights",
+                            "expanded_url": "http://huggingface.co/Lab/H3-Image"}]},
+    )
+    assert source_repo_evidence(post, "Lab/H3-Image")["matched_hf_urls"] == [
+        "http://huggingface.co/Lab/H3-Image"
+    ]
+    for url in ("http://huggingface.co:8080/Lab/H3-Image",
+                "http://huggingface.co.example/Lab/H3-Image",
+                "http://huggingface.co/spaces/Lab/H3-Image"):
+        post.entities = {"urls": [{"expanded_url": url}]}
+        assert not source_repo_evidence(post, "Lab/H3-Image")["exact_hf_repo_link"]
+
+
 def test_hf_socials_requires_exact_org_shape_and_never_follows_payload_urls():
     calls = []
 

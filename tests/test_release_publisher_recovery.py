@@ -566,3 +566,287 @@ def test_launch_page_distinguishes_hf_publisher_profile_from_related_links(case)
         )
     else:
         assert article is None
+
+
+def test_saved_pruna_original_qualifies_exact_offering_and_announcement_time():
+    from datetime import datetime
+
+    from core.release_publisher_recovery import _announcement_effective, _original_post
+
+    published = datetime.fromisoformat("2026-11-03T17:01:52+00:00")
+    text = (
+        "Today, we open-source P-H3-Image, an image generation and editing model "
+        "built from MiniMax-H3 by @MiniMax_AI."
+    )
+    raw = {
+        "id": "2117663564487926043", "author_handle": "PrunaAI",
+        "author_id": "1647142216857419776", "text": text,
+    }
+    assert _original_post(raw, "PrunaAI", "P-H3-Image")
+    assert _announcement_effective(text, published) == {
+        "effective_precision": "datetime", "effective_at": published,
+    }
+    assert not _original_post(raw, "PrunaAI", "MiniMax-H3")
+    assert not _original_post(raw, "MiniMax_AI", "P-H3-Image")
+    assert not _original_post({**raw, "is_quote": True}, "PrunaAI", "P-H3-Image")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Today, we open-source P-H3-Image-Pro, an image generation model.",
+        "Today, we may open-source P-H3-Image.",
+        "Today, we plan to open-source P-H3-Image.",
+        "Today, we open-source P-H3-Image on 2026-12-01.",
+        "Today, we open-source P-H3-Image, if approved.",
+        "Today, PrunaAI open-sourced P-H3-Image.",
+    ],
+)
+def test_unconfirmed_or_other_pruna_offering_cannot_get_a_launch_time(text):
+    from datetime import datetime
+
+    from core.release_publisher_recovery import _announcement_effective, _original_post
+
+    raw = {"author_handle": "PrunaAI", "author_id": "123", "text": text}
+    published = datetime.fromisoformat("2026-11-03T17:01:52+00:00")
+    assert not _original_post(raw, "PrunaAI", "P-H3-Image")
+    if " if approved" in text or " on 2026-12-01" in text:
+        assert _announcement_effective(text, published) is None
+
+
+@pytest.mark.parametrize("opening, expected", [
+    ("It’s here! Introducing Studio Image, and we’re releasing the model weights!", True),
+    ("The reporter said! Introducing Studio Image, and we’re releasing the model weights!", False),
+    ("It’s here! Introducing Studio Image Pro, our new model.", False),
+])
+def test_publisher_launch_after_short_intro_on_same_line(opening, expected):
+    from core.release_publisher_recovery import _original_announcement_line
+    post = {"author_id": "1234", "author_handle": "Studio", "text": opening}
+    assert _original_announcement_line(post, "Studio", "Studio Image") == (opening if expected else None)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.requires_postgres
+def test_sensenova_unicode_original_is_selected_by_publisher_and_source_time():
+    from datetime import datetime, timedelta
+
+    from core import models
+    from core.release_publisher_recovery import (
+        _original_announcement_line,
+        _saved_originals,
+    )
+    from tests.test_release_publisher_identity import account
+
+    original_time = datetime.fromisoformat("2026-10-28T14:09:24+00:00")
+    author = account("1019503378517200897", "SenseTime_AI", "SenseTime")
+    other = account("9036001", "another_account", "Other")
+    headline = "Introducing 𝗦𝗲𝗻𝘀𝗲𝗡𝗼𝘃𝗮 𝟲.𝟴 𝗖𝗼𝗱𝗲𝟮𝗩𝗶𝗱𝗲𝗼, a video model."
+    text = "🎬 𝗗𝗲𝘀𝗰𝗿𝗶𝗯𝗲 𝘆𝗼𝘂𝗿 𝗶𝗱𝗲𝗮. 𝗔𝗜 𝘄𝗿𝗶𝘁𝗲𝘀 𝘁𝗵𝗲 𝗰𝗼𝗱𝗲. 𝗧𝗵𝗲 𝗰𝗼𝗱𝗲 𝗿𝗲𝗻𝗱𝗲𝗿𝘀 𝘁𝗵𝗲 𝘃𝗶𝗱𝗲𝗼.\n" + headline
+    report = models.Post.objects.create(
+        tweet_id="1980001101", author=author, author_handle=author.handle,
+        text="Our launch recap.", created_at=original_time + timedelta(days=11),
+    )
+    for key, acct, when, content in (
+        ("2115445835068748044", author, original_time, text),
+        ("1980001102", other, original_time, text),
+        ("1980001103", author, report.created_at + timedelta(days=1), text),
+        ("1980001104", author, original_time, text.replace("𝗖𝗼𝗱𝗲𝟮𝗩𝗶𝗱𝗲𝗼,", "𝗖𝗼𝗱𝗲𝟮𝗩𝗶𝗱𝗲𝗼-Pro,")),
+        ("1980001105", author, original_time, "The developer wrote:\n" + headline),
+    ):
+        models.Post.objects.create(tweet_id=key, author=acct, author_handle=acct.handle, created_at=when, text=content)
+
+    found = list(_saved_originals(author.handle, "SenseNova 6.8 Code2Video", report))
+    assert [row.pk for row, _ in found] == ["2115445835068748044"]
+    assert found[0][1]["text"] == text
+    assert _original_announcement_line(found[0][1], author.handle, "SenseNova 6.8 Code2Video") == headline
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_reported_model_repo_needs_exact_p2_product_official_author_and_namespace():
+    from core import models
+    from core.release_publisher_recovery import (
+        _confirmed_original_product,
+        _publisher_model_repo,
+    )
+    from tests.test_release_publisher_identity import account
+
+    brand = models.Brand.objects.create(nickname="pc_sense", display_name="SenseNova")
+    company = models.Company.objects.create(nickname="SenseTime")
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    product = models.Product.objects.create(brand=brand, display_name="SenseNova 6.8 Code2Video", hf_type="")
+    publisher = account("1019503378517200897", "SenseTime_AI", "SenseTime")
+    reporter = account("923445", "a_reporter", "Reporter")
+    report = models.Post.objects.create(tweet_id="2119429592985563277", author=reporter)
+    official, _ = models.Role.objects.get_or_create(pk="official")
+    models.BrandAccount.objects.create(brand=brand, account=publisher, role=official)
+    hf = models.Account.objects.create(data_source_id="hf", external_identifier="sensenova", normalized_identifier="sensenova")
+    ownership = models.CompanyAccount.objects.create(company=company, account=hf, role=official, ownership_confirmed=True)
+    models.PostBrandProduct.objects.create(post=report, brand=brand, product=product, observed_name=product.display_name,
+                                           verification_policy_version="p2-test")
+    assert _confirmed_original_product(report, publisher, product.display_name) == product
+    assert _confirmed_original_product(report, reporter, product.display_name) is None
+    assert _confirmed_original_product(report, publisher, product.display_name + "-Preview") is None
+    repo = "sensenova/SenseNova-6.8-Code2Video"
+    url = "https://huggingface.co/" + repo
+    def match(url):
+        return _publisher_model_repo([url], product.display_name, publisher.handle, product)
+    assert match(url) == repo
+    assert match(url + "-Preview") is None
+    assert match(url.replace("co/sensenova/", "co/other-owner/")) is None
+    ownership.ownership_confirmed = False
+    ownership.save(update_fields=["ownership_confirmed"])
+    assert match(url) is None
+    ownership.delete()
+    other = models.Company.objects.create(nickname="OtherCompany")
+    models.CompanyAccount.objects.create(company=other, account=hf, role=official, ownership_confirmed=True)
+    assert match(url) is None
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            "**Sulphur 3**\nAn uncensored video generation model based on MiniMax H3.\nFollow us on **[X](https://x.com/FusionCow11)**",
+            ("fusioncow11", "model-other"),
+        ),
+        ("Thanks to [X](https://x.com/BaseLab) for our base.", None),
+        ("Follow us on [X](https://x.com/FusionCow11/status/123)", None),
+        ("Follow us on [X](https://example.org/FusionCow11)", None),
+        (
+            "Follow us on [X](https://x.com/First)\nFollow us on [X](https://x.com/Second)",
+            None,
+        ),
+        (
+            "Follow us on [X](https://x.com/Lab)\nWe evaluated a competing video generation model.",
+            ("lab", None),
+        ),
+    ],
+)
+def test_card_requires_a_single_explicit_publisher_contact(body, expected):
+    from core.release_publisher_recovery import _card_publisher_contact
+
+    assert _card_publisher_contact(body) == expected
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("reciprocal, profile, resolved", [(True, None, True), (False, None, False),
+    (False, {"id":"887776665500001","handle":"FusionCow11","name":"SulphurAI"}, True),
+    (False, {"id":"887776665500001","handle":"FusionCow11","name":"Someone else"}, False)])
+def test_source_linked_model_card_and_dedicated_x_account_resolve_only_the_exact_release(
+    monkeypatch, settings, reciprocal, profile, resolved
+):
+    from datetime import timedelta
+
+    import httpx
+    from django.utils import timezone
+
+    from core import models
+    from core import release_publisher_recovery as recovery
+    from core.classified_product_releases import read_publication_findings
+    from core.release_chart_collection import collect_due_release_metrics
+    from tests.test_classified_product_releases import setup_cycle
+    from tests.test_u18_two_role_foundation import FixedSlotTwoRoleTransport
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    state, runner, _ = setup_cycle(monkeypatch)
+    report = state.post
+    name, repo = "Sulphur-3", "SulphurAI/Sulphur-3"
+    url = "https://huggingface.co/" + repo
+    text = "The video model Sulphur-3 is now released. " + url
+    report.text, report.author_handle, report.created_at = (
+        text,
+        "Reporter",
+        timezone.now(),
+    )
+    report.save(update_fields=["text", "author_handle", "created_at"])
+    runner.cfg.llm.classifier_pipeline = "two_role"
+    runner.cfg.targeted_extraction.enabled = True
+
+    class ReleaseTransport(FixedSlotTwoRoleTransport):
+        def messages_create(self, **kwargs):
+            response = super().messages_create(**kwargs)
+            for decision in response["decisions"].values():
+                if "post_types" in decision:
+                    decision["post_types"] = ["releases_updates"]
+            return response
+
+    runner._post_fetch_clients["classification"] = ReleaseTransport()
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {
+        "records": [
+            {
+                "model_name": name,
+                "source_excerpt": text,
+                "categories": ["model-llm"],
+                "novelty": "new_release",
+            }
+        ]
+    }
+    runner._run_post_fetch([], run_id="cold-repo-account")
+    (row,) = read_publication_findings(report.pk)
+    anchor = models.EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+    pub = {
+        "id": "998877665500001",
+        "author_id": "887776665500001",
+        "author_name": "SulphurAI",
+        "author_handle": "FusionCow11",
+        "created_at": (report.created_at - timedelta(days=1)).isoformat(),
+        "text": "Introducing Sulphur 3. " + (url if reciprocal else url + "-base"),
+        "tweet_url": "https://x.com/FusionCow11/status/998877665500001",
+    }
+    monkeypatch.setattr(recovery, "_search_publisher", lambda *args: [pub])
+
+    def lookup(*args, profile=False, period=None):
+        if period:
+            return [{**pub, "id": "998877665500091", "text": "Introducing Sulphur 3. " + url,
+                     "tweet_url": "https://x.com/FusionCow11/status/998877665500091"}]
+        return saved_profile if profile else []
+
+    saved_profile = profile
+    monkeypatch.setattr(recovery, "_metered_publisher_lookup", lookup)
+
+    def provider(request):
+        if request.url.path == "/api/models/" + repo:
+            return httpx.Response(
+                200,
+                json={
+                    "id": repo,
+                    "author": "SulphurAI",
+                    "sha": "a" * 40,
+                    "_id": "a" * 24,
+                    "createdAt": (report.created_at - timedelta(days=2)).isoformat(),
+                    "private": False,
+                },
+            )
+        if request.url.path.endswith("/README.md"):
+            return httpx.Response(
+                200,
+                text="A video generation model based on MiniMax.\nFollow us on **[X](https://x.com/FusionCow11)**",
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as client:
+        collect_due_release_metrics(
+            client=client,
+            dossier_ids=[anchor.event_dossier_source.event_dossier_id],
+            confirm_identities=True,
+        )
+    edges = models.PostBrandProduct.objects.filter(post=report, product__repo_id=repo)
+    assert edges.exists() == resolved
+    if resolved:
+        edge = edges.select_related("product", "brand").get()
+        expected_post = pub["id"] if reciprocal else "998877665500091"
+        dates = models.EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier_id=anchor.event_dossier_source.event_dossier_id,
+            scope_key__startswith="pulse-history-v1:",
+        )
+        assert list(dates.values_list("event_dossier_source__post_id", flat=True)) == [expected_post]
+        assert edge.product.product_type_code == "model-other"
+        assert edge.brand.display_name == "SulphurAI"
+        assert models.BrandAccount.objects.filter(
+            brand=edge.brand,
+            role_id="official",
+            account__normalized_handle="fusioncow11",
+        ).exists()
+    else:
+        assert not models.Brand.objects.filter(display_name="SulphurAI").exists()
