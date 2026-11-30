@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
@@ -332,6 +333,39 @@ def _host(url, *, profile=False):
     return ""
 
 
+def _cited_publisher_status(report, finding, handle):
+    """Read a single native status citation from the attributed report."""
+    from core.classified_product_releases import _saved_locator
+
+    issuer = finding.get("issuer_evidence") or {}
+    name = issuer.get("observed_name") or ""
+    offering = finding.get("observed_name") or ""
+    excerpt = issuer.get("source_excerpt") or ""
+    if (
+        issuer.get("relation") != "attributed_party"
+        or not name or not offering or name not in excerpt or offering not in excerpt
+        or excerpt not in report.text
+        or not issuer.get("source_locator") or issuer["source_locator"] != _saved_locator(report)
+    ):
+        return None
+    citations = set()
+    for url in _urls({"text": report.text, "entities": report.entities}):
+        if _host(url) not in {"x.com", "twitter.com"}:
+            continue
+        match = re.fullmatch(
+            r"/([A-Za-z0-9_]{1,15})/status/([1-9][0-9]{0,19})(?:/(?:photo|video)/[1-9][0-9]*)?/?",
+            urlsplit(url).path,
+        )
+        if match:
+            cited_handle, status_id = match[1].casefold(), match[2]
+            if status_id != report.pk and cited_handle != (report.author_handle or "").casefold():
+                citations.add((cited_handle, status_id))
+    if len(citations) != 1:
+        return None
+    cited_handle, status_id = citations.pop()
+    return (cited_handle, status_id) if not handle or handle.casefold() == cited_handle else None
+
+
 def _issuer_article(page, product, handle, publisher, url):
     """A publisher can announce a closed model without offering downloadable weights."""
     host = _host(url)
@@ -529,7 +563,7 @@ def _publisher_page(raw, product, handle, budget, *, publisher_name=None):
     return None
 
 
-def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profile=False, period=None):
+def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profile=False, period=None, status_id=None):
     """A single separately reserved X lookup in the explicitly guarded pilot window."""
     import hashlib
     import os
@@ -572,6 +606,10 @@ def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profil
     # Reserve a named search instruction and its cost together. A timeout or
     # process exit after dispatch still consumes the same single pilot slot.
     query = f'profile:{handle}' if profile else f'from:{handle} "{product}"'
+    if status_id is not None:
+        if profile or period or not re.fullmatch(r"[1-9][0-9]{0,19}", status_id):
+            raise ValueError("invalid publisher status lookup")
+        query = f"status:{status_id}"
     if period:
         start, end = period
         if profile or not (0 < end - start <= 7 * 86400):
@@ -625,6 +663,12 @@ def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profil
     try:
         if profile:
             return api.user_info(handle)
+        if status_id is not None:
+            try:
+                row = api.get_posts_by_ids([status_id]).get(status_id)
+            except (TypeError, ValueError):
+                return []
+            return [row] if row else []
         rows, _ = api.run_search(
             query, max_results=20, max_pages=1
         )
@@ -671,6 +715,72 @@ def _card_account_evidence(handle, name, namespace, report, issuer, budget):
             and (profile.get("handle") or "").casefold() == handle
             and _offering_key(profile.get("name") or "") == _offering_key(namespace)):
         yield None, None, profile
+
+
+def _saved_publisher_post(row):
+    return {
+        **{
+            key: getattr(row, key)
+            for key in (
+                "author_handle", "text", "entities", "author_url", "author_profile_bio",
+                "author_entities", "is_quote", "is_retweet",
+            )
+        },
+        "id": row.pk,
+        "author_id": row.author.author_id,
+        "author_display_name": row.author.display_name,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "quoted_status_id": row.quoted_status_id_id,
+    }
+
+
+def _cited_original(handle, status_id, product, report, issuer, now, budget):
+    from django.db import transaction
+
+    from core.models import BrandAccount, Post
+    from core.publisher_accounts import _release_brand_candidates
+    from monitor.cycle import _item_created_epoch, persist_x_post
+
+    issuer_name = issuer["observed_name"]
+    official_ids = list(BrandAccount.objects.filter(
+        brand__in=_release_brand_candidates(issuer_name), role_id="official",
+        account__data_source_id="x", account__normalized_handle=handle,
+        account__author_id__isnull=False,
+    ).values_list("account__author_id", flat=True).distinct()[:2])
+    saved = Post.objects.filter(pk=status_id).select_related("author").first()
+    if saved is not None:
+        rows = [_saved_publisher_post(saved)] if saved.author_id else []
+    else:
+        rows = _metered_publisher_lookup(handle, product, budget, report.pk, status_id=status_id)
+    cutoff = min(report.created_at, now)
+    for raw in rows:
+        display_name = raw.get("author_display_name") or raw.get("author_name") or ""
+        # A reviewed stable account can change its display label. Attributed
+        # publishers without that account evidence still need the literal label.
+        issuer_matches = (
+            official_ids == [str(raw.get("author_id"))] if official_ids
+            else isinstance(display_name, str) and _offering_key(display_name) == _offering_key(issuer_name)
+        )
+        published = _item_created_epoch(raw)
+        if (
+            str(raw.get("id")) == status_id and _publisher_post(raw, handle)
+            and issuer_matches
+            and published is not None and published <= cutoff.timestamp()
+        ):
+            if saved is None:
+                # The by-ID reservation survives this wake. Retain the source
+                # before article retrieval and the publisher integration transaction.
+                with transaction.atomic():
+                    saved, _ = persist_x_post(raw)
+                    if (
+                        not saved or not saved.author_id
+                        or str(saved.author.author_id) != str(raw["author_id"])
+                        or not saved.created_at or saved.created_at > cutoff
+                    ):
+                        transaction.set_rollback(True)
+                        return
+            yield saved, raw
+            return
 
 
 def _saved_originals(handle, product, report, *, github_only=False):
@@ -724,17 +834,7 @@ def _saved_originals(handle, product, report, *, github_only=False):
             parent = quote.quoted_status_id
             originals[parent.pk] = parent
     for row in sorted(originals.values(), key=lambda row: (row.created_at, row.pk)):
-        raw = {
-            **{
-                key: getattr(row, key)
-                for key in (
-                    "author_handle", "text", "entities", "author_url", "author_profile_bio",
-                    "author_entities", "is_quote", "is_retweet",
-                )
-            },
-            "author_id": row.author.author_id,
-            "quoted_status_id": row.quoted_status_id_id,
-        }
+        raw = _saved_publisher_post(row)
         if product.casefold() in row.text.casefold() or _original_post(raw, handle, product):
             yield row, raw
 
@@ -892,7 +992,7 @@ def _retain_official_github_post(
 
 
 def _record_source(
-    anchor, finding, source_post, raw, article, repo, now, *, budget=None
+    anchor, finding, source_post, raw, article, repo, now, *, budget=None, cited_status=False
 ):
     from django.db import transaction
 
@@ -951,6 +1051,7 @@ def _record_source(
             or not source_post.created_at
             or source_post.created_at > min(report.created_at, now)
             or (article and article[1].day > min(report.created_at, now).date())
+            or (cited_status and str(source_post.author.author_id) != str(raw.get("author_id")))
         ):
             transaction.set_rollback(True)
             return False
@@ -964,9 +1065,15 @@ def _record_source(
                 _urls(raw), finding["observed_name"], source_post.author_handle, candidate
             ) == source_repo:
                 linked_product = candidate
+        proof = finding
+        if cited_status:
+            issuer = finding["issuer_evidence"]
+            proof = {**finding, "issuer_evidence": {
+                **issuer, "observed_handle": source_post.author_handle,
+            }}
         owner = linked_product.brand_id if linked_product else resolve_release_publisher(
             post=report,
-            finding=finding,
+            finding=proof,
             verified_account=source_post.author if article or repo else None,
         )
         if not owner:
@@ -1415,13 +1522,35 @@ def _confirmed_card_announcement(anchor, report, finding, budget, now):
     return False
 
 
+def _active_recovery_anchors(dossier, claims):
+    from django.db.models import Exists, OuterRef
+
+    from core.classified_product_releases import read_publication_findings
+
+    anchors = claims.filter(scope_key__startswith="pulse-finding-v1:")
+    post_ids = dossier.sources.filter(
+        Exists(anchors.filter(event_dossier_source_id=OuterRef("pk"))),
+        post_id__isnull=False,
+    ).values_list("post_id", flat=True)
+    dossier_id = str(dossier.pk)
+    active = {
+        row["anchor_claim_id"]: row["finding"]
+        for post_id in post_ids
+        for row in read_publication_findings(post_id) or ()
+        if row["dossier_id"] == dossier_id
+    }
+    return [
+        (anchor, active[str(anchor.pk)])
+        for anchor in anchors.filter(pk__in=active)
+        .select_related("event_dossier_source__post").order_by("pk")[:4]
+    ]
+
+
 def recover_release_publisher(
     dossier, *, client, now, budget, revisit_saved_articles=False
 ):
-    from core.classified_product_releases import (
-        read_publication_findings,
-        replay_saved_publisher,
-    )
+    from core.classified_product_releases import replay_saved_publisher
+    from core.collection_budgets import PlanningDeadline, bounded_planning
     from core.models import EventDossierClaim
     from core.product_release_findings import discussion_only_reason
 
@@ -1431,25 +1560,15 @@ def recover_release_publisher(
         event_dossier_source__event_dossier=dossier
     )
     proven_hf = claims.filter(extraction_version="pulse-publisher-source-v1").exists()
-    anchors = claims.filter(
-        scope_key__startswith="pulse-finding-v1:",
-        event_dossier_source__post__isnull=False,
-    )
-    for anchor in anchors.select_related("event_dossier_source__post").order_by("pk")[
-        :4
-    ]:
+    try:
+        with bounded_planning(budget) if client is not None else nullcontext():
+            anchors = _active_recovery_anchors(dossier, claims)
+    except PlanningDeadline:
+        return False
+    for anchor, finding in anchors:
         report = anchor.event_dossier_source.post
-        finding = next(
-            (
-                row["finding"]
-                for row in read_publication_findings(report.pk) or ()
-                if row["anchor_claim_id"] == str(anchor.pk)
-            ),
-            None,
-        )
         if (
-            not finding
-            or finding["category"] not in {"model-llm", "model-other"}
+            finding["category"] not in {"model-llm", "model-other"}
             or finding["novelty"]
             not in {"new_release", "historical_release", "availability_update"}
             or discussion_only_reason(finding)
@@ -1476,6 +1595,9 @@ def recover_release_publisher(
         else:
             handle = None
         product = finding.get("observed_name")
+        citation = _cited_publisher_status(report, finding, handle)
+        if citation:
+            handle, _ = citation
         if not handle and not issuer and not dossier.current_review_id and product and len(product) >= 2:
             owner_saved = not proven_hf and _recover_card_owner(anchor, finding, report, budget, now)
             if owner_saved or proven_hf:
@@ -1539,11 +1661,12 @@ def recover_release_publisher(
             if _host(url) not in ("", "x.com", "twitter.com")
         }
         fallback = None
-        originals = (
-            _saved_originals(handle, product, report)
-            if (existing_dates or github_scopes) and not revisit_saved_articles
-            else _originals(handle, product, report, issuer, budget)
-        )
+        if citation:
+            originals = _cited_original(handle, citation[1], product, report, issuer, now, budget)
+        elif (existing_dates or github_scopes) and not revisit_saved_articles:
+            originals = _saved_originals(handle, product, report)
+        else:
+            originals = _originals(handle, product, report, issuer, budget)
         for saved, raw in originals:
             if not _publisher_post(raw, handle):
                 continue
@@ -1591,6 +1714,7 @@ def recover_release_publisher(
                 (article[1].repo or repo) if article else repo,
                 now,
                 budget=budget if client is not None else None,
+                cited_status=citation is not None,
             ):
                 return True
         if fallback and _record_source(

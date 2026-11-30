@@ -55,17 +55,13 @@ def register_hf_product(repo_id, *, defaults):
     return find_or_create_product(repo_id=repo_id, defaults=defaults)
 
 
-def _cited_model_repos(post, name, finding=None):
-    from core.classified_product_releases import offering_hf_repositories, printed_hf_repositories
-
-    source_urls = {post.tweet_url, post.tweet_twitter_url} - {None, ""}
-    excerpts = (
-        row["source_excerpt"] for row in (finding or {}).get("assertions", ())
-        if row["source_locator"] in source_urls
+def _cited_model_repos(post, finding):
+    from core.classified_product_releases import (
+        finding_hf_repository_links,
+        printed_hf_repositories,
     )
-    repos = offering_hf_repositories(post, name, excerpts)
-    if finding:
-        repos.update(printed_hf_repositories(post, finding))
+
+    repos = finding_hf_repository_links(post, finding) | printed_hf_repositories(post, finding)
     return {repo.casefold() for repo in repos}
 
 
@@ -160,7 +156,7 @@ def _cited_catalog_model(post, finding, *, claim):
         # when the selected classifier finding leaves its repository field empty.
         repo = _source_bound_hf_repo(claim)
     # Verify the expanded source link before checking the independent publisher.
-    if not repo or _cited_model_repos(post, name, finding) != {repo.casefold()}:
+    if not repo or _cited_model_repos(post, finding) != {repo.casefold()}:
         return None
     namespace, slug = repo.split("/")
     account = Account.objects.filter(data_source_id="hf", normalized_identifier=namespace.casefold()).first()
@@ -377,6 +373,120 @@ def _ensure_model_family(product, finding, claim):
         }],
     })
     return ProductGroup.objects.get(group_key=group_key).pk
+
+
+_RELEASE_ALIAS_POLICY = "pulse-release-alias-v1"
+
+
+def _source_alias_products(owner, name, finding):
+    """Read aliases supported by a currently selected, Product-bearing source."""
+    from core.classified_product_releases import (
+        read_publication_findings,
+        source_release_names,
+    )
+    from core.models import EventDossierClaim
+
+    aliases = EventDossierClaim.objects.filter(
+        extraction_version=_RELEASE_ALIAS_POLICY,
+        assertion_text__iexact=name,
+        reported_brand_id=owner,
+        reported_product__brand_id=owner,
+        event_dossier_source__post__isnull=False,
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+    ).select_related("event_dossier_source__post", "event_dossier_source__event_dossier")
+    products = set()
+    selected_by_post = {}
+    for alias in aliases:
+        source = alias.event_dossier_source
+        if alias.source_excerpt not in (source.post.text or ""):
+            continue
+        if source.post_id not in selected_by_post:
+            selected_by_post[source.post_id] = read_publication_findings(source.post_id) or ()
+        for row in selected_by_post[source.post_id]:
+            if row["archive_id"] != str(alias.source_archive_id) or row["dossier_id"] != str(source.event_dossier_id):
+                continue
+            previous = row["finding"]
+            if any((previous.get(field) or "").casefold() != (finding.get(field) or "").casefold()
+                   for field in ("version", "variant")):
+                continue
+            if len(source_release_names(source.post, previous)) != 2:
+                continue
+            proof = previous["alias_evidence"]
+            if proof != {"observed_name": alias.assertion_text, "source_excerpt": alias.source_excerpt,
+                         "source_locator": alias.source_locator}:
+                continue
+            anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+            if _resolved_anchor_product(anchor, source.event_dossier, packet=row) == alias.reported_product_id:
+                products.add(alias.reported_product_id)
+        if len(products) > 1:
+            break
+    return products
+
+
+def _alternate_release_conflicts(product, *, post, alternate, finding):
+    """Keep known prior versions and variants distinct when matching a new alias."""
+    from django.db.models import F
+
+    from core.classified_product_releases import read_publication_findings
+    from core.models import EventDossierClaim, PostBrandProduct, ProductReleaseDetail
+
+    details = ProductReleaseDetail.objects.filter(
+        product=product, observed_name__iexact=alternate, review__review_state="confirmed",
+        review__event_dossier__current_review_id=F("review_id"),
+    ).values_list("version_label", "variant")
+    expected = tuple((finding.get(field) or "").casefold() for field in ("version", "variant"))
+
+    def conflicts(version, variant):
+        return any(
+            value and value.casefold() != label
+            for value, label in zip((version, variant), expected, strict=True)
+        )
+
+    if any(conflicts(version, variant) for version, variant in details):
+        return True
+    prior_edges = PostBrandProduct.objects.filter(
+        brand_id=product.brand_id, product=product, observed_name__iexact=alternate,
+    ).exclude(post_id=post.pk).select_related("post")
+    for edge in prior_edges.iterator():
+        prior = edge.post
+        locators = {prior.tweet_url, prior.tweet_twitter_url} - {None, ""}
+        for row in read_publication_findings(prior.pk) or ():
+            previous = row["finding"]
+            if (
+                previous["observed_name"].casefold() != alternate.casefold()
+                or not conflicts(previous.get("version"), previous.get("variant"))
+                or not any(
+                    assertion["source_locator"] in locators and assertion["source_excerpt"] in (prior.text or "")
+                    for assertion in previous["assertions"]
+                )
+            ):
+                continue
+            anchor = EventDossierClaim.objects.select_related("event_dossier_source__event_dossier").get(
+                pk=row["anchor_claim_id"],
+            )
+            if _resolved_anchor_product(anchor, anchor.event_dossier_source.event_dossier, packet=row) == product.pk:
+                return True
+    return False
+
+
+def _save_source_alias(linked, claim, finding, product):
+    from core.classified_product_releases import source_release_names
+    from core.event_dossiers import add_claim
+
+    if len(source_release_names(linked.post, finding)) != 2:
+        return
+    alias = finding["alias_evidence"]
+    add_claim(
+        linked.pk, claim_kind="release_context",
+        scope_key=f"{_RELEASE_ALIAS_POLICY}:{finding['finding_key']}",
+        assertion_text=alias["observed_name"],
+        source_excerpt=alias["source_excerpt"],
+        source_locator=alias["source_locator"],
+        extraction_version=_RELEASE_ALIAS_POLICY,
+        source_archive_id=claim.source_archive_id,
+        reported_product_id=product.pk,
+        reported_brand_id=product.brand_id,
+    )
 
 
 @transaction.atomic
@@ -663,7 +773,9 @@ def resolve_saved_release_finding(*, claim_id):
         import re
 
         from django.db import connection
+        from django.db.models import Q
 
+        from core.classified_product_releases import source_release_names
         from core.measurement_taxonomy import digest, resolve_subject_id
         from core.models import (
             BrandAccount,
@@ -714,57 +826,82 @@ def resolve_saved_release_finding(*, claim_id):
             and (category is None or category_row)
         ):
             owner = owners[0]
-            lock_key = int(digest(["pulse-create-v1", owner, name.casefold()])[:15], 16)
+            alternates = source_release_names(post, finding)[1:] if trusted_finding else ()
+            names = (name, *(
+                value for value in alternates if all(
+                    not finding.get(field) or finding[field].casefold() in value.casefold()
+                    for field in ("version", "variant")
+                )
+            ))
+            if model_finding and len(names) > 1:
+                from core.product_identity_locks import (
+                    hf_offering_key,
+                    lock_product_evidence_names,
+                )
+
+                lock_product_evidence_names(hf_offering_key(value) for value in names)
             with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
-                if not cursor.fetchone()[0]:
-                    raise ValueError("Product identity is busy; retry")
+                for observed_name in sorted({value.casefold() for value in names}):
+                    lock_key = int(digest(["pulse-create-v1", owner, observed_name])[:15], 16)
+                    cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
+                    if not cursor.fetchone()[0]:
+                        raise ValueError("Product identity is busy; retry")
+            exact_names = Q(observed_name__iexact=name)
+            display_names = Q(display_name__iexact=name)
+            for alternate in names[1:]:
+                exact_names |= Q(observed_name__iexact=alternate)
+                display_names |= Q(display_name__iexact=alternate)
             # Existing source-backed exact names can resolve only when all
             # candidate records point to one Product. A display name alone is
             # a lead and cannot justify a match or creation.
             edge_ids = set(
                 PostBrandProduct.objects.filter(
-                    brand_id=owner,
-                    observed_name__iexact=name,
+                    exact_names, brand_id=owner,
                 )
                 .values_list("product_id", flat=True)
                 .distinct()[:2]
             )
             named_ids = set(
                 Product.objects.filter(
-                    brand_id=owner,
-                    display_name__iexact=name,
+                    display_names, brand_id=owner,
                 ).values_list("pk", flat=True)[:2]
             )
             reviewed_ids = set(
                 ProductReleaseDetail.objects.filter(
-                    product__brand_id=owner,
-                    observed_name__iexact=name,
+                    exact_names, product__brand_id=owner,
                 )
                 .values_list("product__id", flat=True)
                 .distinct()[:2]
             )
             attributed_ids = set(
                 PostSubjectAttribution.objects.filter(
-                    subject__subject_kind="product",
+                    exact_names, subject__subject_kind="product",
                     subject__product__brand_id=owner,
-                    observed_name__iexact=name,
                 ).exclude(policy_version="pulse-publisher-preview-v1")
                 .values_list("subject__product__id", flat=True)
                 .distinct()[:2]
             )
             native_ids = set()
             if trusted_publisher and model_finding:
-                native_ids = _publisher_native_candidates(owner, name)
+                for observed_name in names:
+                    native_candidates = _publisher_native_candidates(owner, observed_name)
+                    if native_candidates is None:
+                        native_ids = None
+                        break
+                    native_ids.update(native_candidates)
                 if native_ids is not None and cited_model and known_product.repo_id:
                     native_ids.add(known_product.pk)
-            candidate_ids = edge_ids | named_ids | reviewed_ids | attributed_ids | (native_ids or set())
+            alias_ids = set().union(*(_source_alias_products(owner, value, finding) for value in names))
+            candidate_ids = edge_ids | named_ids | reviewed_ids | attributed_ids | alias_ids | (native_ids or set())
             from core.product_preview_names import resolve_preview_candidates
 
-            candidate_ids = resolve_preview_candidates(owner, name, candidate_ids)
+            # A preview disclosure for one spelling cannot hide conflicting evidence for the other.
+            candidate_ids = set().union(*(
+                resolve_preview_candidates(owner, value, candidate_ids) for value in names
+            ))
             if native_ids is None:
                 identity_conflict = True
-            elif len(candidate_ids) == 1 and (trusted_publisher or edge_ids == candidate_ids):
+            elif len(candidate_ids) == 1 and (trusted_publisher or (edge_ids | alias_ids) == candidate_ids):
                 candidates = Product.objects.select_for_update().filter(pk=next(iter(candidate_ids)))
                 if catalog_offer:
                     candidates = candidates.filter(pk=known_product.pk)
@@ -773,8 +910,13 @@ def resolve_saved_release_finding(*, claim_id):
                 product = candidates.first()
                 if product and not release_category_supports_product(product, category, post_id=post.pk, name=name):
                     product = None
+                if product and any(
+                    _alternate_release_conflicts(product, post=post, alternate=alternate, finding=finding)
+                    for alternate in names[1:]
+                ):
+                    product = None
                 if product and product.repo_id and trusted_publisher and model_finding:
-                    cited_repos = _cited_model_repos(post, name, finding)
+                    cited_repos = _cited_model_repos(post, finding)
                     if cited_repos and (cited_repos != {product.repo_id.casefold()} or product.pk not in native_ids):
                         product = None
             elif not candidate_ids and not catalog_offer:
@@ -805,7 +947,8 @@ def resolve_saved_release_finding(*, claim_id):
                     raise ValueError("Product subject identity conflict")
                 from core.product_identity_locks import lock_product_evidence_names
 
-                lock_product_evidence_names([name])
+                lock_product_evidence_names(names)
+                cited_repo = finding.get("candidate_repo_id")
                 PostBrandProduct.objects.get_or_create(
                     post=post,
                     brand_id=owner,
@@ -818,9 +961,9 @@ def resolve_saved_release_finding(*, claim_id):
                                if upload_source and original_claim_id != str(claim.pk)
                                else {
                                    "issuer_claim": issuer["relation"],
-                                   **({"cited_repo_id": finding["candidate_repo_id"]}
-                                      if finding.get("candidate_repo_id") and _cited_model_repos(post, name, finding)
-                                      == {finding["candidate_repo_id"].casefold()} else {}),
+                                   **({"cited_repo_id": cited_repo}
+                                      if cited_repo and _cited_model_repos(post, finding)
+                                      == {cited_repo.casefold()} else {}),
                                }),
                         },
                         "verification_policy_version": "pulse-product-identity-v1",
@@ -864,6 +1007,8 @@ def resolve_saved_release_finding(*, claim_id):
             extraction_version="pulse-event-identity-v1", source_archive_id=claim.source_archive_id,
             reported_product_id=product.pk,
         )
+        if trusted_finding and post and product.brand_id and finding.get("alias_evidence"):
+            _save_source_alias(linked, claim, finding, product)
         if (trusted_finding and post and issuer and issuer["relation"] == "source_author"
                 and model_finding and product.repo_id and finding["novelty"] == "availability_update"
                 and not dossier.current_review_id):
@@ -971,7 +1116,7 @@ def _resolved_anchor_product(anchor, dossier, *, packet=None):
             return None
     key = anchor.scope_key.removeprefix("pulse-finding-v1:")
     ids = set(EventDossierClaim.objects.filter(
-        event_dossier_source=anchor.event_dossier_source,
+        event_dossier_source_id=anchor.event_dossier_source_id,
         source_archive_id=anchor.source_archive_id,
         scope_key="pulse-self-identity-v1:" + key,
         extraction_version="pulse-product-identity-v1", reported_product__isnull=False,

@@ -34,6 +34,25 @@ _TEMPORAL_FIELDS = {
 }
 
 
+def same_release_names(left, right, excerpt):
+    """Recognize explicit equivalent names for one offering in its source."""
+    if not left or not right or left.casefold() == right.casefold():
+        return False
+    variant_words = r"\b(?:base|preview|lite|pro|mini|max|nano|turbo|instruct|thinking)\b"
+    if set(re.findall(variant_words, left.casefold())) != set(re.findall(variant_words, right.casefold())):
+        return False
+    for first, second in ((left, right), (right, left)):
+        first, second = re.escape(first), re.escape(second)
+        predicate = (
+            rf"(?<![\w-]){first}\s*,?\s+(?:aka|a\.k\.a\.|also known as)\s+{second}(?![\w-])"
+            rf"|\b(?:released|introduced|launched)\s+{first}\s+\({second}\)\s*,"
+            r"\s+an?\s+[^!?\n]{0,90}?\bmodel\b"
+        )
+        if re.search(predicate, excerpt, re.IGNORECASE):
+            return True
+    return False
+
+
 def explicitly_disclaims_release(finding):
     """A finding with only explicit negative assertions carries no release evidence."""
     missing_milestone = re.compile(
@@ -44,6 +63,34 @@ def explicitly_disclaims_release(finding):
     )
     assertions = finding["assertions"]
     return bool(assertions) and all(missing_milestone.search(row["assertion_text"].strip()) for row in assertions)
+
+
+def speculative_use_only(finding, passages):
+    """Recognize a named offering mentioned only in a wait or usage question."""
+    name = finding.get("observed_name")
+    if not name:
+        return False
+    subject = re.compile(rf"(?<!\w){re.escape(name)}(?![\w.-])", re.IGNORECASE)
+    matches = {text for text in passages.values() if subject.search(text)}
+    if len(matches) != 1:
+        return False
+    text, = matches
+    if len(subject.findall(text)) != 1 or not all(
+        passages.get(row["source_locator"]) == text and subject.search(row["source_excerpt"])
+        for row in finding["assertions"]
+    ):
+        return False
+
+    mention = subject.pattern
+    wait = rf"\bjust wait until [^.!?\n]+? (?:makes|builds) {mention}(?:[ \t][^.!?\n]+)?[.!]?$"
+    usage = rf"\b(?:aren['’]t|are) you able to run (?:a quanti[sz]ed version of )?{mention}\?"
+    if re.search(wait, text.strip(), re.IGNORECASE):
+        return True
+    question = re.search(usage, text, re.IGNORECASE)
+    return question is not None and all(
+        row["source_excerpt"].strip() in question.group()
+        for row in finding["assertions"]
+    )
 
 
 def model_guide_only(finding):

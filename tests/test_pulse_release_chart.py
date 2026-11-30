@@ -1,5 +1,5 @@
 """The Pulse release link opens a chart for that release."""
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.parse import urlsplit
 
 import pytest
@@ -147,15 +147,18 @@ def test_release_card_opens_its_chart_and_pending_release_stays_pending(
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(("subtype", "prior_date", "reviewed", "expected_day"), [
-    ("new_release", None, False, "2026-11-12"),
-    ("availability_update", None, False, None),
-    ("availability_update", "2026-10-04", False, "2026-10-04"),
-    ("availability_update", "2025-10-04", False, "2025-10-04"),
-    ("availability_update", None, True, "2026-09-17"),
+@pytest.mark.parametrize(("subtype", "prior_date", "reviewed", "expected_day", "long_history"), [
+    ("new_release", None, False, "2026-11-12", False),
+    ("availability_update", None, False, None, False),
+    ("availability_update", "2026-10-04", False, "2026-10-04", False),
+    pytest.param("availability_update", None, False, None, True, id="two-page-history"),
+    ("availability_update", None, True, "2026-09-17", False),
 ])
-def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, request, subtype, prior_date, reviewed, expected_day):
+def test_current_p1_p2_writer_supplies_chart_release(
+    client, monkeypatch, request, subtype, prior_date, reviewed, expected_day, long_history
+):
     import hashlib
+    from types import SimpleNamespace
     from unittest.mock import patch
 
     from django.db import connections
@@ -178,6 +181,12 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
     from core.product_release_dossiers import persist_classified_release_findings
     from tests.test_pulse_finding_persistence import finding
 
+    update_day = date(2026, 11, 12)
+    if long_history:
+        fixture_day = datetime.now(UTC).date()
+        prior_date = expected_day = (fixture_day - timedelta(days=420)).isoformat()
+        update_day = fixture_day - timedelta(days=18)
+
     role, _ = Role.objects.get_or_create(key="official")
     brand = Brand.objects.create(nickname="pulse-chart-publisher")
     account = Account.objects.create(author_id="3317990132", handle="chartfixture")
@@ -190,7 +199,7 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
         Post.objects.create(tweet_id="pulse-chart-history", author=account, text="Introducing River Alpha: our newest model.",
                             created_at=datetime.fromisoformat(prior_date).replace(tzinfo=UTC))
     post = Post.objects.create(tweet_id="pulse-chart-p2", author=account, text=text,
-                               created_at=datetime(2026, 11, 12, tzinfo=UTC))
+                               created_at=datetime.combine(update_day, time.min, UTC))
     if subtype == "availability_update":
         PostBrandProduct.objects.create(post=post, brand=brand, product=product, observed_name=product.display_name,
                                         verification_policy_version="test", source_evidence={})
@@ -209,7 +218,7 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
         source_excerpt=text,
         assertion_text=text,
         effective_precision="day",
-        effective_date="2026-11-12",
+        effective_date=update_day.isoformat(),
     )
     saved = persist_classified_release_findings(
         source={"kind": "post", "id": post.pk},
@@ -250,12 +259,21 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
         reconcile_product_release_events(claim_id=saved["anchor_claim_id"], candidate_limit=25, claim_limit=50,
                                          max_merges=4, max_seconds=5)
     serving, *_ = request.getfixturevalue("serving_login")
+    if long_history:
+        # Sample after persisting evidence so the chart cutoff includes every fixture row.
+        chart_now = datetime.now(UTC)
+        monkeypatch.setattr(single_brand_chart, "timezone", SimpleNamespace(now=lambda: chart_now))
+        today = chart_now.date()
+        first_day = date.fromisoformat(prior_date) - timedelta(days=14)
+        first_page_end = first_day + timedelta(days=365)
+        second_page_start = first_page_end + timedelta(days=1)
+
     with patch.object(connections["default"], "connection", serving):
         assert not serving.execute(
             "SELECT has_column_privilege(current_user, 'collection_evidence_archives', 'body', 'SELECT')"
         ).fetchone()[0]
         response = client.get("/general/chart/", {"release": saved["dossier_id"]}, secure=True)
-        if prior_date == "2025-10-04":
+        if long_history:
             later = client.get("/general/chart/", {
                 "release": saved["dossier_id"], "history_page": "2",
             }, secure=True)
@@ -263,11 +281,10 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
             first_page, second_page = response.json(), later.json()
             assert first_page["history_pages"] == {"page": 1, "total": 2}
             assert second_page["history_pages"] == {"page": 2, "total": 2}
-            assert (
-                date.fromisoformat(second_page["start_date"])
-                == date.fromisoformat(first_page["end_date"]) + timedelta(days=1)
-            )
-            assert second_page["end_date"] == "2026-11-12"
+            assert first_page["start_date"] == first_day.isoformat()
+            assert first_page["end_date"] == first_page_end.isoformat()
+            assert second_page["start_date"] == second_page_start.isoformat()
+            assert second_page["end_date"] == today.isoformat()
             assert first_page["product"] == second_page["product"]
         page = release_page(limit=1)
         row = page["entries"][0]
@@ -277,8 +294,11 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
             assert row["product_key"] == result["product_key"] and not row["identity_conflict"]
         assert row["timeline_date"] == (date.fromisoformat(expected_day) if expected_day else None)
         assert _card(row)["can_open_chart"]
-    if prior_date == "2025-10-04":
+    if long_history:
         from playwright.sync_api import expect
+
+        def date_label(day):
+            return f"{day:%b} {day.day}, {day.year}"
 
         server = request.getfixturevalue("pulse_live_server")
         with sync_playwright() as driver:
@@ -298,11 +318,17 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
             body = advanced.value.json()
             assert body["product"] == first_page["product"]
             assert [body["start_date"], body["end_date"]] == [second_page["start_date"], second_page["end_date"]]
+            assert body["end_date"] == today.isoformat()
+            expect(page.locator("#ce-history-range")).to_have_text(
+                f"{date_label(second_page_start)} – {date_label(today)} · UTC"
+            )
             expect(page.locator("#ce-history-newer")).to_be_disabled()
             with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as backed:
                 page.get_by_role("button", name="Earlier chart dates").click()
             assert backed.value.json()["history_pages"] == {"page": 1, "total": 2}
-            expect(page.locator("#ce-history-range")).to_have_text("Sep 20, 2025 – Sep 20, 2026 · UTC")
+            expect(page.locator("#ce-history-range")).to_have_text(
+                f"{date_label(first_day)} – {date_label(first_page_end)} · UTC"
+            )
             browser.close()
     if expected_day is None:
         assert response.status_code == 200, response.content

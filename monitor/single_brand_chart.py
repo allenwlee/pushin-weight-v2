@@ -209,7 +209,7 @@ def chart(request):
     recent_first = today - timedelta(days=14)
     first, last = single_brand_dates(anchor) if anchor else (recent_first, today)
     if qualified and qualified.update_date and anchor and qualified.update_date >= anchor:
-        last = max(last, qualified.update_date)
+        last = max(last, today)
 
     # ChartEngine bounds each request to 366 daily bins. Page the real
     # release timeline so older observations stay available on long updates.

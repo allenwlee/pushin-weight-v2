@@ -2,6 +2,8 @@
 
 from core.product_release_intake import SourceRecord, TextEvidence, detect, search_leads
 
+_PULSE_ASSERTION_SCOPE = "pulse-assertion-v1:"
+
 
 def _dispatch_if_enabled(job):
     import logging
@@ -423,15 +425,42 @@ def publisher_model_candidates_for_hf(account, slug):
         post__author__data_source_id="x", verification_policy_version="pulse-product-identity-v1",
         brand_id=F("product__brand_id"), product__product_type__code__in=("model-llm", "model-other"),
     ).filter(
-        Q(observed_name__iregex=pattern, product__display_name__iregex=pattern)
-        | Q(source_evidence__cited_repo_id__iexact=f"{account.normalized_identifier}/{slug}")
-    ).filter(
         Q(brand__accounts__account=account, brand__accounts__role_id="official")
         | Q(brand__companies__company__accounts__account=account,
             brand__companies__company__accounts__role_id="official",
             brand__companies__company__accounts__ownership_confirmed=True)
     )
-    return list(edges.order_by().values_list("product_id", flat=True).distinct()[:2])
+    names = Q(observed_name__iregex=pattern, product__display_name__iregex=pattern)
+    product_ids = set(edges.filter(names).order_by().values_list("product_id", flat=True).distinct()[:2])
+    if len(product_ids) >= 2:
+        return sorted(product_ids)
+
+    from core.classified_product_releases import read_publication_findings
+    from core.product_identity import _RELEASE_ALIAS_POLICY
+
+    repo_id = f"{account.normalized_identifier}/{slug}"
+    alias_claim = models.EventDossierClaim.objects.filter(
+        reported_product_id=OuterRef("product_id"), reported_brand_id=OuterRef("brand_id"),
+        event_dossier_source__post_id=OuterRef("post_id"), extraction_version=_RELEASE_ALIAS_POLICY,
+        assertion_text__iregex=pattern,
+    )
+    cited = edges.filter(Q(source_evidence__cited_repo_id__iexact=repo_id) | Q(Exists(alias_claim))).exclude(
+        product_id__in=product_ids,
+    )
+    for edge in cited.select_related("post").iterator():
+        claim_id = edge.source_evidence.get("finding_claim_id")
+        if not any(
+            row["anchor_claim_id"] == claim_id
+            for row in read_publication_findings(edge.post_id) or ()
+        ):
+            continue
+        claim = models.EventDossierClaim.objects.select_related("source_archive", "event_dossier_source").get(pk=claim_id)
+        claim.event_dossier_source.post = edge.post
+        if (_source_bound_hf_repo(claim) or "").casefold() == repo_id.casefold():
+            product_ids.add(edge.product_id)
+            if len(product_ids) == 2:
+                break
+    return sorted(product_ids)
 
 
 def _publisher_product_for_hf_capture(repo, archive, native_product):
@@ -626,7 +655,7 @@ def _integrate_acquisition_run(run_id):
                 integrate_github_capture(observation)
             count += 1
         return {"observations": count, "dossiers": 0, "products_resolved": 0, "registration_failures": 0}
-    links = list(run.job.dossier_claim_links.select_related("claim__event_dossier_source"))
+    links = list(_acquisition_claim_links(run.job))
     totals = {"observations": 0, "dossiers": 0, "products_resolved": 0,
               "registration_failures": 0}
     if run.job.targets.filter(target_role="model_collection").exists():
@@ -977,12 +1006,20 @@ def _apply_acquisition_integration(run_id):
         return {**result, "status": scope.outcome}
 
 
+def _acquisition_claim_links(job):
+    links = job.dossier_claim_links.select_related("claim__event_dossier_source")
+    if job.job_key.startswith("release-hf-search:"):
+        # Older sweeps treated supporting assertions as standalone reports.
+        # Keep shared jobs available to their independently eligible claims.
+        links = links.exclude(claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE)
+    return links
+
+
 def _has_eligible_claim(job):
     """Recheck current decisions, including dossiers merged after queuing."""
     from core.product_release_pipeline import canonical_dossier
 
-    links = list(job.dossier_claim_links.select_related("claim__event_dossier_source"))
-    for link in links:
+    for link in _acquisition_claim_links(job):
         if link.claim.scope_key.startswith("hf_name_lead:") and not _source_bound_raw_name(link.claim):
             continue
         dossier = canonical_dossier(link.claim.event_dossier_source.event_dossier_id)
@@ -1187,6 +1224,7 @@ def execute_hf_name_search(job_id, *, client):
 def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
     """Select a finite page of due HF or GitHub jobs; preview makes no calls."""
     from datetime import timedelta
+    from itertools import chain
     from uuid import UUID
 
     from django.db.models import Exists, OuterRef, Q
@@ -1219,8 +1257,18 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
             Q(last_success__isnull=True) | Q(projection_pending=True) | Q(integration_pending=True),
         ).filter(Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now) | Q(integration_pending=True))
     qs = qs.filter(Q(active_run__isnull=True) | Q(active_run__lease_expires_at__lte=now))
+    claim_links = models.EventDossierClaimCollectionJob.objects.filter(job_id=OuterRef("pk"))
     if job_ids is not None:
         qs = qs.filter(pk__in=job_ids)
+    else:
+        # Omit retired assertion-only searches before paging new captures.
+        # Keep pending integrations available for their existing deferral.
+        independent_links = claim_links.exclude(claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE)
+        qs = qs.filter(
+            ~Q(job_key__startswith="release-hf-search:")
+            | Exists(independent_links)
+            | Q(integration_pending=True)
+        )
     jobs = qs.exclude(targets__target_role="registration_sweep").filter(
         ~Q(last_attempt__status="failed") | Q(projection_pending=True) | Q(integration_pending=True)
     ).order_by("created_at", "pk")
@@ -1238,8 +1286,7 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
         from core.release_chart_collection import FRESH_READING_WINDOW
 
         pending_jobs = jobs.filter(integration_pending=True)
-        recent_links = models.EventDossierClaimCollectionJob.objects.filter(
-            job_id=OuterRef("pk"),
+        recent_links = claim_links.filter(
             claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
         )
         recent_jobs = pending_jobs.filter(Exists(recent_links))
@@ -1261,15 +1308,31 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
             if recent is not None:
                 selected.add(recent.pk)
                 yield recent
-            # Retain capacity for a new capture and, in a full recovery batch,
-            # one older saved integration even when recent posts are waiting.
+            captures = jobs.filter(integration_pending=False)
+            fallback = None
+            if job_ids is None:
+                recent_capture_links = recent_links.exclude(
+                    job__job_key__startswith="release-hf-search:",
+                    claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE,
+                )
+                recent_captures = captures.filter(last_success__isnull=True).filter(Exists(recent_capture_links))
+                fresh = next((job for job in recent_captures[:25] if _has_eligible_claim(job)), None)
+                if fresh is not None:
+                    # Start the fall-through query before a fresh capture can
+                    # register new work for a separate dispatch.
+                    pending_captures = captures.exclude(pk=fresh.pk).iterator(chunk_size=100)
+                    first_pending = next(pending_captures, None)
+                    fallback = chain((first_pending,), pending_captures) if first_pending is not None else ()
+                    selected.add(fresh.pk)
+                    yield fresh
+            # Keep a turn for older saved integration alongside new captures.
             if recent is None or limit > 2:
                 older_jobs = pending_jobs.exclude(Exists(recent_links)) if recent is not None else pending_jobs
                 older = next(eligible_integrations(older_jobs), None)
                 if older is not None:
                     selected.add(older.pk)
                     yield older
-            yield from jobs.filter(integration_pending=False).iterator(chunk_size=100)
+            yield from fallback if fallback is not None else captures.iterator(chunk_size=100)
             yield from eligible_integrations(pending_jobs.exclude(pk__in=selected))
 
         ordered_jobs = fair_jobs()
@@ -1357,17 +1420,15 @@ def _source_bound_hf_repo(claim):
     candidates = [value for value in candidates if value]
     if (isinstance(packet, dict) and packet.get("schema") == "pulse-release-intake-v1"
             and isinstance(finding := packet.get("finding"), dict)):
-        from core.classified_product_releases import offering_hf_repositories, printed_hf_repositories
+        from core.classified_product_releases import (
+            finding_hf_repository_links,
+            printed_hf_repositories,
+        )
 
         if finding.get("category") not in {"model-llm", "model-other"}:
             return None
-        source_urls = {post.tweet_url, post.tweet_twitter_url} - {None, ""}
-        excerpts = (
-            assertion["source_excerpt"] for assertion in finding["assertions"]
-            if assertion["source_locator"] in source_urls
-        )
         printed = printed_hf_repositories(post, finding)
-        repos = offering_hf_repositories(post, finding.get("observed_name"), excerpts) | printed
+        repos = finding_hf_repository_links(post, finding) | printed
         if len({repo.casefold() for repo in repos}) != 1:
             return None
         if candidates:
@@ -2021,7 +2082,8 @@ def queue_hf_name_search(claim_id, *, exact_only=False):
             "claim_kind_reference", "event_dossier_source__event_dossier__event_kind_reference"
         ).get(pk=claim_id)
         dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
-        is_report = claim.claim_kind_reference.code == "release_report"
+        is_report = (claim.claim_kind_reference.code == "release_report"
+                     and not claim.scope_key.startswith(_PULSE_ASSERTION_SCOPE))
         is_repo_lead = (claim.claim_kind_reference.code == "release_context"
                         and claim.scope_key.startswith("hf_repo_lead:"))
         is_name_lead = (claim.claim_kind_reference.code == "release_context"
@@ -2110,7 +2172,7 @@ def queue_saved_release_claims(*, limit=100, after=None, persist=False):
         | Q(claim_kind_reference__code="release_context", scope_key__startswith="hf_name_lead:")
         | Q(claim_kind_reference__code="release_context", scope_key__startswith="github_repo_lead:"),
         event_dossier_source__event_dossier__event_kind_reference__code="product_release",
-    ).annotate(already_queued=Exists(links)).filter(already_queued=False)
+    ).exclude(scope_key__startswith=_PULSE_ASSERTION_SCOPE).annotate(already_queued=Exists(links)).filter(already_queued=False)
     if after is not None:
         if not isinstance(after, dict) or set(after) != {"recorded_at", "claim_id"}:
             raise ValueError("Invalid acquisition sweep cursor")

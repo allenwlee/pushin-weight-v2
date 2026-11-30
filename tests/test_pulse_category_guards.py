@@ -12,11 +12,15 @@ def historical_category_rows():
     from django.db.migrations.executor import MigrationExecutor
 
     previous = [("core", "0226_chart_native_lookup_index")]
-    current = [("core", "0234_pulse_category_evidence_guard")]
-    MigrationExecutor(connection).migrate(previous)
+    guard = [("core", "0234_pulse_category_evidence_guard")]
+    executor = MigrationExecutor(connection)
+    current = executor.loader.graph.leaf_nodes()
     try:
+        executor.migrate(previous)
         for code in ("llm-model", "other-ai-model", "agent-harness"):
             ProductType.objects.get_or_create(code=code)
+        MigrationExecutor(connection).migrate(guard)
+        yield
     finally:
         MigrationExecutor(connection).migrate(current)
 

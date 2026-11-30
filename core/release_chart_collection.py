@@ -729,6 +729,7 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
     reserve = min(3, max(1, (budget.deadline - budget.clock()) / 2)) if measure else 0
     for identifier in dict.fromkeys(dossier_ids):
         if budget.deadline - budget.clock() < 1:
+            result["status"] = "deferred"
             break
         result["selected"] += 1
         from core.release_provider_identity import discover_verified_hf_model
@@ -846,11 +847,10 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
 
     if history_first:
         advance_history()
-    if (
-        not result["history_applied"]
-        and job_ids
-        and budget.deadline - budget.clock() >= 1
-    ):
+    if not result["history_applied"] and job_ids:
+        if budget.deadline - budget.clock() < 1:
+            result["status"] = "deferred"
+            return
         # Live recovery can establish the launch after selection began. The dispatcher's
         # independent release check must see that evidence. Historical checks keep their cutoff.
         rows = dispatch_due(
@@ -874,4 +874,4 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
             )
     if not history_first and not result["applied"]:
         advance_history()
-    result["status"] = "checked"
+    result.setdefault("status", "checked")

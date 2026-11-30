@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter, defaultdict
 from datetime import date
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from core.collection_capture import archive_document
@@ -24,7 +25,7 @@ from core.models import (
     EventKind,
     ReleaseMaturity,
 )
-from core.product_release_findings import NOVELTIES, cited_publisher_handle
+from core.product_release_findings import NOVELTIES, cited_publisher_handle, same_release_names
 
 CLAIM_FIELDS = frozenset(
     {
@@ -218,6 +219,9 @@ _PULSE_FINDING_FIELDS = frozenset(
         "assertions",
     }
 )
+_PULSE_OPTIONAL_FINDING_FIELDS = frozenset({
+    "issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence", "alias_evidence",
+})
 _PULSE_ASSERTION_FIELDS = frozenset(
     {
         "claim_kind",
@@ -341,6 +345,72 @@ def _persist_reported_model_repo(source, finding):
         retain_github_lead(source, repository, url, enqueue=not latest or latest.outcome not in {"non_release", "scam"})
 
 
+def _offering_label(finding):
+    return tuple(finding.get(field) for field in ("observed_name", "version", "variant"))
+
+
+def _compatible_source_finding(prior, current):
+    """Keep separate claims when the same words carry conflicting identities."""
+    for field in ("brand_id", "brand_candidate_id", "candidate_repo_id"):
+        if prior.get(field) and current.get(field) and prior[field] != current[field]:
+            return False
+    old_issuer = prior.get("issuer_evidence") or {}
+    new_issuer = current.get("issuer_evidence") or {}
+    for field in ("relation", "observed_name", "observed_handle"):
+        old, new = old_issuer.get(field), new_issuer.get(field)
+        if old and new and old.casefold() != new.casefold():
+            return False
+    name = current["observed_name"]
+    return any(
+        old["source_locator"] == new["source_locator"]
+        and name in old["source_excerpt"] and name in new["source_excerpt"]
+        and (old["source_excerpt"] in new["source_excerpt"] or new["source_excerpt"] in old["source_excerpt"])
+        for old in prior["assertions"]
+        for new in current["assertions"]
+    )
+
+
+def _prior_post_findings(source, revision, findings):
+    """Read revision evidence for the same post before assigning dossier identities."""
+    labels = Counter(
+        _offering_label(finding)
+        for finding in findings
+        if isinstance(finding, dict)
+        and isinstance(finding.get("observed_name"), str)
+        and all(finding.get(key) is None or isinstance(finding[key], str) for key in ("version", "variant"))
+    )
+    names = {label[0] for label, count in labels.items() if count == 1}
+    existing, prior = {}, defaultdict(list)
+    if source["kind"] != "post" or not names:
+        return existing, prior
+
+    # Classifier revisions can have different evidence keys for the same post.
+    # Serialize this lookup and the writes without locking the Post row.
+    lock_key = int(hashlib.sha256(f"pulse-dossier-source:{source['id']}".encode()).hexdigest()[:15], 16)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
+        if not cursor.fetchone()[0]:
+            raise ValueError("Release dossier source is busy")
+    claims = EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=source["id"],
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+        assertion_text__in=names,
+        scope_key__startswith="pulse-finding-v1:",
+        extraction_version__startswith="pulse-classified-findings-v1:",
+    ).select_related("source_archive", "event_dossier_source")
+    for claim in claims:
+        packet = _read_pulse_packet(claim)
+        previous = packet["finding"]
+        dossier_id = claim.event_dossier_source.event_dossier_id
+        if claim.extraction_version == revision:
+            key = previous["finding_key"]
+            if existing.setdefault(key, dossier_id) != dossier_id:
+                raise ValueError("Finding has multiple dossiers for one revision")
+        elif labels[_offering_label(previous)] == 1:
+            prior[_offering_label(previous)].append((dossier_id, previous))
+    return existing, prior
+
+
 @transaction.atomic
 def persist_classified_release_findings(
     *, source, revision_id, content_fingerprint, findings, extraction_version
@@ -359,11 +429,12 @@ def persist_classified_release_findings(
     keys = set()
     saved = []
     revision = f"pulse-classified-findings-v1:{revision_id}"
+    existing_dossiers, prior = _prior_post_findings(source, revision, findings)
     for finding in findings:
         if (
             not isinstance(finding, dict)
             or not _PULSE_FINDING_FIELDS <= set(finding)
-            or set(finding) - _PULSE_FINDING_FIELDS - {"issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence"}
+            or set(finding) - _PULSE_FINDING_FIELDS - _PULSE_OPTIONAL_FINDING_FIELDS
         ):
             raise ValueError("Invalid finding shape")
         family = finding.get("family_evidence")
@@ -483,6 +554,20 @@ def persist_classified_release_findings(
         # Assertions are a set of sourced facts: provider ordering is not identity.
         for assertion in assertions:
             _pulse_assertion(assertion)
+        if "alias_evidence" in finding:
+            alias = finding["alias_evidence"]
+            if (
+                not isinstance(alias, dict)
+                or set(alias) != {"observed_name", "source_locator", "source_excerpt"}
+                or not all(isinstance(value, str) and value for value in alias.values())
+                or not same_release_names(finding["observed_name"], alias["observed_name"], alias["source_excerpt"])
+                or not any(
+                    row["source_locator"] == alias["source_locator"]
+                    and row["source_excerpt"] == alias["source_excerpt"]
+                    for row in assertions
+                )
+            ):
+                raise ValueError("Invalid source-backed alias evidence")
         assertions = sorted(
             assertions,
             key=lambda item: json.dumps(
@@ -514,18 +599,27 @@ def persist_classified_release_findings(
             encoding="selected-json-canonical-v1",
             capture_kind="product_release_intake",
         )
-        event = create_dossier(
-            event_kind="product_release",
-            identity_key=identity_key(
-                "pulse-finding-v1",
-                json.dumps([source, key], sort_keys=True, separators=(",", ":")),
-            ),
-            first_seen_at=first_seen,
-        )
+        matches = {
+            dossier_id for dossier_id, previous in prior.get(_offering_label(finding), ())
+            if _compatible_source_finding(previous, finding)
+        }
+        if key in existing_dossiers:
+            dossier_id = existing_dossiers[key]
+        elif len(matches) == 1:
+            dossier_id, = matches
+        else:
+            dossier_id = create_dossier(
+                event_kind="product_release",
+                identity_key=identity_key(
+                    "pulse-finding-v1",
+                    json.dumps([source, key], sort_keys=True, separators=(",", ":")),
+                ),
+                first_seen_at=first_seen,
+            ).pk
         # Merges retain historical rows and copy claims to the canonical dossier.
         from core.product_release_pipeline import canonical_dossier
 
-        event = canonical_dossier(event.pk)
+        event = canonical_dossier(dossier_id)
         linked = attach_source(
             event.pk,
             **(
@@ -677,7 +771,7 @@ def _read_pulse_packet(claim):
         or packet["source"] != source
         or not isinstance(packet["finding"], dict)
         or not _PULSE_FINDING_FIELDS <= set(packet["finding"])
-        or set(packet["finding"]) - _PULSE_FINDING_FIELDS - {"issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence"}
+        or set(packet["finding"]) - _PULSE_FINDING_FIELDS - _PULSE_OPTIONAL_FINDING_FIELDS
         or claim.scope_key != f"pulse-finding-v1:{packet['finding'].get('finding_key')}"
         or claim.extraction_version
         != f"pulse-classified-findings-v1:{packet['revision_id']}"

@@ -1,5 +1,6 @@
 """Offline contract tests; synthetic responses are not model-quality evidence."""
 
+import json
 
 import pytest
 
@@ -1328,6 +1329,60 @@ def test_referral_invitation_does_not_supply_a_release(has_launch):
     assert publication["release_independent_valid"]
     assert bool(publication["release_findings"]) is has_launch
     assert result["by_brand_fields"]["qwen"]["type:advertising_marketing"] is True
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("has_release", [False, True], ids=["question-only", "question-and-availability"])
+def test_worker_preserves_independent_availability_beside_usage_question(monkeypatch, has_release):
+    from core import models
+    from core.classified_product_releases import read_publication_findings
+    from tests.test_classified_product_releases import setup_cycle
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True)
+    text = "Are you able to run Qwen4?"
+    if has_release:
+        text += " We just opened public access to it today."
+    state.post.text = text
+    state.post.save(update_fields=["text"])
+    runner.cycle_kind = "enrichment"
+    transport.document = extraction()
+    transport.document["entities"][0]["evidence"] = text
+    finding, = transport.document["release_findings"]["findings"]
+    finding["novelty"] = "unresolved"
+    finding["assertions"][0].update(
+        claim_kind="availability" if has_release else "release_signal",
+        assertion_text=("The poster says they opened public access to Qwen4 today."
+                        if has_release else "The poster asks whether Qwen4 can be run."),
+        source_excerpt=text,
+        access_channel=None,
+    )
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        return answers(
+            json.loads(kwargs["messages"][0]["content"]),
+            positive_keys={"relevant"},
+            choices={"release:0:novelty": "unresolved"},
+        )
+
+    monkeypatch.setattr(transport, "messages_create", respond)
+    runner._run_post_fetch([], run_id="mixed-release")
+    state.refresh_from_db()
+    assert state.classification_status == "succeeded"
+    findings = read_publication_findings(state.pk)
+    assert bool(findings) is has_release
+    if has_release:
+        saved, = findings
+        assert saved["finding"]["novelty"] == "unresolved"
+        assertion, = saved["finding"]["assertions"]
+        assert assertion["claim_kind"] == "availability"
+        assert assertion["source_excerpt"] == text
+    assert models.EventDossierSource.objects.filter(post_id=state.pk).exists() is has_release
+    assert not models.Product.objects.exists()
+    assert not models.CollectionJob.objects.filter(operation="release_acquisition").exists()
 
 
 def sibling_findings_case(*, conflicting=False):

@@ -912,11 +912,95 @@ def test_saved_quote_checks_the_original_post_id_and_publisher(same_owner):
     assert (parent.pk in found) == same_owner
 
 
+def test_archived_ocria_report_points_to_the_publishers_native_status():
+    from types import SimpleNamespace
+
+    from core.release_publisher_recovery import _cited_publisher_status
+
+    excerpt = "LlamaIndex 刚开源了一款仅 810 万参数的轻量模型 OCRia-nano-1"
+    token = "https://t.co/ZjNNYxw7iX"
+    report = SimpleNamespace(
+        pk="2127428761167470771",
+        author_handle="AYi_AInotes",
+        tweet_url="https://x.com/AYi_AInotes/status/2127428761167470771",
+        tweet_twitter_url=None,
+        text=f"{excerpt}，离线就能把复杂 PDF 拆得明明白白。 {token}",
+        entities={"urls": [{
+            "url": token,
+            "expanded_url": "https://x.com/llama_index/status/2124952874316632394/video/1?a=ooLS8K7mPxSMY8Or-uw&s=46",
+        }]},
+    )
+    finding = {
+        "observed_name": "OCRia-nano-1",
+        "issuer_evidence": {
+            "relation": "attributed_party", "observed_name": "LlamaIndex",
+            "source_excerpt": excerpt, "source_locator": report.tweet_url,
+        },
+    }
+    assert _cited_publisher_status(report, finding, None) == ("llama_index", "2124952874316632394")
+    assert _cited_publisher_status(report, finding, "different_author") is None
+    report.text = excerpt
+    assert _cited_publisher_status(report, finding, None) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("official", "same_native_actor", "expected"), [
+    (True, True, True), (True, False, False), (False, True, False),
+])
+def test_archived_clipstral_status_uses_the_stable_reviewed_issuer(
+    official, same_native_actor, expected,
+):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from django.utils import timezone
+
+    from core import models
+    from core.release_publisher_recovery import _cited_original, _cited_publisher_status
+
+    now = timezone.now()
+    account = models.Account.objects.create(
+        author_id="1667249535519805451", handle="MistralAI", display_name="Mistral AI",
+    )
+    if official:
+        brand = models.Brand.objects.create(nickname="mistral", display_name="Mistral AI")
+        role, _ = models.Role.objects.get_or_create(pk="official")
+        models.BrandAccount.objects.create(brand=brand, account=account, role=role)
+    actor = account if same_native_actor else models.Account.objects.create(
+        author_id="9988112277", handle="AnotherAccount", display_name="Mistral",
+    )
+    original = models.Post.objects.create(
+        tweet_id="2127405079850271079", author=actor, author_handle="MistralAI",
+        text="We released Clipstral.", created_at=now - timedelta(days=1),
+    )
+    quote = "Mistral released Clipstral"
+    link = "https://t.co/EdJ9dycgEI"
+    report = SimpleNamespace(
+        pk="2127427537999683638", author_handle="window98se", created_at=now,
+        tweet_url="https://x.com/window98se/status/2127427537999683638",
+        tweet_twitter_url=None,
+        text=f"{quote} (Mistral Multimodal Embed), a 1.2B open-weight model. {link}",
+        entities={"urls": [{
+            "url": link, "expanded_url": f"https://x.com/MistralAI/status/{original.pk}",
+        }]},
+    )
+    issuer = {"relation": "attributed_party", "observed_name": "Mistral",
+              "source_excerpt": quote, "source_locator": report.tweet_url}
+    handle, target = _cited_publisher_status(report, {"observed_name": "Clipstral", "issuer_evidence": issuer}, None)
+    rows = list(_cited_original(handle, target, "Clipstral", report, issuer, now, None))
+    assert [saved.pk for saved, _ in rows] == ([original.pk] if expected else [])
+
+
 @pytest.mark.requires_postgres
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("mode", ["found", "not_found", "ambiguous", "clipped_ambiguous", "unfunded", "exhausted"])
-def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
-    monkeypatch, settings, tmp_path, request, mode,
+@pytest.mark.parametrize(("mode", "status_link"), [
+    ("found", False), ("not_found", False), ("ambiguous", False), ("clipped_ambiguous", False),
+    ("unfunded", False), ("exhausted", False), ("found", True), ("wrong_actor", True),
+    ("unfunded", True), ("exhausted", True), ("wrong_publisher", True), ("known_label", True),
+    ("archived_first", True), ("deferred_article", True), ("rolled_back_product", True),
+])
+def test_compressed_cold_publisher_recovery_uses_citation_in_report(
+    monkeypatch, settings, tmp_path, request, mode, status_link,
 ):
     import json
     from datetime import timedelta
@@ -943,9 +1027,12 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     from x_monitor.config import load_config
     from x_monitor.x_client import XClient
 
+    replay = mode in {"deferred_article", "rolled_back_product"}
+    succeeds = mode in {"found", "known_label", "archived_first"} or replay
+    known_publisher = mode == "known_label"
     settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
-    settings.BENCHMARK_COLLECTION_ENABLED = mode == "found"
+    settings.BENCHMARK_COLLECTION_ENABLED = succeeds
     pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
 
     # Test-only authority, debited by the real budget writer.
@@ -966,11 +1053,12 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     monkeypatch.setenv("X_MONITOR_DEPLOYMENT_ENVIRONMENT", "staging")
     monkeypatch.setenv("TWITTERAPI_IO_ON_DEMAND_API_KEY", "fixture")
     searches = []
+    lookups = []
 
     article_url = "https://www.amini.ai/blog-post/introducing-soma"
     article_day = timezone.now().date() - timedelta(days=2)
     original = {
-        "author_id": "12311223344", "author_handle": "AminiTech", "author_display_name": "Amini",
+        "author_id": "12311223344", "author_handle": "AminiTech", "author_display_name": "Amini AI" if known_publisher else "Amini",
         "id": "9998762000000001", "text": f"Introducing Soma-1X Lite. {article_url}",
         "created_at": (timezone.now() - timedelta(days=1)).isoformat(),
         "author_url": "https://amini.ai", "tweet_url": "https://x.com/AminiTech/status/9998762000000001",
@@ -980,8 +1068,12 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
         "</body>", '<a rel="me" href="https://huggingface.co/AminiTech">Official HF</a></body>',
     ).encode()
 
+    downstream_ready = not replay
+
     def fetch_article(url, **kwargs):
-        assert mode == "found" and url == article_url
+        assert succeeds and url == article_url
+        if mode == "deferred_article" and not downstream_ready:
+            raise OSError("Fixture article temporarily unavailable")
         return page, url, "text/html"
 
     monkeypatch.setattr(public_fetch, "fetch_before_deadline", fetch_article)
@@ -989,9 +1081,32 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     def search(client, query, **kwargs):
         client.before_request(1)
         searches.append((query, kwargs))
-        return ([original] if mode == "found" else []), {}
+        return ([original] if succeeds else []), {}
 
     monkeypatch.setattr(XClient, "run_search", search)
+
+    def fetch_status(client, url, params, timeout):
+        from requests import Response
+
+        assert url == "https://api.twitterapi.io/twitter/tweets"
+        assert params == {"tweet_ids": original["id"]}
+        assert timeout <= 8
+        lookups.append(params["tweet_ids"])
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps({"tweets": [{
+            "id": original["id"], "text": original["text"], "url": original["tweet_url"],
+            "createdAt": (timezone.now() - timedelta(days=1)).strftime("%a %b %d %H:%M:%S %z %Y"),
+            "author": {
+                "id": original["author_id"],
+                "userName": original["author_handle"] if mode != "wrong_actor" else "otheraccount",
+                "name": original["author_display_name"] if mode != "wrong_publisher" else "Unrelated",
+                "url": original["author_url"],
+            },
+        }]}).encode()
+        return response
+
+    monkeypatch.setattr(XClient, "_get_bounded", fetch_status)
     wakes = []
     monkeypatch.setattr(acquire_product_release, "apply_async", lambda **_: pytest.fail("No cited repository"))
     monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **message: wakes.append(message))
@@ -999,10 +1114,25 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2125967917942452381")
     report = state.post
     reporter = models.Account.objects.create(author_id="87654321", handle="southbrief")
+    if known_publisher:
+        official = models.Account.objects.create(
+            author_id=original["author_id"], handle=original["author_handle"],
+            display_name=original["author_display_name"],
+        )
+        brand = models.Brand.objects.create(nickname="amini", display_name="Amini AI")
+        role, _ = models.Role.objects.get_or_create(pk="official")
+        models.BrandAccount.objects.create(brand=brand, account=official, role=role)
     sentence = (
         "Amini (@AminiTech) released Soma-1X Lite this week, a small open model "
         "that turns scanned documents into structured text and tables."
     )
+    if status_link:
+        sentence = sentence.replace(" (@AminiTech)", "")
+        link = "https://t.co/publisher"
+        report.entities = {"urls": [{
+            "url": link, "expanded_url": original["tweet_url"] + "/video/1?ref=source",
+        }]}
+        sentence += " " + link
     conflict = " Amini (@AminiNews) released Soma-1X Lite this week."
     if mode == "ambiguous":
         sentence += conflict
@@ -1011,7 +1141,7 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     report.author_handle = reporter.handle
     report.created_at = timezone.now()
     report.tweet_url = f"https://x.com/{reporter.handle}/status/{report.pk}"
-    report.save(update_fields=["text", "author", "author_handle", "created_at", "tweet_url"])
+    report.save(update_fields=["text", "author", "author_handle", "created_at", "tweet_url", "entities"])
 
     finding = transport.document["release_findings"]["findings"][0]
     finding.update(observed_name="Soma-1X Lite", category="model-other")
@@ -1034,17 +1164,54 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
 
     monkeypatch.setattr(transport, "messages_create", classify)
     runner.cycle_kind = "enrichment"
+    retired = []
+    if mode == "archived_first":
+        from itertools import count
+        from uuid import UUID
+
+        # Make the publication writer generate claim IDs in sorting order.
+        ids = count(1)
+        monkeypatch.setattr(models.EventDossierClaim._meta.pk, "get_default", lambda: UUID(int=next(ids)))
+        for revision in range(4):
+            retired_status = original["tweet_url"].replace(original["id"], str(9998762000000010 + revision))
+            old_sentence = sentence + " More details." * (revision + 1)
+            report.text = old_sentence
+            report.entities["urls"][0]["expanded_url"] = retired_status
+            report.save(update_fields=["text", "entities"])
+            finding["assertions"][0].update(assertion_text=old_sentence, source_excerpt=old_sentence)
+            finding["issuer_evidence"]["source_excerpt"] = old_sentence
+            runner._run_post_fetch([], run_id=f"cold-handle-retired-{revision}")
+            [old] = read_publication_findings(report.pk)
+            retired.append(old)
+            models.PostEnrichmentState.objects.filter(pk=state.pk).update(
+                classification_status="pending", classification_next_attempt_at=None,
+            )
+
+        report.text = sentence
+        report.entities["urls"][0]["expanded_url"] = original["tweet_url"]
+        report.save(update_fields=["text", "entities"])
+        finding["assertions"][0].update(assertion_text=sentence, source_excerpt=sentence)
+        finding["issuer_evidence"]["source_excerpt"] = sentence
+
     runner._run_post_fetch([], run_id="cold-handle-ordinary-enrichment")
 
     [published] = read_publication_findings(report.pk)
     assert published["finding"]["issuer_evidence"]["observed_name"] == "Amini"
     assert published["finding"]["candidate_repo_id"] is None
-    assert len(wakes) == 1
-    assert not models.BrandAccount.objects.exists()
-    assert not models.Product.objects.exists()
+    assert len(wakes) == 1 + len(retired)
+    if retired:
+        assert {old["dossier_id"] for old in retired} == {published["dossier_id"]}
+        assert len({old["finding"]["finding_key"] for old in [*retired, published]}) == 5
+        assert all(old["anchor_claim_id"] < published["anchor_claim_id"] for old in retired)
+    assert models.BrandAccount.objects.count() == int(known_publisher)
+    if known_publisher:
+        known_product = models.Product.objects.get(display_name="Soma-1X Lite")
+        assert not known_product.repo_id
+    else:
+        assert not models.Product.objects.exists()
     assert not models.SourceSubjectMapping.objects.exists()
 
-    if mode == "found":
+    if succeeds:
         register_definitions(sources={"hf"})
         source = models.DataSource.objects.get(pk="hf")
         source.enabled = True
@@ -1069,7 +1236,7 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
             return httpx.Response(200, json={
                 "id": ready_product.repo_id, "downloads": 0, "downloadsAllTime": 100,
             })
-        assert mode == "found" and request.url.path == "/api/models/" + repository
+        assert succeeds and request.url.path == "/api/models/" + repository
         requests.append(request.url)
         return httpx.Response(200, json={
             "id": repository, "author": "AminiTech", "private": False,
@@ -1077,27 +1244,58 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
             "createdAt": (timezone.now() - timedelta(days=2)).isoformat(), "downloads": 0,
         })
 
+    if mode == "rolled_back_product":
+        from core import product_identity
+
+        real_resolve = product_identity.resolve_saved_release_finding
+
+        def resolve_product(**kwargs):
+            if downstream_ready:
+                return real_resolve(**kwargs)
+            return {"product_id": None}
+
+        monkeypatch.setattr(product_identity, "resolve_saved_release_finding", resolve_product)
+
     actual_client = httpx.Client
     with monkeypatch.context() as provider:
         provider.setattr(httpx, "Client", lambda **kwargs: actual_client(
             transport=httpx.MockTransport(fetch_hf), **kwargs,
         ))
-        result = recover_due_product_releases.run(**wakes[0].get("kwargs", {}))
+        result = recover_due_product_releases.run(**wakes[-1].get("kwargs", {}))
+        if replay:
+            assert result["chart_metrics"]["selected"] >= 1
+            assert lookups == [original["id"]]
+            assert models.Post.objects.filter(
+                pk=original["id"], author__author_id=original["author_id"],
+                created_at__lt=report.created_at,
+            ).exists()
+            assert not models.Brand.objects.filter(nickname="amini").exists()
+            assert not models.BrandAccount.objects.exists()
+            assert not models.Product.objects.exists()
+            assert not models.EventDossierClaim.objects.filter(
+                extraction_version="pulse-historical-announcement-v1",
+            ).exists()
+            downstream_ready = True
+            result = recover_due_product_releases.run(**wakes[-1].get("kwargs", {}))
 
     assert result["chart_metrics"]["selected"] >= 1
-    did_search = mode in {"found", "not_found"}
+    did_search = not status_link and mode in {"found", "not_found"}
+    did_lookup = status_link and (succeeds or mode in {"wrong_actor", "wrong_publisher"})
     if did_search:
         assert len(searches) == 1
         assert searches[0][0].casefold() == 'from:aminitech "soma-1x lite"'
         assert searches[0][1] == {"max_results": 20, "max_pages": 1}
     else:
         assert searches == []
-    assert models.SearchQuery.objects.filter(query_id__startswith="pulse-publisher-search-v1:").count() == int(did_search)
+    assert lookups == ([original["id"]] if did_lookup else [])
+    did_fetch = did_search or did_lookup
+    assert models.SearchQuery.objects.filter(query_id__startswith="pulse-publisher-search-v1:").count() == int(did_fetch)
     if window is not None:
         window.refresh_from_db()
-        assert window.reserved_requests == int(did_search or mode == "exhausted")
-        assert window.reserved_usd == (Decimal("0.003") if did_search or mode == "exhausted" else Decimal(0))
-    if mode != "found":
+        assert window.reserved_requests == int(did_fetch or mode == "exhausted")
+        assert window.reserved_usd == (Decimal("0.003") if did_fetch or mode == "exhausted" else Decimal(0))
+    if not succeeds:
+        assert not models.Post.objects.filter(pk=original["id"]).exists()
         assert not models.Brand.objects.filter(nickname="amini").exists()
         assert not models.Product.objects.filter(display_name="Soma-1X Lite").exists()
         if ready_product is not None:
@@ -1109,6 +1307,8 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
 
     product = models.Product.objects.get(repo_id=repository)
     assert product.display_name == "Soma-1X Lite"
+    if known_publisher:
+        assert product.pk == known_product.pk
     assert product.publisher_account.normalized_identifier == "aminitech"
     assert not models.BrandAccount.objects.filter(account=reporter).exists()
     assert models.EventDossierClaim.objects.filter(
@@ -1122,7 +1322,9 @@ def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
     assert report.fetched_at <= value.observation.observed_at <= report.fetched_at + timedelta(minutes=15)
     [card] = [row for row in release_page()["entries"] if row["product_key"] == str(product.product_key)]
     assert card["name"] == "Soma-1X Lite"
-    assert len(requests) == 2
+    assert len(requests) == (3 if mode == "rolled_back_product" else 2)
+    if retired or replay:
+        return
 
     settings.SECURE_SSL_REDIRECT = False
     server = request.getfixturevalue("live_server")

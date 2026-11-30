@@ -5,8 +5,11 @@ available to offline replay; the runtime passes an explicit release vocabulary.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
+import os
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,6 +31,7 @@ from core.product_release_findings import (
     MODEL_CATEGORIES,
     explicitly_disclaims_release,
     select_supported_release_findings,
+    speculative_use_only,
 )
 from monitor.promotion_subject_matcher import PromotionSubjectMatcher
 from x_monitor import attribution as parser
@@ -55,9 +59,26 @@ PROMOTION_KEYS = UNTRACKED_BRAND_PROMOTION_KEYS
 POST_QUESTIONS = ("untracked_pitch", "promotion:spam", "promotion:scam", "promotion:crypto", "promotion:unauthorized")
 # Structural safeguards only; these do not select quality/spend acceptance.
 RELEASE_LIMITS = FindingLimits(max_findings=8, max_assertions=8, max_text_chars=4096)
+logger = logging.getLogger(__name__)
 
 def norm(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().strip(' "\'').split())
+
+
+def _release_stage_summary(rows):
+    """Correlate offering labels across staging boundaries without logging text."""
+    if not isinstance(rows, (list, tuple)):
+        return None
+    offerings = []
+    for row in rows[:RELEASE_LIMITS.max_findings]:
+        if not isinstance(row, dict) or not isinstance(row.get("observed_name"), str):
+            offerings.append(None)
+            continue
+        label = [row.get(field) for field in ("observed_name", "version", "variant")]
+        keys = [norm(value) if isinstance(value, str) else "" for value in label]
+        offerings.append(hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:16])
+    return {"count": len(rows), "offerings": offerings}
+
 
 def sources(state):
     result = [{'id': 'post', 'text': state['source_text'], 'author': state.get('author_handle')}]
@@ -74,9 +95,14 @@ def sources(state):
                 result.append({'id': f'context_{i}', 'text': row['text'], 'author': row.get('author_handle')})
     return result
 
+
+def _source_passages(state):
+    return {source["id"]: source["text"] for source in sources(state)}
+
+
 def entities(document, state, matcher):
     """Discard invalid individual entries, retaining exact provenance and errors."""
-    source_map = {s['id']: s['text'] for s in sources(state)}
+    source_map = _source_passages(state)
     rows, errors, seen = [], [], set()
     if not isinstance(document, dict) or not isinstance(document.get('entities'), list):
         return [], ['invalid_entity_list']
@@ -346,7 +372,7 @@ def build_jev(case, extraction_document, *, release_channels=None):
                 request["questions"][actual] = question
                 mapping[key] = actual
             question_map[brand] = mapping
-    source_map = {source["id"]: source["text"] for source in sources(state)}
+    source_map = _source_passages(state)
     bindings = []
     for row in rows:
         if row["tracked"]:
@@ -380,15 +406,23 @@ def build_jev(case, extraction_document, *, release_channels=None):
     }
     _umbrella(request, state, targets, question_map)
     findings, release_error = None, None
+    release_stages = None
     if release_channels is not None:
+        release_packet = document.get("release_findings") if isinstance(document, dict) else None
         try:
             findings = select_supported_release_findings(
-                document.get("release_findings") if isinstance(document, dict) else None,
+                release_packet,
                 source={"kind": "post", "id": str(case["case_id"])}, passages=source_map,
                 allowed_channels=release_channels, limits=RELEASE_LIMITS,
             )
         except (TypeError, ValueError):
             release_error = "invalid_release_findings"
+        if os.environ.get("X_MONITOR_DEPLOYMENT_ENVIRONMENT") == "staging":
+            raw_findings = release_packet.get("findings") if isinstance(release_packet, dict) else None
+            release_stages = {
+                "extracted": _release_stage_summary(raw_findings),
+                "validated": _release_stage_summary(findings),
+            }
         if findings is not None:
             _release_questions(request, findings, targets)
             for index, finding in enumerate(findings):
@@ -452,7 +486,7 @@ def build_jev(case, extraction_document, *, release_channels=None):
                 "missing_subject_question": missing, "extraction_rows": rows, "extraction_errors": errors,
                 "original_question_count": 52, "question_count": len(request["questions"]),
                 "catalog_revision": matcher.revision, "release_findings": findings,
-                "release_error": release_error, **_context_limits(request)}
+                "release_error": release_error, "release_stages": release_stages, **_context_limits(request)}
     return {"request": request, "metadata": metadata}
 
 
@@ -719,11 +753,16 @@ def finish(case, prepared, raw_jev_document):
     if findings is not None and not release_valid:
         errors.append("release_questions_invalid")
     if release_valid:
+        passages = _source_passages(state)
         for index, finding in enumerate(findings):
             prefix = f"release:{index}"
             novelty = decoded[prefix + ":novelty"]["assigned"]
             category = decoded[prefix + ":category"]["assigned"]
-            if novelty == "nonrelease" or explicitly_disclaims_release(finding):
+            if (
+                novelty == "nonrelease"
+                or explicitly_disclaims_release(finding)
+                or (novelty == "unresolved" and speculative_use_only(finding, passages))
+            ):
                 continue
             if category in MODEL_CATEGORIES:
                 application = decoded[prefix + ":application_supported"].get("p_yes")
@@ -887,12 +926,20 @@ def finish(case, prepared, raw_jev_document):
         publication["release_findings"] = tuple(selected_findings)
         publication["release_findings_version"] = SCHEMA
         publication["release_independent_valid"] = True
+    release_stages = meta.get("release_stages")
+    if release_stages is not None:
+        release_stages = {
+            **release_stages,
+            "selected": _release_stage_summary(publication.get("release_findings")),
+            "selection": "completed" if release_valid else meta.get("release_error") or "release_questions_invalid",
+        }
     return {"by_brand_fields": by_brand, "post_promotions": promotions, "promoted_subjects": subjects,
             "bound_post_promotions": bound_promotions, "bound_evidence": evidence_records,
             "extraction_rows": rows, "extraction_errors": extraction_errors,
             "contract_valid": not errors, "contract_errors": errors, "decoded": decoded,
             "invalid_answer_ids": invalid, "extra_answer_ids": extra,
-            "parsed_roles": parsed, "role_documents": role_documents, "publication_result": publication}
+            "parsed_roles": parsed, "role_documents": role_documents, "publication_result": publication,
+            "release_stages": release_stages}
 
 def run_case(case, call, *, release_channels=None, max_tokens=parser.CLASSIFIER_MAX_TOKENS):
     """call(provider, request, stage) owns accounting and transport; never retry."""
@@ -908,6 +955,7 @@ def _run_prepared_case(case, request, call, *, release_channels, retry_release_o
         if feed["metadata"]["context_valid"] and not retry_release_only:
             # Keep the feed judgment while deferring all release decisions.
             feed["metadata"]["release_error"] = "release_questions_invalid"
+            feed["metadata"]["release_stages"] = prepared["metadata"]["release_stages"]
             prepared = feed
         elif prepared["metadata"].get("release_findings") is not None:
             release_request = {
@@ -1033,6 +1081,11 @@ def classify_batch(tweets, brand_registry, client, *, max_tokens, on_batch_error
                 output = _run_prepared_case(case, first, call, release_channels=channels, retry_release_only=True)
             else:
                 output = _run_prepared_case(case, first, call, release_channels=channels)
+            if release_stages := output.get("release_stages"):
+                logger.info("PULSE_RELEASE_STAGES %s", json.dumps({
+                    "post_id": case["case_id"], "input_fingerprint": fingerprint,
+                    "run_id": (telemetry_context or {}).get("run_id"), **release_stages,
+                }))
             if not output["contract_valid"] and not output["publication_result"].get("valid"):
                 partial = output["publication_result"]
                 if partial.get("release_independent_valid"):

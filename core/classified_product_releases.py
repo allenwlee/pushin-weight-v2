@@ -12,6 +12,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from itertools import combinations
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -31,6 +32,7 @@ from core.product_release_findings import (
     cited_builder,
     cited_publisher_handle,
     finding_identity,
+    same_release_names,
 )
 
 OUTPUT_MANIFEST_SCHEMA = "pulse-classified-release-output-v1"
@@ -398,6 +400,103 @@ def _bind_multiple_offering_repositories(post, findings):
             finding["candidate_repo_id"] = repo
 
 
+def _source_alias_excerpt(left, right, locator, source_text):
+    """Return literal naming evidence cited by both selected findings."""
+    names = left["observed_name"], right["observed_name"]
+    excerpts = [
+        {assertion["source_excerpt"] for assertion in finding["assertions"]
+         if assertion["source_locator"] == locator
+         and assertion["source_excerpt"] in source_text
+         and same_release_names(*names, assertion["source_excerpt"])}
+        for finding in (left, right)
+    ]
+    return min(excerpts[0] | excerpts[1], key=lambda text: (len(text), text)) if all(excerpts) else None
+
+
+def source_release_names(post, finding):
+    """Return the selected name and any equivalent name still proved by the Post."""
+    name = finding.get("observed_name")
+    alias = finding.get("alias_evidence")
+    if not isinstance(alias, Mapping):
+        return (name,) if name else ()
+    alternate = alias.get("observed_name")
+    excerpt = alias.get("source_excerpt")
+    locator = _saved_locator(post)
+    if (
+        locator and locator == alias.get("source_locator")
+        and excerpt and excerpt in (post.text or "")
+        and same_release_names(name, alternate, excerpt)
+        and any(
+            row["source_locator"] == locator and row["source_excerpt"] == excerpt
+            for row in finding.get("assertions", ())
+        )
+    ):
+        return name, alternate
+    return (name,) if name else ()
+
+
+def _merge_release_aliases(source, left, right, locator, excerpt):
+    # Stable across the two ways a report writes a name and its expansion.
+    primary, alias = sorted((left, right), key=lambda row: (len(row["observed_name"]), row["observed_name"].casefold()))
+    combined = dict(primary)
+    if any(primary[field] != alias[field] for field in ("version", "variant", "novelty")):
+        return None
+    for field in ("brand_id", "brand_candidate_id", "candidate_repo_id", "publisher_profile"):
+        if primary.get(field) and alias.get(field) and primary[field] != alias[field]:
+            return None
+        if alias.get(field) and not primary.get(field):
+            combined[field] = alias[field]
+    if combined["brand_id"] and combined["brand_candidate_id"]:
+        return None
+    categories = {row["category"] for row in (primary, alias) if row["category"]}
+    combined["category"] = categories.pop() if len(categories) == 1 else None
+    for field in ("lineage_evidence", "family_evidence"):
+        # Keep relation-bearing findings until their subject can be independently verified.
+        if primary.get(field) != alias.get(field):
+            return None
+    primary_issuer = primary.get("issuer_evidence")
+    alias_issuer = alias.get("issuer_evidence")
+    if primary_issuer and alias_issuer and any(
+        primary_issuer.get(field) != alias_issuer.get(field)
+        for field in ("relation", "observed_name", "observed_handle")
+    ):
+        return None
+    if alias_issuer and not primary_issuer:
+        combined["issuer_evidence"] = alias_issuer
+    # Preserve the actual names in the field that records source wording.
+    assertions = {_encoded(row): row for finding in (primary, alias) for row in finding["assertions"]}
+    combined["assertions"] = tuple(assertions[key] for key in sorted(assertions))
+    combined["alias_evidence"] = {
+        "observed_name": alias["observed_name"], "source_locator": locator, "source_excerpt": excerpt,
+    }
+    combined["finding_key"] = finding_identity(
+        source, observed_name=combined["observed_name"], version=combined["version"],
+        variant=combined["variant"], assertions=combined["assertions"],
+    )
+    return combined
+
+
+def _collapse_cited_release_aliases(post, findings):
+    locator = _saved_locator(post)
+    if not locator or len(findings) < 2:
+        return findings
+    source = {"kind": "post", "id": post.pk}
+    pairs = {}
+    for (first, left), (second, right) in combinations(enumerate(findings), 2):
+        excerpt = _source_alias_excerpt(left, right, locator, post.text or "")
+        if excerpt:
+            merged = _merge_release_aliases(source, left, right, locator, excerpt)
+            if merged:
+                pairs[first, second] = merged
+    matches = Counter(index for pair in pairs for index in pair)
+    replacements, removed = {}, set()
+    for (first, second), merged in pairs.items():
+        if matches[first] == matches[second] == 1:
+            replacements[first] = merged
+            removed.add(second)
+    return [replacements.get(index, row) for index, row in enumerate(findings) if index not in removed]
+
+
 def prepare_publication_findings(*, post, tweet, result):
     """Bind the complete answer once, before its final judgment is persisted."""
     if (result.get("release_findings_version") != SCHEMA
@@ -405,6 +504,7 @@ def prepare_publication_findings(*, post, tweet, result):
         raise ValueError("classification_release_findings_missing")
     findings = _source_bound_findings(post, tweet, result["release_findings"])
     _bind_multiple_offering_repositories(post, findings)
+    findings = _collapse_cited_release_aliases(post, findings)
     return findings, _output_manifest(findings)
 
 
@@ -715,7 +815,7 @@ def _linked_repository_title(post: Post, excerpt: str, record: Mapping[str, Any]
     return name if linked_repos == attached_repos == {candidate.casefold()} else None
 
 
-def offering_hf_repositories(post, name, excerpts=()):
+def offering_hf_repositories(post, name, excerpts=(), *, aliases=()):
     """Find exact names or literal title-and-repository blocks in this source."""
     from core.product_identity_locks import hf_offering_key
     from core.product_verification import _repo_from_hf_url
@@ -728,15 +828,37 @@ def offering_hf_repositories(post, name, excerpts=()):
         repo for url in _urls({"text": post.text, "entities": post.entities})
         if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
     }
-    names = {repo for repo in repos if hf_offering_key(repo.split("/")[1]) == hf_offering_key(name)}
-    for repo in repos - names:
+    names = (name, *aliases)
+    keys = {hf_offering_key(value) for value in names}
+    matched = {repo for repo in repos if hf_offering_key(repo.split("/")[1]) in keys}
+    for repo in repos - matched:
         record = {"model_name": repo.split("/")[1], "candidate_repo_id": repo}
         if any(
-            excerpt and excerpt in (post.text or "") and _linked_repository_title(post, excerpt, record) == name
+            excerpt and excerpt in (post.text or "") and _linked_repository_title(post, excerpt, record) in names
             for excerpt in excerpts
         ):
-            names.add(repo)
-    return names
+            matched.add(repo)
+    return matched
+
+
+def finding_hf_repository_links(post, finding, excerpts=None):
+    from core.product_identity_locks import hf_offering_key
+
+    name, *aliases = source_release_names(post, finding) or (None,)
+    if excerpts is None:
+        source_urls = {post.tweet_url, post.tweet_twitter_url} - {None, ""}
+        excerpts = (
+            row["source_excerpt"] for row in finding.get("assertions", ())
+            if row["source_locator"] in source_urls
+        )
+    aliases = [
+        alternate for alternate in aliases
+        if all(
+            not finding.get(field) or hf_offering_key(finding[field]) in hf_offering_key(alternate)
+            for field in ("version", "variant")
+        )
+    ]
+    return offering_hf_repositories(post, name, excerpts, aliases=aliases)
 
 
 def own_hf_repository_links(post, finding):
@@ -758,7 +880,7 @@ def own_hf_repository_links(post, finding):
         for url in _urls({"text": excerpt, "entities": post.entities})
         if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
     }
-    matches = offering_hf_repositories(post, finding["observed_name"], excerpts)
+    matches = finding_hf_repository_links(post, finding, excerpts)
     if len({repo.casefold() for repo in matches}) != 1:
         return set()
     repo = min(matches)
@@ -778,9 +900,9 @@ def printed_hf_repositories(post, finding):
     from core.hf_metadata_client import REPO_ID
     from core.product_identity_locks import hf_offering_key
 
-    name = finding.get("observed_name")
+    keys = {hf_offering_key(name) for name in source_release_names(post, finding)}
     locator = _saved_locator(post)
-    if not locator or not name or post.is_retweet or finding.get("category") not in MODEL_CATEGORIES:
+    if not locator or not keys or post.is_retweet or finding.get("category") not in MODEL_CATEGORIES:
         return set()
     source = post.text or ""
     repos = set()
@@ -808,7 +930,7 @@ def printed_hf_repositories(post, finding):
         if not REPO_ID.fullmatch(repo):
             continue
         basename = hf_offering_key(repo.split("/", 1)[1])
-        if basename == hf_offering_key(name) and all(
+        if basename in keys and all(
             not finding.get(field) or hf_offering_key(finding[field]) in basename
             for field in ("version", "variant")
         ):

@@ -32,26 +32,24 @@ def _fresh_exact_release_capture(result):
     from core.product_release_findings import MODEL_CATEGORIES
     from core.release_chart_collection import FRESH_READING_WINDOW
 
-    captured = next(
-        (job for job in result["jobs"]
-         if (job.get("integration") or {}).get("status") in {"complete", "pending"} and job.get("run_id")),
-        None,
-    )
-    if captured is None:
-        return False
-    products = CollectionObservation.objects.filter(
-        run_id=captured["run_id"], projection_kind="hf-release-exact-v1",
-        product__product_type__code__in=MODEL_CATEGORIES,
-    ).values("product_id")
     now = timezone.now()
-    return EventDossierClaimCollectionJob.objects.filter(
-        job_id=captured["job_id"],
-        claim__scope_key__startswith="pulse-finding-v1:",
-        claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
-        claim__event_dossier_source__claims__scope_key__startswith="pulse-event-member-v1:",
-        claim__event_dossier_source__claims__source_archive_id=F("claim__source_archive_id"),
-        claim__event_dossier_source__claims__reported_product_id__in=products,
-    ).exists()
+    for job in result["jobs"]:
+        if (job.get("integration") or {}).get("status") not in {"complete", "pending"} or not job.get("run_id"):
+            continue
+        products = CollectionObservation.objects.filter(
+            run_id=job["run_id"], projection_kind="hf-release-exact-v1",
+            product__product_type__code__in=MODEL_CATEGORIES,
+        ).values("product_id")
+        if EventDossierClaimCollectionJob.objects.filter(
+            job_id=job["job_id"],
+            claim__scope_key__startswith="pulse-finding-v1:",
+            claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+            claim__event_dossier_source__claims__scope_key__startswith="pulse-event-member-v1:",
+            claim__event_dossier_source__claims__source_archive_id=F("claim__source_archive_id"),
+            claim__event_dossier_source__claims__reported_product_id__in=products,
+        ).exists():
+            return True
+    return False
 
 
 def _schedule_release_identity_retry(attempt):
@@ -172,8 +170,10 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
         result = drain_due_hf_acquisitions(client=client, limit=3, execute=True)
         remaining = min(10, int(metric_deadline - monotonic()))
+        can_collect = detection.get("status") in {"running", "uncontrolled"}
         chart_metrics = {"status": "deferred", "requests": 0}
-        if remaining >= 1 and detection.get("status") in {"running", "uncontrolled"}:
+        # Allow planning time before the collector needs a full second for work.
+        if remaining >= 2 and can_collect:
             try:
                 chart_metrics = collect_due_release_metrics(client=client, max_seconds=remaining, confirm_identities=True)
             except SoftTimeLimitExceeded:
@@ -195,10 +195,18 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
     )
     identity_busy = detection.get("status") == "busy" or _busy_release_integration(result)
     delayed = identity_busy and _schedule_release_identity_retry(identity_retry)
+    # An exact capture can make the first chart measurement due after this
+    # invocation has run out of time to collect it.
+    retry_at = chart_metrics.get("fresh_retry_at")
+    chart_deferred = (
+        can_collect and settings.BENCHMARK_COLLECTION_ENABLED
+        and chart_metrics.get("status") == "deferred" and not retry_at
+    )
     if not delayed and (detection_progress or source_progress or projection_progress
-                        or mapping_progress or chart_metrics.get("fresh_due_remaining")):
+                        or mapping_progress or chart_metrics.get("fresh_due_remaining")
+                        or (chart_deferred and _fresh_exact_release_capture(result))):
         dispatch_due_recovery()
-    if retry_at := chart_metrics.get("fresh_retry_at"):
+    if retry_at:
         delay = (datetime.fromisoformat(retry_at) - timezone.now()).total_seconds()
         dispatch_due_recovery(countdown=max(0, ceil(delay)))
     total_calls = (result["provider_calls"] + chart_metrics["requests"]
