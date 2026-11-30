@@ -11,6 +11,7 @@ from monitor.editorial.chatter_trends import (
     CAPTURE_SCOPE,
     DECISION_SCOPE,
     checkpoint,
+    envelope_for,
     read_ranked_batch,
     reserve_due_slot,
 )
@@ -313,19 +314,17 @@ def test_recovery_only_notifies_matching_trial_or_standing_scope(rolling, standi
     regular = rolling.model_copy(
         update={"chatter": rolling.chatter.model_copy(update={"trial": None})}
     )
-    with patch("django.utils.timezone.now", return_value=BOUNDARY):
-        same = slot(rolling, BOUNDARY, DECISION_SCOPE)
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=6)):
+        same = slot(regular if standing else rolling, BOUNDARY, DECISION_SCOPE)
         slot(other, BOUNDARY - timedelta(minutes=30), DECISION_SCOPE)
-        no_trial = slot(regular, BOUNDARY - timedelta(minutes=60), DECISION_SCOPE)
+        slot(rolling if standing else regular, BOUNDARY - timedelta(minutes=60), DECISION_SCOPE)
         with patch(
             "monitor.editorial.dispatch._enqueue_chatter_start", return_value=True
         ) as enqueue:
             assert recover_chatter_starts(
                 cfg=regular if standing else rolling, task=Mock()
             ) == {"enqueued": 1}
-        assert enqueue.call_count == 1 and enqueue.call_args.args[0].pk == (
-            no_trial.pk if standing else same.pk
-        )
+        assert enqueue.call_count == 1 and enqueue.call_args.args[0].pk == same.pk
 
 
 def test_abandoned_foreign_trial_does_not_stall_a_new_decision(rolling):
@@ -402,3 +401,122 @@ def test_uncertain_provider_or_running_graphics_blocks_readmission(monkeypatch):
     assert _admission_has_unresolved_work(run)
     graphics.return_value.exists.return_value = False
     assert not _admission_has_unresolved_work(run)
+
+@pytest.mark.parametrize(
+    "older_count,limit,ranking_ready", [(4, 4, True), (101, 4, True), (4, 1, True), (4, 4, False)]
+)
+def test_recovery_reserves_slot_only_for_ready_ranking(
+    rolling, django_capture_on_commit_callbacks, older_count, limit, ranking_ready
+):
+    from monitor.editorial.dispatch import recover_chatter_starts
+
+    now = BOUNDARY + timedelta(minutes=6 if ranking_ready else 1)
+    with patch("django.utils.timezone.now", return_value=now):
+        ready = slot(rolling, BOUNDARY, DECISION_SCOPE)
+        for index in range(1, older_count + 1):
+            old = slot(rolling, BOUNDARY - timedelta(minutes=30 * index), DECISION_SCOPE)
+            state = checkpoint(old).model_copy(update={"phase": "ranked"})
+            OriginalContentRun.objects.filter(pk=old.pk).update(
+                outcome={"phase": "selected", "trends": state.model_dump(mode="json")},
+                discovery_state="complete",
+            )
+        task = Mock()
+        with (
+            patch("monitor.editorial.chatter_trends.read_ranked_batch"),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            assert recover_chatter_starts(cfg=rolling, task=task, limit=limit) == {"enqueued": limit}
+        events = [call.kwargs["args"] for call in task.apply_async.call_args_list]
+        if ranking_ready:
+            assert events.pop(0) == ["discover", envelope_for(ready)]
+        assert all(args[0] == "select" for args in events)
+
+
+def test_fresh_decision_expires_unsent_predecessor_and_keeps_committed_history(rolling):
+    transport = Mock(return_value=ranking(3))
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=1)):
+        capture = slot(rolling, BOUNDARY, CAPTURE_SCOPE)
+        first = slot(rolling, BOUNDARY, DECISION_SCOPE)
+        assert discover(capture, rolling, official_response(3))[0]["status"] == "captured"
+        assert decide_window(first.pk, transport=transport)["status"] == "ranked"
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=59)):
+        stale = slot(rolling, BOUNDARY + timedelta(minutes=30), DECISION_SCOPE)
+        fresh = slot(rolling, BOUNDARY + timedelta(minutes=60), DECISION_SCOPE)
+        assert decide_window(fresh.pk)["status"] == "waiting_previous"
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=60)):
+        assert decide_window(fresh.pk)["status"] == "waiting_capture"
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=66)):
+        assert decide_window(fresh.pk, transport=transport)["status"] == "ranked"
+        assert decide_window(stale.pk, transport=transport)["status"] == "held"
+    stale.refresh_from_db()
+    fresh.refresh_from_db()
+    assert checkpoint(stale).error_code == "ranking_window_expired"
+    assert checkpoint(fresh).previous_id == first.pk
+    assert not stale.provider_calls.exists()
+    assert transport.call_count == 1
+
+
+def test_live_rank_claim_blocks_then_late_reply_cannot_commit_after_expiry(rolling):
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=23)):
+        capture = slot(rolling, BOUNDARY, CAPTURE_SCOPE)
+        stale = slot(rolling, BOUNDARY, DECISION_SCOPE)
+        with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=1)):
+            assert discover(capture, rolling, official_response(3))[0]["status"] == "captured"
+
+        def delayed_reply(*args, **kwargs):
+            with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=30)):
+                fresh = slot(rolling, BOUNDARY + timedelta(minutes=30), DECISION_SCOPE)
+                assert decide_window(fresh.pk)["status"] == "waiting_previous"
+            with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=36)):
+                assert decide_window(fresh.pk)["status"] == "empty"
+            return ranking(3)
+
+        assert decide_window(stale.pk, transport=delayed_reply)["status"] == "stale"
+    stale.refresh_from_db()
+    state = checkpoint(stale)
+    assert state.error_code == "ranking_send_requires_reconciliation"
+    assert state.committed_at is None
+    assert stale.provider_calls.count() == 1
+
+def test_saved_response_can_finish_an_overdue_ranking_without_a_resend(rolling):
+    from monitor.editorial import chatter_window_runs
+
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=1)):
+        capture = slot(rolling, BOUNDARY, CAPTURE_SCOPE)
+        previous = slot(rolling, BOUNDARY, DECISION_SCOPE)
+        assert discover(capture, rolling, official_response(3))[0]["status"] == "captured"
+        with patch.object(chatter_window_runs, "_result", side_effect=ValueError("fixture crash")):
+            assert decide_window(previous.pk, transport=Mock(return_value=ranking(3)))["status"] == "held"
+    assert previous.provider_calls.get().state == "completed"
+    forbidden = Mock(side_effect=AssertionError("unexpected paid call"))
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=31)):
+        assert decide_window(previous.pk, transport=forbidden, resume=True)["status"] == "ranked"
+    assert not forbidden.called
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_recovery_only_enqueues_the_ranking_once(rolling):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connections
+
+    from monitor.editorial.dispatch import recover_chatter_starts
+
+    barrier = Barrier(2, timeout=5)
+    task = Mock()
+
+    def recover():
+        try:
+            barrier.wait()
+            return recover_chatter_starts(cfg=rolling, task=task, limit=1)["enqueued"]
+        finally:
+            connections.close_all()
+
+    with patch("django.utils.timezone.now", return_value=BOUNDARY + timedelta(minutes=6)):
+        decision = slot(rolling, BOUNDARY, DECISION_SCOPE)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(recover) for _ in range(2)]
+            assert sorted(attempt.result(timeout=10) for attempt in attempts) == [0, 1]
+        assert task.apply_async.call_args.kwargs["args"] == ["discover", envelope_for(decision)]
+        task.apply_async.assert_called_once()
