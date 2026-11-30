@@ -154,6 +154,20 @@ def _read_groups(brand_id, tab, start, end, bucket, tz, at, *, stable_snapshot=F
             WHERE p.created_at >= %s AND p.created_at < %s
         """
         live_brand_params = [brand_id, brand_id]
+    elif tab == "role":
+        # Role needs only the post's author and brand membership. Reading
+        # those directly avoids looking every live post up a second time
+        # through the wide classification source view.
+        live = """
+            SELECT p.created_at, p.author_account_key
+            FROM posts p
+            WHERE EXISTS (
+                SELECT 1 FROM posts_brands pb
+                WHERE pb.post_id=p.tweet_id AND pb.brand_id=%s
+            )
+              AND p.created_at >= %s AND p.created_at < %s
+        """
+        live_brand_params = [brand_id]
     else:
         live = (
             "SELECT "

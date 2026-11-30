@@ -128,12 +128,12 @@ def read_home_counts(
                               TIMESTAMPTZ '2000-01-01 00:00:00+00') END
             ) AS boundary, {_HISTORY_CLEAN} AS clean
             FROM materialization_state
-            WHERE dataset_key = %s AND cutoff >= %s
+            WHERE dataset_key = %s AND cutoff IS NOT NULL
             AND published_generation IS NOT NULL
             AND (source_generation = published_generation OR dirty_since IS NOT NULL)
         ) publication WHERE clean OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
     """
-    health_params = [day, HOME_COUNTS.dataset_key, day]
+    health_params = [day, HOME_COUNTS.dataset_key]
     try:
         # A catalog/lifecycle preflight avoids taking a read lock on an initially
         # unpopulated view while its first ordinary REFRESH is running.

@@ -74,6 +74,7 @@ FOCUSED_TESTS = [
     "tests/test_feed_membership_pagination.py",
     "tests/test_home_v22_feed_row_shape.py",
     "tests/test_home_v22_browser.py::PublicTrackedBrandsBrowserTests::test_descending_windows_and_timeout_feedback_use_one_click",
+    "tests/test_home_v22_browser.py::PublicTrackedBrandsBrowserTests::test_general_can_open_while_home_chart_recount_times_out",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_long_window_switches_commit_before_the_client_timeout",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_anonymous_filters_window_and_pulse_share_one_request_state",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_stage1_taxonomy_filters_round_trip_without_cross_brand_product_matches",

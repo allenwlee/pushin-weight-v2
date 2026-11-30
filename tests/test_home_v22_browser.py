@@ -567,6 +567,65 @@ class PublicTrackedBrandsBrowserTests(StaticLiveServerTestCase):
             finally:
                 browser.close()
 
+    def test_general_can_open_while_home_chart_recount_times_out(self):
+        from threading import Event
+        from time import monotonic
+
+        from django.db import connection
+
+        from monitor.each_request_budget import current_budget
+        from monitor.views import _build_home_chart_payload
+
+        started, recover = Event(), Event()
+
+        def slow_source(execute, sql, params, many, context):
+            if 'COUNT(' in sql and 'FROM "posts_brands"' in sql:
+                started.set()
+                return execute("SELECT pg_sleep(4)", None, False, context)
+            return execute(sql, params, many, context)
+
+        def trace_payload(window_days, *args, **kwargs):
+            if window_days != 30 or recover.is_set():
+                return _build_home_chart_payload(window_days, *args, **kwargs)
+            budget = current_budget()
+            budget.deadline = min(budget.deadline, monotonic() + 2)
+            with connection.execute_wrapper(slow_source):
+                return _build_home_chart_payload(window_days, *args, **kwargs)
+
+        with (
+            patch("monitor.views._build_home_chart_payload", side_effect=trace_payload),
+            patch("monitor.home_count_summary.read_home_counts", return_value=None),
+            sync_playwright() as playwright,
+        ):
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=VIEWPORTS["desktop"], timezone_id="Asia/Tokyo")
+                response = page.goto(f"{self.live_server_url}/?window=7&locale=en")
+                self.assertEqual(response.status, 200)
+                with page.expect_response(lambda r: "/chart.html?" in r.url and r.status == 503) as failed:
+                    page.locator('[data-pw-window-btn="30"]').click()
+                    self.assertTrue(started.wait(timeout=5), "30-day source recount never reached PostgreSQL")
+                    general = browser.new_page()
+                    general_response = general.goto(f"{self.live_server_url}/general/?lang=en")
+                    self.assertEqual(general_response.status, 200)
+                    self.assertEqual(general.locator("[data-panel]").count(), 4)
+                self.assertEqual(failed.value.status, 503)
+                page.wait_for_function(
+                    "() => document.querySelector('[data-pw-chart]').dataset.pwRefreshFailed === 'true'",
+                    timeout=10000,
+                )
+                self.assertEqual(
+                    page.locator("canvas[data-home]").evaluate("c => JSON.parse(c.dataset.home).window_days"),
+                    7,
+                )
+                recover.set()
+                page.locator('[data-pw-window-btn="30"]').click()
+                page.wait_for_function(
+                    "() => JSON.parse(document.querySelector('canvas[data-home]').dataset.home).window_days === 30",
+                )
+            finally:
+                browser.close()
+
     def test_descending_windows_and_timeout_feedback_use_one_click(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()

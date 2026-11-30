@@ -1,6 +1,6 @@
 """Regression coverage for the site favicon and its logo provenance."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -34,6 +34,10 @@ class FaviconTests(SimpleTestCase):
         }
         query = SimpleNamespace(values_list=lambda *args, **kwargs: [])
         with ExitStack() as patches:
+            # This template-only test supplies all chart and feed data itself.
+            patches.enter_context(
+                patch("monitor.each_request_budget.EachRequestBudget.query_scope", side_effect=nullcontext)
+            )
             patches.enter_context(
                 patch("monitor.views._build_brands_context", return_value=[])
             )

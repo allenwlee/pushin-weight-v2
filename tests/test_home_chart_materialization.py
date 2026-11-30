@@ -829,3 +829,66 @@ def test_old_fixed_request_clock_uses_full_history_without_future_leakage(
         row for row in summary["pulse"]["entries"] if row["nickname"] == brand.pk
     )
     assert (entry["current_count"], entry["prior_count"]) == (1, 1)
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+@pytest.mark.parametrize("path", ["/chart.html", "/chart/"])
+def test_thirty_day_rollover_keeps_valid_saved_prefix(chart_context, dirty, path):
+    from monitor.home_count_summary import refresh_home_counts
+
+    client, brand = chart_context
+    cutoff = DAY - timedelta(days=1)
+    for index, at in enumerate((DAY - timedelta(days=10), cutoff, DAY)):
+        _post(brand, f"rollover-{index}", at)
+    assert refresh_home_counts()["status"] == "refreshed"
+    MaterializationState.objects.filter(pk="home.brand_time_counts.v1").update(cutoff=cutoff)
+    if dirty:
+        _post(brand, "rollover-correction", DAY - timedelta(days=5, minutes=7))
+
+    params = {"window": 30, "timezone": "Asia/Tokyo"}
+    with CaptureQueriesContext(connection) as queries:
+        actual = _payload(client.get(path, params, secure=True))
+    assert any("FROM home_brand_time_counts" in row["sql"] for row in queries)
+    _clear_home_pulse_cache()
+    with patch("monitor.home_count_summary.read_home_counts", return_value=None):
+        exact = _payload(client.get(path, params, secure=True))
+    assert actual["series"] == exact["series"]
+    assert actual["totals"][brand.pk] == 3 + dirty
+    assert actual["pulse"] == exact["pulse"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("path", ["/chart.html", "/chart/"])
+def test_slow_thirty_day_source_count_returns_retryable_response(chart_context, path):
+    from monitor.each_request_budget import EachRequestBudget
+
+    client, brand = chart_context
+    _post(brand, "slow-chart-count", DAY - timedelta(days=2))
+    hit = []
+
+    def inject_slow_count(execute, sql, params, many, context):
+        if not hit and 'COUNT(' in sql and 'FROM "posts_brands"' in sql:
+            hit.append(sql)
+            return execute("SELECT pg_sleep(3)", None, False, context)
+        return execute(sql, params, many, context)
+
+    def short_request_budget(*, seconds, **kwargs):
+        return EachRequestBudget(seconds=0.65, **kwargs)
+
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW statement_timeout")
+        initial_timeout = cursor.fetchone()[0]
+    with (
+        patch("monitor.each_request_budget.EachRequestBudget", side_effect=short_request_budget),
+        patch("monitor.home_count_summary.read_home_counts", return_value=None),
+        patch("monitor.views._build_home_pulse_payload", return_value={"computed_at": NOW.isoformat()}),
+        connection.execute_wrapper(inject_slow_count),
+    ):
+        response = client.get(path, {"window": 30, "timezone": "Asia/Tokyo"}, secure=True)
+    assert hit, "the real route must attempt its exact full-source fallback"
+    assert response.status_code == 503
+    assert response.json() == {"error": "chart_timeout"}
+    assert response.headers["Retry-After"]
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW statement_timeout")
+        assert cursor.fetchone()[0] == initial_timeout

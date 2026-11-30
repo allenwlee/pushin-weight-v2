@@ -91,15 +91,18 @@ def _checked_state(state, case):
     assert set(state["controls"]) == {"pin", "hover", "mode"}
     pin, hover, mode = (state["controls"][key] for key in ("pin", "hover", "mode"))
     assert pin in EMPHASIS and hover in EMPHASIS and mode in MODES
-    keys = [entry["key"] for entry in case["source"]["entries"]]
+    source = case["source"]
+    is_role = case["tab"] == "role"
+    keys = [entry["key"] for entry in source["entries"] if not (is_role and entry["key"] == "other")]
     assert len(keys) >= 2 and len(set(keys)) == len(keys)
     category = "bug" if "bug" in keys else keys[0]
     other = next(key for key in keys if key != category)
     mapping = {"first": category, "other": other}
     assert state["pinned"] == ([] if pin == "none" else [mapping[pin]])
     assert state["visible"] is True
-    sums = [sum(case["source"]["series"][key][i] for key in keys)
-            for i in range(len(case["source"]["days"]))]
+    sums = source["totals"] if is_role else [
+        sum(source["series"][key][i] for key in keys) for i in range(len(source["days"]))
+    ]
     expected = [case["source"]["series"][key] if mode == "volume" else
                 [count * 100 / total if total else None for count, total in zip(case["source"]["series"][key], sums)]
                 for key in keys]
@@ -154,8 +157,9 @@ def validate_runtime(declaration, packet):
         assert sum(source["totals"]) == 62, "Seeded cohort was not read by the real route"
         if case["tab"] == "role":
             _checked_role_fixture(source, load_seed_manifest()["counts"])
-        keys = [entry["key"] for entry in source["entries"]]
-        labels = [entry["label"] for entry in source["entries"]]
+        entries = [entry for entry in source["entries"] if not (case["tab"] == "role" and entry["key"] == "other")]
+        keys = [entry["key"] for entry in entries]
+        labels = [entry["label"] for entry in entries]
         assert geometry["keys"] == keys and geometry["labels"] == labels
         legend = geometry["legend"]
         assert [item["key"] for item in legend] == keys[::-1]
@@ -166,15 +170,25 @@ def validate_runtime(declaration, packet):
         bucket = tooltip["index"]
         assert 0 <= bucket < 7
         total = sum(source["series"][key][bucket] for key in keys)
+        if case["tab"] == "role" and case["mode"] == "percent":
+            total = source["totals"][bucket]
         expected_body = []
-        for entry in reversed(source["entries"]):
+        for entry in reversed(entries):
             count = source["series"][entry["key"]][bucket]
             suffix = f" ({count * 100 / total:.1f}%)" if case["mode"] == "percent" else ""
             expected_body.append([f"{entry['label']}: {count}{suffix}"])
         assert tooltip["body"] == expected_body, "Tooltip counts/percentages do not match payload"
         words = {"en": ("posts", "label assignments"), "zh_cn": ("帖子", "标签分配"), "ja": ("投稿", "ラベル割当")}
         noun = words[case["locale"]][0 if source["counting_unit"] == "posts" else 1]
-        assert tooltip["footer"] == [f"{total} {noun}"], "Tooltip counting unit is incorrect"
+        footer = f"{total} {noun}"
+        if case["tab"] == "role":
+            role_footer = {
+                "en": (f"{total} posts total", f"{total} posts shown"),
+                "zh_cn": (f"全部 {total} 帖", f"显示 {total} 帖"),
+                "ja": (f"全投稿 {total} 件", f"表示投稿 {total} 件"),
+            }
+            footer = role_footer[case["locale"]][case["mode"] == "volume"]
+        assert tooltip["footer"] == [footer], "Tooltip counting unit is incorrect"
         assert geometry["canvasWidth"] > 100 and geometry["pageOverflow"] <= 0
         assert geometry["visible"] and not geometry["chartBusy"]
         assert geometry["plotBottom"] > geometry["plotTop"]

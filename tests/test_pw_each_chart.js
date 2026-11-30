@@ -287,3 +287,22 @@ test('short harvest coverage keeps raw points until hourly aggregation can draw 
     }
   }
 });
+
+test('Role hides Other but keeps all posts in the percentage denominator', () => {
+  const data = {
+    ...fixture({ keys: ['other', 'official', 'staff', 'community'] }),
+    tab: 'role', counting_unit: 'posts', totals: [100, 100],
+    series: { other: [94, 100], official: [2, 0], staff: [1, 0], community: [3, 0] },
+  };
+  const h = harness(data);
+  const chart = h.getChart();
+  assert.deepEqual(plain(chart.data.datasets.map(d => d.categoryKey)), ['official', 'staff', 'community']);
+  assert.deepEqual(plain(chart.data.datasets.map(d => d.data)), [[2, 0], [1, 0], [3, 0]]);
+  assert.equal(h.button('other'), undefined);
+  assert.notEqual(chart.options.scales.y.max, 100);
+  assert.equal(chart.options.plugins.tooltip.callbacks.footer([{ dataIndex: 0 }]), '100 posts total');
+  h.switchMode('volume');
+  assert.equal(h.getChart().options.plugins.tooltip.callbacks.footer([{ dataIndex: 0 }]), '6 posts shown');
+  assert.equal(h.getPayload().series.other[0], 94);
+  assert.equal(h.requests.length, 0);
+});

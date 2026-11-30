@@ -31,6 +31,59 @@ class DashboardEachBrowserTests(StaticLiveServerTestCase):
         Brand.objects.create(nickname="untracked-demo", display_name="Untracked Demo")
         _clear_home_pulse_cache()
 
+    def test_role_chart_only_stacks_named_roles(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from core.models import Account, BrandAccount, DataSource, Post, PostBrand, Role
+
+        brand, _ = Brand.objects.get_or_create(nickname="llama", defaults={"display_name": "Meta"})
+        source, _ = DataSource.objects.get_or_create(
+            pk="x", defaults={"name": "X", "source_type": "social"},
+        )
+        at = timezone.now() - timedelta(days=4)
+        for role, count in (("staff", 1), ("official", 2), ("community", 3), ("other", 94)):
+            account = None
+            if role != "other":
+                Role.objects.get_or_create(key=role)
+                account = Account.objects.create(data_source=source, author_id=f"role-plot-{role}")
+                BrandAccount.objects.create(brand=brand, account=account, role_id=role)
+            for index in range(count):
+                post = Post.objects.create(tweet_id=f"role-plot-{role}-{index}", created_at=at, author=account)
+                PostBrand.objects.create(post=post, brand=brand)
+
+        projection = """() => {
+          const chart = Chart.getChart(document.querySelector('[data-each-canvas]'));
+          const index = chart.data.datasets.find(d => d.categoryKey === 'staff').data.findIndex(v => v > 0);
+          return {values: Object.fromEntries(chart.data.datasets.map(d => [d.categoryKey, d.data[index]])),
+                  max: chart.scales.y.max, width: chart.chartArea.width};
+        }"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            for width, locale in ((1440, "en"), (390, "ja")):
+                with self.subTest(width=width, locale=locale):
+                    page = browser.new_page(viewport={"width": width, "height": 900},
+                                            timezone_id="Asia/Tokyo")
+                    response = page.goto(
+                        f"{self.live_server_url}/dashboard/each?brand=llama&tab=role&window=30&locale={locale}"
+                    )
+                    self.assertEqual(response.status, 200)
+                    page.wait_for_function("""() => {
+                      const chart = window.Chart?.getChart(document.querySelector('[data-each-canvas]'));
+                      return chart?.data.datasets.some(d => d.categoryKey === 'staff' && d.data.some(v => v > 0));
+                    }""")
+                    self.assertEqual(page.locator('[data-each-category="other"]').count(), 0)
+                    percent = page.evaluate(projection)
+                    self.assertEqual(percent["values"], {"staff": 1, "official": 2, "community": 3})
+                    self.assertGreaterEqual(percent["max"], 6)
+                    self.assertLess(percent["max"], 10)
+                    self.assertGreater(percent["width"], 100)
+                    page.locator('[data-each-mode="volume"]').check()
+                    self.assertEqual(page.evaluate(projection)["values"], percent["values"])
+                    page.close()
+            browser.close()
+
     def test_meta_tab_switch_timing_with_normal_background_requests(self):
         import json
         from time import monotonic
@@ -559,7 +612,8 @@ class DashboardEachGeneralStyleBrowserTests(StaticLiveServerTestCase):
                                     self.assertEqual(dataset["color"], color, dataset)
                         self.assertTrue(all(text[:1] == text[:1].upper() for text in state["legend"] if text), state["legend"])
                         # Percent mode caps the stack at 100; volume mode leaves it open.
-                        self.assertEqual(state["yMax"], 100)
+                        if tab != "role":
+                            self.assertEqual(state["yMax"], 100)
                         page.locator('[data-each-mode="volume"]').check()
                         self.assertIsNone(page.evaluate(EACH_CHART_STATE)["yMax"])
                         page.locator('[data-each-mode="percent"]').check()
@@ -799,8 +853,9 @@ class DashboardEachGeneralStyleBrowserTests(StaticLiveServerTestCase):
                                 source_url = received_source['url']
                             self._wait_for_chart(page, tab)
                             self.assertEqual(source["tab"], tab)
-                            expected_keys = [entry["key"] for entry in source["entries"]]
-                            expected_labels = [entry["label"] for entry in source["entries"]]
+                            displayed = [entry for entry in source["entries"] if not (tab == "role" and entry["key"] == "other")]
+                            expected_keys = [entry["key"] for entry in displayed]
+                            expected_labels = [entry["label"] for entry in displayed]
                             for mode in ("percent", "volume"):
                                 with self.subTest(locale=locale, width=width, tab=tab, mode=mode):
                                     page.locator(f'[data-each-mode="{mode}"]').check()
@@ -843,7 +898,7 @@ class DashboardEachGeneralStyleBrowserTests(StaticLiveServerTestCase):
                                             )
                                     if "__unclassified__" in expected_keys:
                                         self.assertEqual(entries[-1]["key"], "__unclassified__")
-                                    sums = [
+                                    sums = source["totals"] if tab == "role" else [
                                         sum(source["series"][key][index] for key in expected_keys)
                                         for index in range(len(source["days"]))
                                     ]

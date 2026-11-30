@@ -29,7 +29,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
-from monitor.each_request_budget import bounded_each_request
+from monitor.each_request_budget import EachRequestBudget, bounded_each_request, current_budget
 from monitor.filter_constants import NO_PRODUCT_SIGNAL, UNCLASSIFIED
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
@@ -3547,11 +3547,16 @@ def _home_chart_sidecars(
     return trend_narrative, top_voices
 
 
-def _background_home_pulse(window_days, requested_at, tracked_brands):
+def _background_home_pulse(window_days, requested_at, tracked_brands, deadline=None):
     try:
-        return _build_home_pulse_payload(
-            window_days, now=requested_at, brand_nicknames=tracked_brands,
-        )
+        if deadline is None:
+            return _build_home_pulse_payload(
+                window_days, now=requested_at, brand_nicknames=tracked_brands,
+            )
+        with EachRequestBudget(seconds=deadline - monotonic()) as budget, budget.query_scope():
+            return _build_home_pulse_payload(
+                window_days, now=requested_at, brand_nicknames=tracked_brands,
+            )
     finally:
         try:
             connections.close_all()
@@ -3626,6 +3631,7 @@ def _build_home_chart_payload(
             return result
 
     pulse_future = None
+    budget = current_budget()
     if (
         window_days in (7, 30, 365) and connection.vendor == "postgresql"
         and not connection.in_atomic_block and _HOME_PULSE_WORKER_SLOT.acquire(blocking=False)
@@ -3633,6 +3639,7 @@ def _build_home_chart_payload(
         try:
             pulse_future = _HOME_PULSE_WORKER.submit(
                 _background_home_pulse, window_days, requested_at, tracked_brands,
+                budget.deadline if budget is not None else None,
             )
         except BaseException:
             _HOME_PULSE_WORKER_SLOT.release()
@@ -4171,6 +4178,7 @@ def _home_canonical_url(
 
 
 @ensure_csrf_cookie
+@bounded_each_request(seconds=10, html=True)
 def home(request: HttpRequest) -> HttpResponse:
     """GET / — multi-brand Pushin' Weight home page.
 
@@ -4395,7 +4403,6 @@ def _each_chart_payload(
 ) -> dict[str, Any]:
     """Count one brand's current classification assignments without a feed row cap."""
     from monitor.each_chart_facts import read_each_fact_groups
-    from monitor.each_request_budget import current_budget
 
     at = now or _dashboard_now()
     from monitor.harvest_coverage import (
@@ -5785,6 +5792,7 @@ def _accept_scoped_rate(request: HttpRequest, *, cost: int, salt: str, limit: in
 # ============================================================================
 
 
+@bounded_each_request(seconds=10)
 def chart_json(request: HttpRequest) -> JsonResponse:
     """GET /chart/ — multi-brand chart data (JSON).
 
@@ -5813,6 +5821,7 @@ def chart_json(request: HttpRequest) -> JsonResponse:
     return JsonResponse(payload)
 
 
+@bounded_each_request(seconds=10)
 def chart_html(request: HttpRequest) -> HttpResponse:
     """GET /chart.html — multi-brand chart HTML partial for htmx swap.
 
