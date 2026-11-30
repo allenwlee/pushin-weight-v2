@@ -1,0 +1,530 @@
+{
+  "probe": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:24:57.703271+09:00",
+        "job": "job-dc6fl6h5efls738n9q60"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f"
+  },
+  "identity": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:25:31.920759+09:00",
+        "job": "job-dc6flf15efls738naet0"
+      },
+      "verify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:27:36.096879+09:00",
+        "job": "job-dc6fme15efls738ncoq0"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f",
+    "actions": [
+      {
+        "action": "classify",
+        "at": "2026-11-30T13:27:09.143031+09:00",
+        "saved_replay": {
+          "n_targeted_extraction_calls": 1,
+          "n_targeted_records_written": 1,
+          "n_targeted_evidence_written": 1,
+          "n_targeted_organization_candidates": 0,
+          "targeted_failed_roles": [],
+          "targeted_deferred_roles": []
+        }
+      },
+      {
+        "action": "classify",
+        "at": "2026-11-30T13:27:10.487624+09:00",
+        "incoming": "e269a10c-2546-4282-b27f-e59c2cddc535",
+        "association": {
+          "status": "merged",
+          "dossier_id": "e1e76a59-60c7-4748-bcf4-105e85495002",
+          "merged_ids": [
+            "e269a10c-2546-4282-b27f-e59c2cddc535"
+          ],
+          "more_remaining": true
+        }
+      },
+      {
+        "action": "classify",
+        "at": "2026-11-30T13:27:10.491146+09:00",
+        "github_leads": [
+          [
+            "github_repo_lead:9a4a0a9f8db533960f9023ceacc97e823c938e6910be78c1815e71655ca5216a",
+            "https://github.com/LinzhouLi/RealDenseFace"
+          ]
+        ],
+        "issuers": [
+          [
+            "RealDenseFace, from Zhejiang University’s CAD&CG lab, reconstructs faces using FLAME, a parametric model whose shape and expression can be fitted to an image. The team has released code, checkpoints and a Hugging Face demo.",
+            "https://x.com/cutetoxicguy/status/2120350815869083908"
+          ]
+        ]
+      },
+      {
+        "action": "classify",
+        "at": "2026-11-30T13:27:11.845106+09:00",
+        "github_job": "389baf3b-1b4f-40c9-a26d-9f26d100473d",
+        "acquisition": {
+          "outcome": "found",
+          "run_id": "cd2cf68a-7ed9-4d0f-bd1b-44a2d7a0e02b",
+          "physical_requests": 1
+        }
+      }
+    ]
+  },
+  "diagnose": {
+    "jobs": {
+      "classify-1": {
+        "state": "failed",
+        "at": "2026-11-30T13:27:20.968116+09:00",
+        "job": "job-dc6fmaei0phs738r66qg"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f"
+  },
+  "boundary": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:28:56.612072+09:00",
+        "job": "job-dc6fn295efls738ne7s0"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f"
+  },
+  "content": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:30:39.699395+09:00",
+        "job": "job-dc6fnrsipgvc73cqll5g"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f"
+  },
+  "shape": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:31:10.120292+09:00",
+        "job": "job-dc6fo3mi0phs738rbhf0"
+      }
+    },
+    "patch_sha256": "8ec61f80c325c40acf6ad31b05ca852e6b2b0753c93a80f550e9b1c57ce4044f"
+  },
+  "confirm": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:38:03.250722+09:00",
+        "job": "job-dc6fraui0phs738rlg70"
+      },
+      "verify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:40:14.294167+09:00",
+        "job": "job-dc6fsbk9v7es73dp2e50"
+      }
+    },
+    "patch_sha256": "b92a4c54bea66889b04cc21e03275d57120ff0f6e7177a7508cfd2f0b2a71615",
+    "worker": [
+      {
+        "at": "2026-11-30T13:38:40.431459+09:00",
+        "original_ernie_work_item": [
+          "succeeded",
+          2,
+          ""
+        ]
+      },
+      {
+        "at": "2026-11-30T13:38:41.666112+09:00",
+        "feed_ids": [
+          "2119798507867644076"
+        ],
+        "isolated_retry_ids": [
+          "2119798507867644076"
+        ]
+      },
+      {
+        "at": "2026-11-30T13:38:43.217535+09:00",
+        "post_id": "2119798507867644076",
+        "model_answer": "{\n  \"decisions\": {\n    \"D01\": {\n      \"outcome\": \"classified\",\n      \"post_types\": [\"releases_updates\", \"research_explanations\"],\n      \"audience_topics\": [\"agents_tools\", \"api_developer_surface\"]\n    },\n    \"D02\": {\n      \"outcome\": \"classified\",\n      \"post_types\": [\"releases_updates\", \"research_explanations\"],\n      \"audience_topics\": [\"agents_tools\", \"api_developer_surface\"]\n    }\n  },\n  \"post_promotions\": {\n    \"P01\": [\"none\"]\n  },\n  \"promoted_subjects\": {\n    \"P01\": []\n  }\n}",
+        "estimated_cost_usd": 0.00064194
+      },
+      {
+        "at": "2026-11-30T13:38:43.886280+09:00",
+        "post_id": "2119798507867644076",
+        "model_answer": "{\"decisions\":{\"D01\":{\"product_labels\":[\"none\"],\"sentiment\":\"neutral\",\"geopolitical_modes\":[\"none\"],\"china_national_stance\":\"none\",\"us_national_stance\":\"none\"},\"D02\":{\"product_labels\":[\"none\"],\"sentiment\":\"neutral\",\"geopolitical_modes\":[\"none\"],\"china_national_stance\":\"none\",\"us_national_stance\":\"none\"}}}",
+        "estimated_cost_usd": 0.00061446
+      },
+      {
+        "at": "2026-11-30T13:39:41.965341+09:00",
+        "structured_request": "2120158341229928576"
+      },
+      {
+        "at": "2026-11-30T13:39:44.143628+09:00",
+        "post_id": "2120158341229928576",
+        "model_answer": "{\n  \"records\": [\n    {\n      \"model_name\": \"MiniMax H3-Image\",\n      \"source_excerpt\": \"It's here! Introducing MiniMax H3-Image, and we're releasing the model weights!\",\n      \"brand_id\": \"minimax\",\n      \"organization_name\": \"MiniMax_AI\",\n      \"organization_handle\": \"MiniMax_AI\",\n      \"candidate_repo_id\": \"MiniMaxAI/MiniMax-H3-Image\",\n      \"version\": null,\n      \"release_channel\": \"stable\",\n      \"release_value\": null,\n      \"release_precision\": \"unknown\",\n      \"source_url\": \"https://x.com/MiniMax_AI/status/2120158341229928576\",\n      \"categories\": [\"model-other\"],\n      \"confidence\": 0.95,\n      \"publisher_relation\": \"source_author\",\n      \"attributed_party\": null,\n      \"novelty\": \"new_release\",\n      \"claim_kind\": \"availability\",\n      \"access_channel\": \"weights\",\n      \"milestones\": [\n        {\n          \"claim_kind\": \"availability\",\n          \"source_excerpt\": \"It's here! Introducing MiniMax H3-Image, and we're releasing the model weights!\",\n          \"access_channel\": \"weights\",\n          \"release_precision\": \"unknown\",\n          \"release_value\": null\n        },\n        {\n          \"claim_kind\": \"availability\",\n          \"source_excerpt\": \"Available now via our API, MCode, and Hailuo AI\",\n          \"access_channel\": \"api\",\n          \"release_precision\": \"unknown\",\n          \"release_value\": null\n        }\n      ],\n      \"family_name\": null,\n      \"family_excerpt\": null,\n      \"lineage_evidence\": [],\n      \"source_excerpt_for_classification\": \"It's here! Introducing MiniMax H3-Image, and we're releasing the model weights!\"\n    }\n  ]\n}",
+        "estimated_cost_usd": 0.00016416
+      },
+      {
+        "at": "2026-11-30T13:39:44.762108+09:00",
+        "writer_post": "2120158341229928576",
+        "rows": [
+          1,
+          1,
+          0
+        ],
+        "names": [
+          "MiniMax H3-Image"
+        ]
+      },
+      {
+        "at": "2026-11-30T13:39:47.467930+09:00",
+        "feed_state": [
+          [
+            "2119798507867644076",
+            "succeeded",
+            ""
+          ],
+          [
+            "2120344750003785801",
+            "succeeded",
+            ""
+          ]
+        ],
+        "target_state": [
+          [
+            "2119798507867644076",
+            "succeeded",
+            ""
+          ],
+          [
+            "2120158341229928576",
+            "succeeded",
+            ""
+          ]
+        ]
+      },
+      {
+        "at": "2026-11-30T13:39:47.469382+09:00",
+        "budget": {
+          "request_limit": "600",
+          "usd_limit": "18.000000",
+          "reserved_requests": "131",
+          "reserved_usd": "1.767230"
+        }
+      }
+    ]
+  },
+  "finalize": {
+    "jobs": {
+      "classify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:43:31.440065+09:00",
+        "job": "job-dc6ftsp7lnhs73f1m9l0"
+      },
+      "verify-1": {
+        "state": "succeeded",
+        "at": "2026-11-30T13:45:32.050340+09:00",
+        "job": "job-dc6fur49v7es73dp97eg"
+      }
+    },
+    "patch_sha256": "d7dcc817341b3a4772624ee2d8a6898fd28ae6c4bedfeef06fbca1a3e1136364",
+    "worker": [
+      {
+        "at": "2026-11-30T13:44:58.461529+09:00",
+        "unnamed_allowed": true
+      },
+      {
+        "at": "2026-11-30T13:44:58.461659+09:00",
+        "structured_request": "2120158341229928576"
+      },
+      {
+        "at": "2026-11-30T13:45:00.546013+09:00",
+        "post_id": "2120158341229928576",
+        "model_answer": "{\n  \"records\": [\n    {\n      \"model_name\": \"MiniMax H3-Image\",\n      \"source_excerpt\": \"Introducing MiniMax H3-Image, and we're releasing the model weights!\",\n      \"brand_id\": \"minimax\",\n      \"organization_name\": \"MiniMax\",\n      \"organization_handle\": \"MiniMax_AI\",\n      \"candidate_repo_id\": \"MiniMaxAI/MiniMax-H3-Image\",\n      \"version\": null,\n      \"release_channel\": \"stable\",\n      \"release_value\": null,\n      \"release_precision\": \"unknown\",\n      \"source_url\": \"https://x.com/MiniMax_AI/status/2120158341229928576\",\n      \"categories\": [\"model-other\"],\n      \"confidence\": 0.95,\n      \"publisher_relation\": \"source_author\",\n      \"attributed_party\": null,\n      \"novelty\": \"new_release\",\n      \"claim_kind\": \"availability\",\n      \"access_channel\": \"model_weights\",\n      \"milestones\": [\n        {\n          \"claim_kind\": \"availability\",\n          \"source_excerpt\": \"and we're releasing the model weights!\",\n          \"access_channel\": \"weights\",\n          \"release_precision\": \"unknown\",\n          \"release_value\": null\n        },\n        {\n          \"claim_kind\": \"availability\",\n          \"source_excerpt\": \"Available now via our API, MCode, and Hailuo AI\",\n          \"access_channel\": \"api\",\n          \"release_precision\": \"unknown\",\n          \"release_value\": null\n        }\n      ],\n      \"family_name\": null,\n      \"family_excerpt\": null,\n      \"lineage_evidence\": [],\n      \"publisher_attribution\": {\n        \"name\": \"MiniMax\",\n        \"handle\": \"MiniMax_AI\"\n      },\n      \"source_excerpt_full\": \"Introducing MiniMax H3-Image, and we're releasing the model weights!\"\n    }\n  ]\n}",
+        "estimated_cost_usd": 0.00016643999999999999
+      },
+      {
+        "at": "2026-11-30T13:45:01.076720+09:00",
+        "writer_post": "2120158341229928576",
+        "rows": [
+          1,
+          1,
+          0
+        ],
+        "names": [
+          "MiniMax H3-Image"
+        ]
+      },
+      {
+        "at": "2026-11-30T13:45:04.363922+09:00",
+        "feed_state": [
+          [
+            "2119798507867644076",
+            "succeeded",
+            ""
+          ],
+          [
+            "2120344750003785801",
+            "succeeded",
+            ""
+          ]
+        ],
+        "target_state": [
+          [
+            "2119798507867644076",
+            "succeeded",
+            ""
+          ],
+          [
+            "2120158341229928576",
+            "succeeded",
+            ""
+          ]
+        ]
+      },
+      {
+        "at": "2026-11-30T13:45:04.365744+09:00",
+        "budget": {
+          "request_limit": "600",
+          "usd_limit": "18.000000",
+          "reserved_requests": "132",
+          "reserved_usd": "1.768922"
+        }
+      }
+    ],
+    "web": [
+      {
+        "at": "2026-11-30T13:46:17.787333+09:00",
+        "dossier": "1326d82b-35e3-4eeb-bc3e-41f695bb4cbd",
+        "title": "MiniMax H3-Image",
+        "category": "其他模型",
+        "owner": "MiniMax AI · MiniMax H3-Image · MiniMax"
+      },
+      {
+        "at": "2026-11-30T13:46:17.787501+09:00",
+        "dossier": "1326d82b-35e3-4eeb-bc3e-41f695bb4cbd",
+        "page": 2,
+        "position": 49,
+        "dom_has_card": true,
+        "page_http": 200
+      },
+      {
+        "at": "2026-11-30T13:46:17.815303+09:00",
+        "dossier": "1326d82b-35e3-4eeb-bc3e-41f695bb4cbd",
+        "chart_http": 400,
+        "reason": "Release evidence is incomplete."
+      },
+      {
+        "at": "2026-11-30T13:46:17.821401+09:00",
+        "dossier": "93b40ae6-e122-4488-9d1f-d909e55b0d31",
+        "in_inventory": false
+      },
+      {
+        "at": "2026-11-30T13:46:17.875048+09:00",
+        "dossier": "93b40ae6-e122-4488-9d1f-d909e55b0d31",
+        "chart_http": 400,
+        "reason": "Release evidence is incomplete."
+      },
+      {
+        "at": "2026-11-30T13:46:18.391490+09:00",
+        "dossier": "b4086d01-8fb1-4610-adb0-365dabf6e871",
+        "title": "RealDenseFace",
+        "category": "来源报告的类别：其他模型",
+        "owner": "品牌待确认 · 公司待确认"
+      },
+      {
+        "at": "2026-11-30T13:46:18.391754+09:00",
+        "dossier": "b4086d01-8fb1-4610-adb0-365dabf6e871",
+        "page": 2,
+        "position": 50,
+        "dom_has_card": true,
+        "page_http": 200
+      },
+      {
+        "at": "2026-11-30T13:46:18.406705+09:00",
+        "dossier": "b4086d01-8fb1-4610-adb0-365dabf6e871",
+        "chart_http": 400,
+        "reason": "Release evidence is incomplete."
+      },
+      {
+        "at": "2026-11-30T13:46:18.418638+09:00",
+        "dossier": "b7043830-7cfe-448c-b660-1cef06de8823",
+        "in_inventory": false
+      },
+      {
+        "at": "2026-11-30T13:46:18.461447+09:00",
+        "dossier": "b7043830-7cfe-448c-b660-1cef06de8823",
+        "chart_http": 400,
+        "reason": "Release evidence is incomplete."
+      },
+      {
+        "at": "2026-11-30T13:46:18.898504+09:00",
+        "dossier": "bd469e58-58c3-44c8-a05a-a3976788210c",
+        "title": "ERNIE Evolve",
+        "category": "智能体",
+        "owner": "Baidu ERNIE · Baidu"
+      },
+      {
+        "at": "2026-11-30T13:46:18.898682+09:00",
+        "dossier": "bd469e58-58c3-44c8-a05a-a3976788210c",
+        "page": 1,
+        "position": 3,
+        "dom_has_card": true,
+        "page_http": 200
+      },
+      {
+        "at": "2026-11-30T13:46:19.170494+09:00",
+        "dossier": "bd469e58-58c3-44c8-a05a-a3976788210c",
+        "chart_http": 200,
+        "reason": null
+      },
+      {
+        "at": "2026-11-30T13:46:20.280720+09:00",
+        "dossier": "e1e76a59-60c7-4748-bcf4-105e85495002",
+        "title": "Kimi K3.1 Pro",
+        "category": "语言模型",
+        "owner": "Moonshot Kimi · Kimi K3.1 Pro · Moonshot AI"
+      },
+      {
+        "at": "2026-11-30T13:46:20.280890+09:00",
+        "dossier": "e1e76a59-60c7-4748-bcf4-105e85495002",
+        "page": 3,
+        "position": 62,
+        "dom_has_card": true,
+        "page_http": 200
+      },
+      {
+        "at": "2026-11-30T13:46:26.467786+09:00",
+        "dossier": "e1e76a59-60c7-4748-bcf4-105e85495002",
+        "chart_http": 200,
+        "reason": null
+      },
+      {
+        "at": "2026-11-30T13:46:26.473606+09:00",
+        "dossier": "e269a10c-2546-4282-b27f-e59c2cddc535",
+        "in_inventory": false
+      },
+      {
+        "at": "2026-11-30T13:46:31.307275+09:00",
+        "dossier": "e269a10c-2546-4282-b27f-e59c2cddc535",
+        "chart_http": 200,
+        "reason": null
+      }
+    ],
+    "database": [
+      [
+        "software_jobs",
+        0
+      ],
+      [
+        "software_product_target_jobs",
+        0
+      ],
+      [
+        "issuer",
+        "Source reports issuer relation: attributed_party",
+        "RealDenseFace, from Zhejiang University’s CAD&CG lab, reconstructs faces using FLAME, a parametric model whose shape and expression can be fitted to an image. The team has released code, checkpoints and a Hugging Face demo.",
+        "https://x.com/cutetoxicguy/status/2120350815869083908",
+        {
+          "relation": "attributed_party",
+          "observed_name": "Zhejiang University’s CAD&CG lab",
+          "source_excerpt": "RealDenseFace, from Zhejiang University’s CAD&CG lab, reconstructs faces using FLAME, a parametric model whose shape and expression can be fitted to an image. The team has released code, checkpoints and a Hugging Face demo.",
+          "source_locator": "https://x.com/cutetoxicguy/status/2120350815869083908"
+        }
+      ],
+      [
+        "source_job",
+        "389baf3b-1b4f-40c9-a26d-9f26d100473d",
+        "github",
+        "release_acquisition",
+        "LinzhouLi/RealDenseFace",
+        "success",
+        1
+      ],
+      [
+        "source_job",
+        "4aa07e13-5210-4c58-ab8e-4e85fd1b55f0",
+        "github",
+        "release_acquisition",
+        "LinzhouLi",
+        null,
+        null
+      ],
+      [
+        "hf_space_model_mappings",
+        0
+      ],
+      [
+        "kimi_bedrock_active_dossiers",
+        1,
+        [
+          "e1e76a59-60c7-4748-bcf4-105e85495002"
+        ]
+      ],
+      [
+        "catalog_edges",
+        "2120344750003785801",
+        "moonshot_kimi",
+        2425
+      ],
+      [
+        "catalog_edges",
+        "2119798507867644076",
+        "ernie",
+        2437
+      ],
+      [
+        "catalog_edges",
+        "2120158341229928576",
+        "minimax",
+        2436
+      ],
+      [
+        "work",
+        "2120344750003785801",
+        "succeeded",
+        1,
+        ""
+      ],
+      [
+        "work",
+        "2119798507867644076",
+        "succeeded",
+        1,
+        ""
+      ],
+      [
+        "work",
+        "2120158341229928576",
+        "succeeded",
+        1,
+        ""
+      ],
+      [
+        "work",
+        "2120350815869083908",
+        "succeeded",
+        1,
+        ""
+      ],
+      [
+        "budget",
+        132,
+        1.768922,
+        18.0
+      ]
+    ],
+    "cron": {
+      "id": "crn-da7vrdqd0e5s739uvcs0",
+      "name": "pushinweight-staging-harvest",
+      "suspended": "suspended"
+    }
+  }
+}
