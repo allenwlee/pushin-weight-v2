@@ -200,6 +200,7 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
     from core.models import CollectionRun, OriginalContentRun
 
     from .chatter_trends import (
+        DECISION_SCOPE,
         ROLLING_LANE,
         ROLLING_SCOPES,
         TRENDS_SCOPE,
@@ -231,16 +232,12 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
         pk__in=CollectionRun.objects.filter(completed_at__isnull=True, lease_expires_at__gt=now,
             content_run__isnull=False).exclude(job__job_key__startswith="chatter-personalized-trends:").values("content_run_id")
     ).order_by("interval")
-    if cfg.chatter.discovery_lane == ROLLING_LANE:
-        trial = cfg.chatter.trial
-        candidates = runs_in_trial(candidates, trial.scope if trial else None)
-    # The enqueue budget counts eligible deliveries. Invalid rows are held and
-    # removed from later scans; a separate finite scan cap bounds local work.
-    for run in candidates[:100]:
-        if count >= limit:
-            break
+
+    def enqueue_candidate(run, *, decisions=None):
         try:
-            count += int(_enqueue_chatter_start(run, task))
+            if decisions is not None and not ranking_recovery_ready(run, decisions, now):
+                return False
+            return _enqueue_chatter_start(run, task)
         except (ValueError, KeyError, TypeError, ObjectDoesNotExist):
             with transaction.atomic():
                 current = OriginalContentRun.objects.select_for_update().get(pk=run.pk)
@@ -250,6 +247,35 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
                 current.claim_owner = ""
                 current.save(update_fields=["outcome", "discovery_state", "fence", "claim_owner", "updated_at"])
             logger.exception("Chatter recovery checkpoint unavailable")
+            return False
+
+    if cfg.chatter.discovery_lane == ROLLING_LANE:
+        from .chatter_window_runs import (
+            PENDING_RANK_PHASES,
+            expired_rankings,
+            ranking_recovery_ready,
+            scoped_decisions,
+        )
+
+        trial = cfg.chatter.trial
+        scope = trial.scope if trial else None
+        candidates = runs_in_trial(candidates, scope)
+        ranking = candidates.filter(
+            scope_key=DECISION_SCOPE, outcome__trends__phase__in=PENDING_RANK_PHASES,
+        )
+        # Reserve capacity before applying the mixed scan cap. Stale rows are
+        # retired by the next decision, without wasting a delivery on each one.
+        candidates = candidates.exclude(pk__in=ranking)
+        ready = ranking.exclude(pk__in=expired_rankings(ranking, now))
+        decisions = scoped_decisions(scope)
+        for run in ready[:100]:
+            if enqueue_candidate(run, decisions=decisions):
+                count = 1
+                break
+    for run in candidates[:100]:
+        if count >= limit:
+            break
+        count += int(enqueue_candidate(run))
     return {"enqueued": count}
 
 
