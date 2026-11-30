@@ -109,7 +109,9 @@ def _card(row):
     }
     return {**row, "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
             "timeline_kind_label": kinds.get(row.get("timeline_date_kind")),
-            "can_open_chart": (novelty != "availability_update" or row.get("has_historical_launch")) and status not in {"non_release", "scam", "superseded", "retired"},
+            "can_open_chart": (novelty != "availability_update" or row.get("has_historical_launch") or (
+                row.get("product_key") and not row.get("identity_conflict")
+            )) and status not in {"non_release", "scam", "superseded", "retired"},
             "state_label": states.get(status, _("Pending review")),
             "category_label": category_label,
             "category_conflict_label": _("Sources report different categories: %(categories)s.") % {

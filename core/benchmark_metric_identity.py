@@ -663,6 +663,11 @@ def prepare_collection(spec, *, eligibility_policy="text-benchmark-v1"):
         if subject.subject_kind == "product":
             product = subject.product
             release_hf = source == "hf" and _release_hf_receipt(subject, row)
+            release_model_other = False
+            if not statistics and product.product_type_code == "model-other":
+                from core.release_chart_collection import matches_non_hf_release_recipe
+
+                release_model_other = release_hf or matches_non_hf_release_recipe(subject, row, config, spec)
             require(
                 (
                     product.product_type_code in {"llm-model", "other-ai-model", "agent-harness", "model-llm", "model-other", "agent", "harness"}
@@ -672,7 +677,7 @@ def prepare_collection(spec, *, eligibility_policy="text-benchmark-v1"):
                 )
                 if statistics
                 else product.product_type_code in {"llm-model", "model-llm"}
-                or (release_hf and product.product_type_code == "model-other"),
+                or release_model_other,
                 "product type is not reviewed as llm-model",
             )
             require(

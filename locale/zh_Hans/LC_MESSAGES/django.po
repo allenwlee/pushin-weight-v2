@@ -1479,3 +1479,27 @@ msgstr "经档案审核确认"
 
 msgid "Chart values"
 msgstr "图表数值"
+
+msgid "Launch date pending"
+msgstr "发布日期待定"
+
+msgid "Latest observations"
+msgstr "最新观测值"
+
+msgid "Full chart window"
+msgstr "图表完整时间范围"
+
+msgid "From release onward"
+msgstr "自发布日起"
+
+msgid "Earlier chart dates"
+msgstr "上一时间段"
+
+msgid "Later chart dates"
+msgstr "下一时间段"
+
+msgid "Captured"
+msgstr "采集时间"
+
+msgid "Source date"
+msgstr "来源日期"

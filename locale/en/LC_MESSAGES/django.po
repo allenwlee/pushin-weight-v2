@@ -683,3 +683,27 @@ msgstr "Some lineage evidence is invalid and needs investigation."
 #: monitor/pulse_views.py
 msgid "Some non-X lineage evidence is pending; automatic recovery is not available yet."
 msgstr "Some non-X lineage evidence is pending; automatic recovery is not available yet."
+
+msgid "Launch date pending"
+msgstr "Launch date pending"
+
+msgid "Latest observations"
+msgstr "Latest observations"
+
+msgid "Full chart window"
+msgstr "Full chart window"
+
+msgid "From release onward"
+msgstr "From release onward"
+
+msgid "Earlier chart dates"
+msgstr "Earlier chart dates"
+
+msgid "Later chart dates"
+msgstr "Later chart dates"
+
+msgid "Captured"
+msgstr "Captured"
+
+msgid "Source date"
+msgstr "Source date"

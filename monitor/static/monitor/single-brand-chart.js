@@ -6,13 +6,13 @@
   const words = el('ce-labels').dataset;
   const statusWords = el('ce-status-labels').dataset;
   const locale = root.dataset.locale || 'en';
-  const num = (v, options = {}) => v == null ? '—' : new Intl.NumberFormat(locale, options).format(Number(v));
+  const num = (v, options = {}) => v == null ? '—' : new Intl.NumberFormat(locale, options).format(typeof v === 'bigint' ? v : Number(v));
   const pct = v => v == null ? '—' : `${num(v, {maximumFractionDigits: 1, signDisplay: 'always'})}%`;
   const dateLabel = value => value ? new Date(`${value}T00:00:00Z`).toLocaleDateString(locale, {month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'}) : '—';
   const colors = ['#315ccc', '#dd734e', '#439f93', '#9e65ad', '#cfad50', '#5a769d', '#d05c69', '#8b5675', '#d89085', '#ad5962', '#6f7582', '#677e50'];
   let releaseId = root.dataset.releaseId || new URLSearchParams(window.location.search).get('release') || '';
   let payload, chart, selected = 0, generation = 0, controller, searchController, searchTimer, searchGeneration = 0;
-  let days = [], focusKey = 'discussion:posts';
+  let days = [], focusKey = 'discussion:posts', historyPage = 1;
   const hidden = new Set(), seenSeries = new Set();
   const isArenaRank = line => line?.source === 'arena' && line.metric === 'rank';
   const scale = el('ce-scale');
@@ -128,7 +128,7 @@
         pointHoverRadius: rank ? points.map(p => p.raw == null ? 0 : 4) : line.source === 'arena' ? 4 : 0,
         spanGaps: false, tension: 0, fill: false, hidden: !raw && hidden.has(line.key)};
     });
-    chart = new Chart(el('ce-chart'), {type: 'line', data: {labels: days, datasets}, plugins: scale ? [releaseMarker] : [], options: {responsive: true, maintainAspectRatio: false, animation: false,
+    chart = new Chart(el('ce-chart'), {type: 'line', data: {labels: days, datasets}, plugins: scale && payload.product.release_date ? [releaseMarker] : [], options: {responsive: true, maintainAspectRatio: false, animation: false,
       interaction: {mode: 'index', intersect: false}, plugins: {legend: {display: false}, tooltip: {callbacks: {title: items => items.length ? `${dateLabel(days[items[0].dataIndex])} · UTC` : '',
         label: item => { const line = payload.lines.find(l => l.key === item.dataset.key); const p = line && visiblePoints(line)[item.dataIndex]; return `${item.dataset.label}: ${tick(item.parsed.y)}${isArenaRank(line) && p?.source_date ? ` · ${words.published} ${dateLabel(p.source_date)}` : ''}`; }}}},
       scales: {x: {ticks: {maxTicksLimit: 6, maxRotation: 0, callback: value => dateLabel(days[value])}}, y: {ticks: {callback: v => tick(v)}}},
@@ -168,6 +168,7 @@
       const product = el('ce-product').value, release = el('ce-release').value;
       if (releaseId) {
         url.searchParams.set('release', releaseId);
+        if (historyPage > 1) url.searchParams.set('history_page', historyPage);
       } else if (product || release) {
         if (!product || !release) throw new Error('Product and release date required');
         url.searchParams.set('product', product);
@@ -221,10 +222,39 @@
       selector.value = payload.product.key;
       el('ce-release').value = payload.product.release_date;
       el('ce-content').hidden = false; el('ce-status').hidden = true;
+      const pages = el('ce-history-pages');
+      if (pages) {
+        historyPage = payload.history_pages?.page ?? 1;
+        pages.hidden = !payload.history_pages;
+        if (payload.history_pages) {
+          el('ce-history-range').textContent = `${dateLabel(payload.start_date)} – ${dateLabel(payload.end_date)} · UTC`;
+          el('ce-history-older').disabled = historyPage <= 1;
+          el('ce-history-newer').disabled = historyPage >= payload.history_pages.total;
+        }
+      }
+      el('ce-window').options[1].disabled = releaseId && !payload.product.release_date;
+      if (el('ce-window').options[1].disabled) el('ce-window').value = 'full';
+      const pendingLaunch = el('ce-pending-launch');
+      if (pendingLaunch) pendingLaunch.hidden = !releaseId || Boolean(payload.product.release_date);
+      const latest = el('ce-latest');
+      if (latest) {
+        const values = el('ce-latest-values');
+        values.replaceChildren();
+        for (const reading of payload.latest_observations || []) {
+          const actual = new Date(reading.checked_at || reading.observed_at).toLocaleString(locale, {
+            dateStyle: 'medium', timeStyle: 'long', timeZone: 'Asia/Tokyo',
+          });
+          const value = typeof reading.value === 'string' && /^-?\d+$/.test(reading.value) ? BigInt(reading.value) : reading.value;
+          appendText(values, 'li', `${reading.label}: ${num(value, {maximumFractionDigits: 2})} ${reading.unit} · ${latest.dataset.sourceDate}: ${dateLabel(reading.source_date)} · ${latest.dataset.captured}: ${actual}`);
+        }
+        latest.hidden = !values.childElementCount;
+      }
       const origin = releaseId ? (payload.product.anchor_reviewed ? words.reviewed : words.pulseDate) : payload.product.anchor_source === 'owner-confirmed' ? words.ownerDate : words.userDate;
       const milestone = {announcement: words.announcement, release_report: words.reported, source_stated_release: words.release};
       const dateKind = milestone[payload.product.milestone_kind] || words.release;
-      el('ce-loaded').textContent = `${dateKind}: ${dateLabel(payload.product.release_date)} · ${origin} · UTC`;
+      el('ce-loaded').textContent = payload.product.release_date
+        ? `${dateKind}: ${dateLabel(payload.product.release_date)} · ${origin} · UTC`
+        : pendingLaunch?.textContent || '';
       if (payload.as_of) el('ce-loaded').textContent += ` · ${statusWords.asOf}: ${new Date(payload.as_of).toLocaleString(locale)}`;
       const sources = el('ce-sources'); sources.replaceChildren();
       (payload.notes || []).forEach(note => appendText(sources, 'p', String(note)));
@@ -265,6 +295,7 @@
   });
   function invalidateSelection() {
     releaseId = '';
+    historyPage = 1;
     ++generation;
     controller?.abort();
     el('ce-refresh').disabled = false;
@@ -281,6 +312,14 @@
   el('ce-smooth').addEventListener('change', draw);
   el('ce-window').addEventListener('change', () => { selected = 0; draw(); });
   el('ce-day').addEventListener('input', () => inspect(Number(el('ce-day').value)));
+  el('ce-history-older')?.addEventListener('click', () => {
+    historyPage -= 1;
+    load();
+  });
+  el('ce-history-newer')?.addEventListener('click', () => {
+    historyPage += 1;
+    load();
+  });
   el('ce-refresh').addEventListener('click', () => load(true));
   load();
 })();

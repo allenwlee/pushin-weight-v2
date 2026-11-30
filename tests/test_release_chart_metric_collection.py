@@ -349,14 +349,185 @@ def test_failed_direct_fetch_cools_down_and_siblings_do_not_get_a_fabricated_zer
         assert len(seen) == prior and not MetricValue.objects.exists()
 
 
-def test_old_release_fills_only_missing_publication_window_and_replay_is_inert(
-    settings,
+def test_ready_metric_keeps_dispatch_budget_when_cold_discovery_exhausts_its_share(
+    settings, monkeypatch,
 ):
+    from core import release_chart_collection, release_publisher_recovery
+    from core.collection_scheduling import take_metric_authority
+
+    job = scheduled(settings)
+    take_metric_authority(job.pk)
+    now = timezone.now().replace(hour=13)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    product = job.contract.mappings.get().subject.product
+    ready, _ = release_for(product)
+    cold = dossier("cold-unmapped")
+    monkeypatch.setattr(
+        release_chart_collection, "_recent_publisher_findings",
+        lambda *args, **kwargs: [cold.pk, ready.pk],
+    )
+
+    # Model the cold publisher using its whole permitted discovery allocation.
+    def recover(event, *, budget, **kwargs):
+        assert event.pk == cold.pk
+        budget.remaining = 0
+        budget.deadline = budget.clock() - 1
+        return False
+
+    monkeypatch.setattr(release_publisher_recovery, "recover_release_publisher", recover)
+    seen = []
+
+    def respond(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"id": "lab/Model", "downloads": 0, "downloadsAllTime": 100})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = release_chart_collection.collect_due_release_metrics(client=client)
+    assert result["applied"] == 1 and result["requests"] == 4
+    assert len(seen) == 1
+    assert MetricValue.objects.filter(observation__mapping__subject__product=product, integer_value=0).exists()
+
+
+@pytest.mark.parametrize("outcome", ["recover", "transport_failure", "http_503"])
+def test_fresh_transport_failure_allows_only_one_bounded_next_wake(
+    outcome, settings, monkeypatch,
+):
+    from datetime import UTC, datetime
+
+    from core.collection_scheduling import take_metric_authority
+    from core.release_chart_collection import collect_due_release_metrics
+    from scripts.benchmark_download_collector import sources
+
+    job = scheduled(settings)
+    take_metric_authority(job.pk)
+    clock = [timezone.now().replace(hour=13)]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+
+    class CaptureClock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(sources, "datetime", CaptureClock)
+    product = job.contract.mappings.get().subject.product
+    _, evidence = release_for(product)
+    intake = evidence.event_dossier_source.post.fetched_at
+    seen = []
+    recovered = False
+
+    def respond(request):
+        seen.append(request.url.path)
+        if recovered:
+            return httpx.Response(200, json={"id": "lab/Model", "downloads": 0, "downloadsAllTime": 100})
+        if outcome == "http_503":
+            return httpx.Response(503)
+        raise httpx.ConnectError("fixture transport timeout", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        first = collect_due_release_metrics(client=client, max_seconds=2)
+        assert first["applied"] == 0 and 0 < first["requests"] <= 4
+        if outcome == "http_503":
+            assert "fresh_retry_at" not in first
+            assert not MetricValue.objects.exists()
+            return
+        retry_at = timezone.datetime.fromisoformat(first["fresh_retry_at"])
+        assert intake < retry_at < intake + timedelta(minutes=15)
+        assert collect_due_release_metrics(client=client, max_seconds=2)["requests"] == 0
+        clock[0] = retry_at
+        recovered = outcome == "recover"
+        retry = collect_due_release_metrics(client=client, max_seconds=2)
+        assert retry["applied"] == int(recovered)
+        assert 0 < retry["requests"] <= 4 and "fresh_retry_at" not in retry
+        assert collect_due_release_metrics(client=client, max_seconds=2)["requests"] == 0
+    assert job.runs.filter(scheduled_slot_at=intake).count() == 2
+    assert MetricValue.objects.filter(
+        observation__mapping__subject__product=product, integer_value=0,
+        observation__observed_at__range=(intake, intake + timedelta(minutes=15)),
+    ).exists() == recovered
+
+
+def test_other_model_contract_requires_same_product_exact_reviewed_release_recipe(settings):
+    from core.benchmark_metric_identity import configure_collection
+    from core.collection_identity import review_catalog_mapping
+    from core.measurement_taxonomy import product_measurement_subject
+    from core.models import DataSource, Product
+    from core.release_chart_collection import (
+        _catalog_recipe,
+        _contract_from_recipe,
+        collect_due_release_metrics,
+    )
+    from tests.product_factory import product_type_fields
+    from tests.test_benchmark_download_db_identity import setup_spec
+    from tests.test_benchmark_opencode import SELECTED, endpoint
+
+    product, _ = setup_spec()
+    for field, value in product_type_fields(Product, "model-other").items():
+        setattr(product, field, value)
+    product.save()
+    source = DataSource.objects.get(pk="opencode")
+    entry = SELECTED[0]
+    catalog = review_catalog_mapping(
+        source=source,
+        subject=product_measurement_subject(product),
+        external_identifier=entry["external_identifier"],
+        identifier_scope="model_id",
+        source_subject_kind="model",
+        publisher_account=product.publisher_account,
+        role="dedicated_model",
+        version_selector=None,
+        evidence_url="https://opencode.ai" + entry["endpoint_path"],
+        reviewed_by="fixture publisher review",
+        identity_snapshot={},
+        identifier_metadata={"endpoint_path": entry["endpoint_path"]},
+    )
+    recipe = _catalog_recipe(catalog)
+    contract = _contract_from_recipe(recipe, product, "fixture release")
+    assert contract.mappings.get().subject.product == product
+    spec = {
+        "taxonomy_version": str(contract.taxonomy_version_id),
+        "reviewed_by": "fixture regular benchmark",
+        "mappings": [{
+            **recipe["mapping"],
+            "subject_id": str(catalog.subject_id),
+            "identifier_metadata": {"endpoint_path": entry["endpoint_path"]},
+        }],
+        "source_configuration": {"opencode": recipe["configuration"]},
+        "methodology": recipe["methodology"],
+    }
+    with pytest.raises(ValueError, match="product type"):
+        configure_collection(spec)
+    source.enabled = True
+    source.save(update_fields=["enabled"])
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    release_for(product, key="other-model-report", days_ago=140)
+    now = timezone.now()
+    payload = endpoint(tokens=0, updated=now.isoformat())
+    payload["usage"]["daily"][0]["date"] = (now.date() - timedelta(days=1)).isoformat()
+    payload["usage"]["daily"][1]["date"] = now.date().isoformat()
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        assert collect_due_release_metrics(client=client)["applied"] == 1
+    assert MetricValue.objects.filter(
+        observation__mapping__subject__product=product, source_metric__metric_key="tokens", integer_value=0,
+    ).exists()
+    spec["mappings"][0]["identifier_metadata"] = {
+        **recipe["mapping"]["identifier_metadata"],
+        "endpoint_path": "/data/other/other.json",
+    }
+    with pytest.raises(ValueError, match="product type"):
+        configure_collection(spec)
+
+
+@pytest.mark.parametrize("corrected_to_agent", [False, True])
+def test_old_release_fills_only_missing_publication_window_for_a_current_model(
+    settings, monkeypatch, corrected_to_agent,
+):
+    from core import collection_state
     from core.chart_engine import single_brand_dates
     from core.collection_identity import review_catalog_mapping
     from core.measurement_taxonomy import resolve_subject_id
-    from core.models import DataSource, MeasurementSubject
+    from core.models import DataSource, MeasurementSubject, Post, Product
     from core.release_chart_collection import collect_due_release_metrics
+    from tests.product_factory import product_type_fields
     from tests.test_benchmark_download_db_identity import setup_spec
     from tests.test_benchmark_opencode import SELECTED, endpoint
 
@@ -369,7 +540,10 @@ def test_old_release_fills_only_missing_publication_window_and_replay_is_inert(
     release_day = today - timedelta(days=60)
     first, last = single_brand_dates(release_day)
     entry = SELECTED[0]
-    event, _ = release_for(product, key="closed", days_ago=60)
+    event, evidence = release_for(product, key="closed", days_ago=60)
+    Post.objects.filter(pk=evidence.event_dossier_source.post_id).update(
+        fetched_at=timezone.now() - timedelta(hours=1)
+    )
     review_catalog_mapping(
         source=source,
         subject=MeasurementSubject.objects.get(
@@ -387,6 +561,17 @@ def test_old_release_fills_only_missing_publication_window_and_replay_is_inert(
         identifier_metadata={"endpoint_path": entry["endpoint_path"]},
     )
     seen = []
+    claimed = []
+    claim_job = collection_state.claim_job
+
+    def claim_after_correction(job_id, **options):
+        assert CollectionJob.objects.filter(pk=job_id, job_key__startswith="release-history:").exists()
+        claimed.append(job_id)
+        if corrected_to_agent:
+            Product.objects.filter(pk=product.pk).update(**product_type_fields(Product, "agent"))
+        return claim_job(job_id, **options)
+
+    monkeypatch.setattr(collection_state, "claim_job", claim_after_correction)
 
     def respond(request):
         seen.append(request.url.path)
@@ -404,7 +589,14 @@ def test_old_release_fills_only_missing_publication_window_and_replay_is_inert(
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         first_run = collect_due_release_metrics(client=client)
+        if corrected_to_agent:
+            assert len(claimed) == 1
+            assert first_run["history_applied"] == 0 and first_run["requests"] == 0
+            assert not seen and not MetricValue.objects.exists()
+            assert not CollectionRun.objects.filter(job_id=claimed[0]).exists()
+            return
         again = collect_due_release_metrics(client=client, dossier_ids=[event.pk])
+    assert len(claimed) == 1
     assert first_run["history_applied"] == 1 and again["history_applied"] == 0
     assert len(seen) == 1
     assert set(
@@ -808,3 +1000,370 @@ def test_first_reading_uses_launch_evidence_saved_during_this_invocation(setting
     assert first["qualified"] == 1 and first["applied"] == 1
     assert repeated["applied"] == 0
     assert MetricValue.objects.get(source_metric__metric_key="downloads").integer_value == 37
+
+
+def test_shared_dispatcher_revalidates_model_type_after_release_job_is_linked(settings):
+    from core.collection_budgets import invocation_budget
+    from core.collection_jobs import register_job, set_job_state
+    from core.collection_scheduling import dispatch_due, take_metric_authority
+    from core.models import Product
+    from tests.product_factory import product_type_fields
+
+    example = scheduled(settings)
+    product = example.contract.mappings.get().subject.product
+    _, evidence = release_for(product, key="corrected-model")
+    job = register_job(
+        job_key=f"release-metric:{example.contract_id}:hf",
+        source=example.source,
+        purpose="metric",
+        operation="collect_metrics",
+        contract=example.contract,
+        mode="recurring",
+        definition=example.definition,
+    )
+    now = timezone.now().replace(hour=12)
+    set_job_state(job.pk, "ready", now=now)
+    take_metric_authority(job.pk)
+    EventDossierClaimCollectionJob.objects.create(claim=evidence, job=job)
+    assert dispatch_due(job_id=job.pk, now=now)[0]["due"]
+
+    for name, value in product_type_fields(Product, "agent").items():
+        setattr(product, name, value)
+    product.save()
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("Non-model fetch"))) as client:
+        result = dispatch_due(job_id=job.pk, now=now, budget=invocation_budget(client), execute=True)
+    assert not result[0]["due"] and result[0]["reason"] == "release_scope_unavailable"
+    assert not CollectionRun.objects.filter(job=job).exists()
+
+
+def test_pulse_dispatch_revalidates_linked_standard_job_at_claim(settings, monkeypatch):
+    from django.core.management import CommandError
+
+    from core.collection_budgets import invocation_budget
+    from core.collection_scheduling import (
+        dispatch_due,
+        execute_due_job,
+        take_metric_authority,
+    )
+    from core.models import Product
+    from tests.product_factory import product_type_fields
+
+    job = scheduled(settings)
+    now = timezone.now().replace(hour=12)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    product = job.contract.mappings.get().subject.product
+    _, evidence = release_for(product, key="corrected-standard-model")
+    take_metric_authority(job.pk)
+    EventDossierClaimCollectionJob.objects.create(claim=evidence, job=job)
+    decision = dispatch_due(job_id=job.pk, now=now, require_pulse_scope=True)[0]
+    assert decision["due"] and not decision.get("initial_release_reading")
+
+    for name, value in product_type_fields(Product, "agent").items():
+        setattr(product, name, value)
+    product.save()
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("Non-model fetch"))) as client,
+        pytest.raises(CommandError, match="slot is no longer due"),
+    ):
+        execute_due_job(job, decision, invocation_budget(client))
+
+    assert dispatch_due(job_id=job.pk, now=now, require_pulse_scope=True)[0]["reason"] == "release_scope_unavailable"
+    assert dispatch_due(job_id=job.pk, now=now)[0]["due"]
+    assert not CollectionRun.objects.filter(job=job).exists()
+
+
+@pytest.mark.parametrize("exact_date", [True, False])
+def test_fresh_confirmed_post_collects_once_without_active_launch_window(
+    exact_date, settings, monkeypatch
+):
+    from core.benchmark_metric_identity import configure_collection
+    from core.models import DataSource
+    from core.release_chart_collection import collect_due_release_metrics
+    from tests.test_benchmark_download_db_identity import setup_spec
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    product, spec = setup_spec()
+    spec["source_configuration"]["hf"]["scheduling_enabled"] = True
+    configure_collection(spec)
+    DataSource.objects.filter(pk="hf").update(enabled=True)
+    _, evidence = release_for(product, key="old-report", days_ago=140, exact_date=exact_date)
+    intake = evidence.event_dossier_source.post.fetched_at
+    monkeypatch.setattr(timezone, "now", lambda: intake + timedelta(seconds=15))
+    seen = []
+
+    def respond(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"id": "lab/Model", "downloads": 0, "downloadsAllTime": 100})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as provider:
+        first = collect_due_release_metrics(client=provider)
+        repeat = collect_due_release_metrics(client=provider)
+
+    assert first["applied"] == 1 and repeat["applied"] == 0, (first, repeat)
+    assert len(seen) == 1 and seen[0].endswith("/lab/Model")
+    run = CollectionRun.objects.get(job__job_key__startswith="release-metric:")
+    assert run.scheduled_slot_at == intake
+    value = MetricValue.objects.get(source_metric__metric_key="downloads")
+    assert value.integer_value == 0
+    assert value.observation.mapping.subject.product == product
+    assert value.observation.observed_at >= intake
+    assert value.observation.inputs.get().input_request.archive_id
+
+
+def test_later_post_opens_one_fresh_slot_after_same_daily_success(settings, monkeypatch):
+    from datetime import UTC, datetime
+
+    from core.benchmark_metric_identity import configure_collection
+    from core.event_dossiers import ClaimDecision
+    from core.models import DataSource
+    from core.release_chart_collection import collect_due_release_metrics
+    from scripts.benchmark_download_collector import sources
+    from tests.test_benchmark_download_db_identity import setup_spec
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    product, spec = setup_spec()
+    spec["source_configuration"]["hf"]["scheduling_enabled"] = True
+    configure_collection(spec)
+    DataSource.objects.filter(pk="hf").update(enabled=True)
+
+    clock = [timezone.now().replace(hour=13, minute=0)]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+
+    class CaptureClock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(sources, "datetime", CaptureClock)
+    event, original = release_for(product, key="original-capture")
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(
+            200, json={"id": "lab/Model", "downloads": len(calls), "downloadsAllTime": 100},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as provider:
+        assert collect_due_release_metrics(client=provider)["applied"] == 1
+        assert collect_due_release_metrics(client=provider)["applied"] == 0
+        clock[0] += timedelta(minutes=10)
+        later = claim(
+            event, key="later-report", effective_precision="day", effective_date=original.effective_date,
+        )
+        review(
+            event, later,
+            expected_current_review_id=event.reviews.get().pk,
+            claims=[ClaimDecision(row.pk, "accepted", "Direct source") for row in (original, later)],
+            review_state="confirmed",
+            product_release=ProductReleaseInput(
+                observed_name="Model", product_key=product.product_key,
+                disclosure_state="announced", availability_state="available",
+            ),
+        )
+        assert collect_due_release_metrics(client=provider)["applied"] == 1
+        assert collect_due_release_metrics(client=provider)["applied"] == 0
+
+    assert len(calls) == 2
+    runs = CollectionRun.objects.filter(job__job_key__startswith="release-metric:").order_by("started_at")
+    assert list(runs.values_list("scheduled_slot_at", flat=True)) == [
+        original.event_dossier_source.post.fetched_at,
+        later.event_dossier_source.post.fetched_at,
+    ]
+    assert set(MetricValue.objects.filter(source_metric__metric_key="downloads")
+               .values_list("integer_value", flat=True)) == {1, 2}
+
+
+@pytest.mark.parametrize("source,metric", [
+    ("openrouter", "total_tokens"), ("opencode", "tokens"), ("arena", "rating"),
+])
+def test_reviewed_direct_adapter_refreshes_after_normal_slot(
+    source, metric, settings, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from django.core.cache.backends.locmem import LocMemCache
+    from django.test import RequestFactory
+
+    from core.benchmark_metric_identity import configure_collection
+    from core.event_dossiers import ClaimDecision
+    from core.models import CollectionObservation, DataSource
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import single_brand_chart
+    from scripts.benchmark_download_collector import sources
+    from tests.test_benchmark_download_db_identity import setup_spec
+    from tests.test_benchmark_download_sources import arena_page, arena_row
+    from tests.test_benchmark_opencode import SELECTED, endpoint
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    monkeypatch.setenv("BENCHMARK_OPENROUTER_API_KEY", "fixture")
+    product, spec = setup_spec()
+    identifier = SELECTED[0]["external_identifier"] if source == "opencode" else "lab/model"
+    spec["mappings"][0].update(
+        source=source, external_identifier=identifier, source_subject_kind="model",
+        identifier_scope="", evidence_url=f"https://example.com/models/{identifier}",
+        identifier_metadata={
+            "role": "dedicated_model",
+            **({"endpoint_path": SELECTED[0]["endpoint_path"]} if source == "opencode" else {}),
+        },
+    )
+    config = {"metrics": [metric], "scheduling_enabled": True}
+    if source == "arena":
+        config["config"] = "text"
+    spec["source_configuration"] = {source: config}
+    configure_collection(spec)
+    DataSource.objects.filter(pk=source).update(enabled=True)
+    clock = [timezone.now().replace(hour=12, minute=15, second=0, microsecond=0)]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+
+    class CaptureClock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(sources, "datetime", CaptureClock)
+    day = clock[0].date() - timedelta(days=1)
+    published_day = day - timedelta(days=119) if source == "arena" else day
+    event, original = release_for(product, key=f"{source}-original")
+    seen = []
+    if source == "arena":
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        output = pa.BufferOutputStream()
+        pq.write_table(pa.Table.from_pylist(
+            [arena_row(model=identifier, date=published_day.isoformat())]
+        ), output)
+        arena_payload = output.getvalue().to_pybytes()
+    elif source == "opencode":
+        opencode_payload = endpoint(tokens=0, updated=clock[0].isoformat())
+        opencode_payload["usage"]["daily"][0]["date"] = day.isoformat()
+        opencode_payload["usage"]["daily"][1]["date"] = clock[0].date().isoformat()
+
+    def respond(request):
+        if source == "arena":
+            if request.url.path == "/filter":
+                return httpx.Response(200, json=arena_page([]))
+            seen.append(request.url)
+            assert "latest-" in request.url.path
+            return httpx.Response(200, content=arena_payload)
+        if source == "opencode":
+            seen.append(request.url)
+            assert request.url.path == SELECTED[0]["endpoint_path"]
+            return httpx.Response(200, json=opencode_payload)
+        first, last = request.url.params["start_date"], request.url.params["end_date"]
+        in_window = first <= day.isoformat() <= last
+        if in_window:
+            seen.append(request.url)
+        return httpx.Response(200, json={
+            "meta": {
+                "version": "v1", "as_of": clock[0].isoformat(),
+                "start_date": first, "end_date": last,
+            },
+            "data": [{"date": day.isoformat(), "model_permaslug": identifier, "total_tokens": "0"}] if in_window else [],
+        })
+
+    monkeypatch.setattr(single_brand_chart, "cache", LocMemCache("direct-release-reading", {}))
+    monkeypatch.setattr(single_brand_chart, "_CHART_BUILD_INTERVAL_SECONDS", 0)
+    # The test fixture owns the SQL transaction. Keep the full chart query.
+    monkeypatch.setattr(single_brand_chart, "_calculate_chart", single_brand_chart._chart_window)
+
+    def chart_payload():
+        response = single_brand_chart.chart(
+            RequestFactory().get("/general/chart/", {"release": str(event.pk)})
+        )
+        assert response.status_code == 200, response.content
+        return json.loads(response.content)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as provider:
+        assert collect_due_release_metrics(client=provider, cutoff=clock[0])["applied"] == 1
+        next_due = CollectionJob.objects.get(job_key__startswith="release-metric:").next_due_at
+        assert next_due and next_due > clock[0]
+        clock[0] += timedelta(minutes=10)
+        later = claim(event, key=f"{source}-update", effective_precision="day", effective_date=day)
+        review(
+            event, later,
+            expected_current_review_id=event.reviews.get().pk,
+            claims=[ClaimDecision(row.pk, "accepted", "Direct source") for row in (original, later)],
+            review_state="confirmed",
+            product_release=ProductReleaseInput(
+                observed_name="Model", product_key=product.product_key,
+                disclosure_state="announced", availability_state="available",
+            ),
+        )
+        intake = later.event_dossier_source.post.fetched_at
+        before_capture = chart_payload()
+        assert collect_due_release_metrics(client=provider)["applied"] == 1
+        assert collect_due_release_metrics(client=provider)["applied"] == 0
+
+    assert len(seen) == 2
+    run = CollectionRun.objects.get(job__job_key__startswith="release-metric:", scheduled_slot_at=intake)
+    assert run.status == "success" and run.observed_at >= intake
+    assert run.job.next_due_at == next_due
+    if source == "opencode":
+        marker = CollectionObservation.objects.get(run=run, observation_kind="endpoint_check")
+        reading = marker.inputs.get(
+            input_role="endpoint_revision_row", row_locator=day.isoformat()
+        ).input_observation.values.get(source_metric__metric_key=metric)
+        assert marker.observed_at >= intake > reading.observation.observed_at
+    else:
+        reading = MetricValue.objects.get(observation__run=run, source_metric__metric_key=metric)
+        assert reading.observation.observed_at >= intake
+    assert reading.observation.mapping.subject.product == product
+    assert (reading.period_label_date or reading.observation.published_date) == published_day
+    if source == "arena":
+        assert reading.float_value == 1400
+    else:
+        assert reading.integer_value == 0
+    clock[0] += timedelta(seconds=1)
+    after_capture = chart_payload()
+    assert before_capture["product"]["fingerprint"] == after_capture["product"]["fingerprint"]
+    latest = next(row for row in after_capture["latest_observations"] if row["value_id"] == reading.pk)
+    assert latest["source_date"] == published_day.isoformat()
+    assert latest["observed_at"] == reading.observation.observed_at.isoformat()
+    if source == "opencode":
+        assert latest["checked_at"] == marker.observed_at.isoformat()
+        assert latest["check_run_id"] == str(run.pk)
+        cached = next(row for row in before_capture["latest_observations"] if row["value_id"] == reading.pk)
+        assert cached["check_run_id"] == str(reading.observation.run_id)
+        assert cached["checked_at"] == latest["observed_at"]
+        assert cached["observation_id"] == latest["observation_id"]
+
+
+def test_exact_hf_model_can_collect_with_brand_and_launch_day_pending(settings, monkeypatch):
+    from core.models import DataSource
+    from core.release_chart_collection import collect_due_release_metrics
+    from core.release_provider_identity import bind_hf_model
+    from tests.test_benchmark_download_db_identity import setup_spec
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    product, _ = setup_spec()
+    now = timezone.now()
+    created = now - timedelta(days=140)
+    metadata = {
+        "id": product.repo_id,
+        "_id": "0123456789abcdef01234567",
+        "createdAt": created.isoformat(),
+        "private": False,
+    }
+    assert bind_hf_model(
+        product, (json.dumps(metadata).encode(), metadata, created),
+        "https://huggingface.co/" + product.repo_id,
+    )
+    # The dedicated mapping and independently confirmed publisher account
+    # remain valid when evidence does not establish a Brand for this Product.
+    product.brand = None
+    product.save(update_fields=["brand"])
+    DataSource.objects.filter(pk="hf").update(enabled=True)
+    _, evidence = release_for(product, key="brand-day-pending", exact_date=False)
+    intake = evidence.event_dossier_source.post.fetched_at
+    monkeypatch.setattr(timezone, "now", lambda: intake + timedelta(seconds=1))
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(
+        200, json={"id": product.repo_id, "downloads": 0},
+    ))) as provider:
+        result = collect_due_release_metrics(client=provider)
+    assert result["applied"] == 1, result
+    value = MetricValue.objects.get(source_metric__metric_key="downloads")
+    assert value.integer_value == 0
+    assert value.observation.mapping.subject.product == product
+    assert value.observation.mapping.subject.product.brand_id is None

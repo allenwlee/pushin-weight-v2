@@ -271,13 +271,13 @@ def test_exact_release_capture_projects_into_reviewed_product_statistics():
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
-    "mapped,paused,native_allowed,known_publisher",
-    [(True, False, True, True), (False, False, True, True),
-     (True, True, True, True), (False, False, False, True),
-     (False, False, True, False)],
+    "mapped,paused,native_allowed,known_publisher,product_type",
+    [(True, False, True, True, "model-llm"), (False, False, True, True, "model-llm"),
+     (True, True, True, True, "model-llm"), (False, False, False, True, "model-llm"),
+     (False, False, True, False, "model-llm"), (True, False, True, True, "agent")],
 )
 def test_exact_release_capture_queues_active_reviewed_publisher_for_projection(
-    mapped, paused, native_allowed, known_publisher, monkeypatch
+    mapped, paused, native_allowed, known_publisher, product_type, monkeypatch
 ):
     import httpx
 
@@ -292,7 +292,7 @@ def test_exact_release_capture_queues_active_reviewed_publisher_for_projection(
     )
     from core.product_release_dossiers import record_release_report
 
-    contract, _, product, spec = configured("hf", product_type="model-llm", mapped=mapped)
+    contract, _, product, spec = configured("hf", product_type=product_type, mapped=mapped)
     if not native_allowed:
         spec["source_configuration"]["hf"]["native_resources"] = False
         contract = source_metric_projection.configure_source_statistics(spec)
@@ -326,7 +326,7 @@ def test_exact_release_capture_queues_active_reviewed_publisher_for_projection(
         200, json={"id": repo, "author": repo.split("/")[0], "downloads": 17, "likes": 4}
     )))
     actual_drain = source_metric_projection.drain_pending_projections
-    admitted = not paused and known_publisher and (mapped or native_allowed)
+    admitted = product_type == "model-llm" and not paused and known_publisher and (mapped or native_allowed)
     if admitted:
         monkeypatch.setattr(source_metric_projection, "drain_pending_projections",
                             lambda *_args, **_kwargs: (_ for _ in ()).throw(BusyJob("busy")))
@@ -360,8 +360,6 @@ def test_exact_release_capture_queues_active_reviewed_publisher_for_projection(
 
 @pytest.mark.django_db(transaction=True)
 def test_saved_release_capture_waits_for_later_reviewed_authority_without_refetch():
-    from datetime import timedelta
-
     import httpx
     from django.utils import timezone
 
@@ -390,7 +388,7 @@ def test_saved_release_capture_waits_for_later_reviewed_authority_without_refetc
     calls = []
     def respond(request):
         calls.append(request)
-        return httpx.Response(200, json={"id": "lab/Model", "author": "lab", "downloads": 17, "likes": 4})
+        return httpx.Response(200, json={"id": "lab/Model", "author": "lab", "downloads": 0, "likes": 4})
     client = httpx.Client(transport=httpx.MockTransport(respond))
     capture = execute_hf_name_search(job.pk, client=client)
     observation = CollectionObservation.objects.get(run_id=capture["run_id"])
@@ -411,15 +409,15 @@ def test_saved_release_capture_waits_for_later_reviewed_authority_without_refetc
     )
     set_job_state(authority.pk, "ready")
     take_metric_authority(authority.pk)
-    marker.retry_at = timezone.now() - timedelta(seconds=1)
-    marker.save(update_fields=["retry_at"])
+    marker.refresh_from_db()
+    assert marker.retry_at is None
     assert recover_release_projection_followups()["queued"] == 1
     marker.refresh_from_db()
     assert marker.outcome == "complete"
     recovered = drain_due_hf_acquisitions(client=client, execute=True, job_ids=[str(job.pk)])
     assert recovered["provider_calls"] == 0 and len(calls) == 1
     values = MetricValue.objects.select_related("observation")
-    assert {int(value.integer_value) for value in values} == {17, 4}
+    assert {int(value.integer_value) for value in values} == {0, 4}
     assert all(value.observation.observed_at == observation.observed_at for value in values)
     assert all(value.observation.mapping.subject.product_id == product.product_key for value in values)
     assert recover_release_projection_followups()["queued"] == 0

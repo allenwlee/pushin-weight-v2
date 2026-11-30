@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
+from core.product_identity_locks import hf_offering_key as _offering_key
 from core.product_verification import _repo_from_hf_url
 
 
@@ -120,11 +121,6 @@ def _hf_profile(url):
     }:
         return None
     return namespace
-
-
-def _offering_key(value):
-    # Keep meaningful version punctuation; HF slugs replace spaces with hyphens.
-    return re.sub(r"[\s_-]+", "-", value.strip()).casefold()
 
 
 PUBLISHER_IS_HERE = r"\s+is here(?:[!.]?$|,\s*new with\s+\w)"

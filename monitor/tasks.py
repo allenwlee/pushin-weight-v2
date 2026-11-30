@@ -60,8 +60,12 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
 )
 def recover_due_product_releases() -> dict[str, object]:
     """Process up to three due saved jobs; each owns its request budget."""
+    from datetime import datetime
+    from math import ceil
+
     import httpx
     from django.conf import settings
+    from django.utils import timezone
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return {"status": "disabled", "provider_calls": 0}
@@ -140,8 +144,11 @@ def recover_due_product_releases() -> dict[str, object]:
     mapping_progress = mapping_reconciliation.get("due_remaining") and (
         mapping_reconciliation.get("processed") or mapping_reconciliation.get("failed")
     )
-    if detection_progress or source_progress or projection_progress or mapping_progress:
+    if detection_progress or source_progress or projection_progress or mapping_progress or chart_metrics.get("fresh_due_remaining"):
         dispatch_due_recovery()
+    if retry_at := chart_metrics.get("fresh_retry_at"):
+        delay = (datetime.fromisoformat(retry_at) - timezone.now()).total_seconds()
+        dispatch_due_recovery(countdown=max(0, ceil(delay)))
     total_calls = (result["provider_calls"] + chart_metrics["requests"]
                    if result.get("provider_calls") is not None and chart_metrics.get("requests") is not None else None)
     return {"status": "processed", "detection": detection, "source_detection": source_detection,

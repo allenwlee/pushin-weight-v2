@@ -10,6 +10,8 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
 from django.db import connection
@@ -21,7 +23,13 @@ from core.models import (
     PostBrandClassificationJudgment,
     PostBrandClassificationState,
 )
-from core.product_release_findings import SCHEMA, cited_builder, cited_publisher_handle, finding_identity
+from core.product_release_findings import (
+    SCHEMA,
+    FindingLimits,
+    cited_builder,
+    cited_publisher_handle,
+    finding_identity,
+)
 
 OUTPUT_MANIFEST_SCHEMA = "pulse-classified-release-output-v1"
 TARGETED_RELEASE_REVISION = "model-release-extraction-v2"
@@ -53,7 +61,7 @@ def _release_date_supported(precision, value, excerpt, *, offering_name=None):
     import calendar
     from datetime import date
 
-    if precision not in {"day", "month", "year"} or not isinstance(value, str):
+    if precision not in ("day", "month", "year") or not isinstance(value, str):
         return False
     if isinstance(offering_name, str) and offering_name:
         excerpt = excerpt.replace(offering_name, " " * len(offering_name))
@@ -394,11 +402,48 @@ def _quoted_lab_publisher(name, publisher, excerpt):
 
 
 def _named_launch_publishers(name, excerpt):
-    return {(m.group(1), m.group(2).casefold()) for m in re.finditer(
-        rf"(?:^|(?<=[.!?\n]))[ \t]*([\w.-]+(?: [A-Z][\w.-]*){{0,4}}) "
-        rf"\(@([A-Za-z0-9_]{{1,15}})\) (?:released|launched|introduced|announced) "
-        rf"{re.escape(name)}(?![\w-])", excerpt,
-    )}
+    party = r"[A-Z][\w.'’&-]*(?: [\w.'’&-]+){0,5}?"
+    verb = r"(?:released|launched|introduced|announced|open[- ]sourced)"
+    return {
+        (match["party"], (match["handle"] or "").casefold())
+        for match in re.finditer(
+            rf"(?:^|(?<=[.!?\n]))[ \t]*(?P<party>{party})"
+            rf"(?: \(@(?P<handle>[A-Za-z0-9_]{{1,15}})\))?"
+            rf" (?:just )?(?i:{verb} {re.escape(name)})(?![\w-])",
+            excerpt,
+        )
+        if match["party"].casefold() not in {"i", "we", "our team", "the team", "they", "it"}
+    }
+
+
+def _source_author_statement(name, excerpt):
+    """Recognize a direct announcement or a first-person release statement."""
+    from core.release_publisher_recovery import _announcement_title
+
+    if not excerpt:
+        return False
+    visible = re.sub(r'["“][^"”]*["”]', "", excerpt)
+    first_person_release = (
+        r"\b(?:we|i|our team)\s+(?:have\s+|are\s+|just\s+)*"
+        r"(?:release[ds]?|releasing|launch(?:ed|ing)?|introduc(?:e|ed|ing)|open[- ]source[ds]?)"
+    )
+    if not name:
+        return bool(re.search(first_person_release + r"\b", visible, re.IGNORECASE))
+    if _announcement_title(visible, name):
+        return True
+    offering = re.escape(name)
+    if re.search(
+        rf"{first_person_release}\s+(?:our\s+)?{offering}(?![\w-])"
+        rf"|{offering}\s+we\s+released\b"
+        rf"|(?:我们|我們)\s*(?:正式)?(?:发布|發布|推出|开源|開源)\s*{offering}",
+        visible,
+        re.IGNORECASE,
+    ):
+        return True
+    return bool(re.match(
+        rf"(?i)\s*(?:a quick update on|update on)\s+{offering}\s*[:—-]",
+        visible,
+    ))
 
 
 def cited_release_sentence(post_text, name, publisher, handle, version=None):
@@ -447,8 +492,8 @@ def replay_saved_publisher(finding, post):
     if not locator:
         return finding
     issuer = finding.get("issuer_evidence") or {}
-    if issuer.get("observed_name"):
-        if (finding.get("category") == "other" and issuer.get("relation") == "attributed_party"
+    if issuer.get("relation") == "attributed_party" and issuer.get("observed_name"):
+        if (finding.get("category") == "other"
                 and not issuer.get("observed_handle") and issuer.get("source_locator") == locator
                 and issuer.get("source_excerpt") and issuer["source_excerpt"] in (post.text or "")):
             handle = cited_publisher_handle(issuer["observed_name"], post.text)
@@ -460,11 +505,27 @@ def replay_saved_publisher(finding, post):
                  if a.get("source_locator") == locator and a.get("source_excerpt") in (post.text or "")]
     subjects = {(publisher, handle, quote) for quote in witnesses
                 for publisher, handle in _named_launch_publishers(name, quote)}
-    if len({(pub, handle) for pub, handle, _ in subjects}) == 1:
+    named_publishers = {(publisher, handle) for publisher, handle, _ in subjects}
+    if len(named_publishers) == 1:
         pub, handle, quote = min(subjects)
         if handle != (post.author_handle or "").casefold():
-            return {**finding, "issuer_evidence": {"relation": "attributed_party", "observed_name": pub,
-                    "observed_handle": handle, "source_excerpt": quote, "source_locator": locator}}
+            output = {**finding, "issuer_evidence": {"relation": "attributed_party", "observed_name": pub,
+                      **({"observed_handle": handle} if handle else {}),
+                      "source_excerpt": quote, "source_locator": locator}}
+            if issuer.get("relation") == "source_author":
+                # Author-based hints do not survive a different source-backed issuer.
+                output["brand_id"] = None
+                output.pop("publisher_profile", None)
+            return output
+    if issuer.get("relation") == "source_author" and (
+        len(named_publishers) > 1
+        or not _source_author_statement(name, issuer.get("source_excerpt"))
+    ):
+        output = {**finding, "issuer_evidence": None, "brand_id": None}
+        output.pop("publisher_profile", None)
+        return output
+    if issuer.get("observed_name"):
+        return finding
     if (subjects or issuer.get("relation") != "source_author" or issuer.get("source_excerpt") not in witnesses
             or issuer.get("source_locator") != locator or not post.author_id or not post.author_name
             or not str(post.native_author_id or "").isdecimal()
@@ -541,33 +602,247 @@ def _quote_matches(passages, excerpt):
     return [(key, match) for key, text in passages.items() for match in pattern.finditer(text)]
 
 
-def _offering_quote(passages, excerpt, name):
-    """Recover the original span only when the same words occur in one place."""
+def _offering_quote(
+    post: Post, passages: dict[str, str], record: Mapping[str, Any],
+) -> tuple[str, str, str | None]:
+    """Recover an offering name and its literal supporting source span."""
+    excerpt = record.get("source_excerpt")
+    name = record.get("model_name") or None
     if not isinstance(excerpt, str) or not excerpt.strip():
         raise ValueError("targeted_release_excerpt_missing")
     if name is not None and not isinstance(name, str):
         raise ValueError("targeted_release_name_not_in_excerpt")
     from core.product_release_findings import visible_version_text
+    from core.targeted_extraction import _URL_PATTERN
 
     matches = _quote_matches(passages, excerpt)
     if len(matches) != 1:
         raise ValueError("targeted_release_excerpt_ambiguous")
     key, match = matches[0]
     original = match.group()
-    if not name or name in original or name in visible_version_text(original):
-        return key, original
+    # A repository slug printed in a URL can belong to a different offering.
+    quoted_prose = _URL_PATTERN.sub(" ", original)
+    if not name or name in quoted_prose or name in visible_version_text(quoted_prose):
+        return key, original, name
     # A standalone offering title followed immediately by the quoted release
     # sentence can carry the name. Never reach across intervening commentary.
     heading = re.search(r"(?:^|\n)[ \t]*(" + re.escape(name)
                         + r"(?: is here| is out)?[.!:]?[ \t]*\n\s*)\Z", passages[key][:match.start()])
     if heading:
-        return key, passages[key][heading.start(1):match.end()]
+        return key, passages[key][heading.start(1):match.end()], name
+    if key == "post" and (title := _linked_repository_title(post, original, record)):
+        return key, original, title
     raise ValueError("targeted_release_name_not_in_excerpt")
 
 
-def targeted_release_findings(*, post, tweet, records):
+def _linked_repository_title(post: Post, excerpt: str, record: Mapping[str, Any]) -> str | None:
+    """Recover a literal offering title from its own linked repository block."""
+    from core.product_verification import _repo_from_hf_url
+    from core.release_publisher_recovery import _offering_key, _urls
+
+    candidate = record.get("candidate_repo_id")
+    if not isinstance(candidate, str) or _repo_from_hf_url(f"https://huggingface.co/{candidate}") != candidate:
+        return None
+    namespace, basename = candidate.split("/")
+    if record.get("model_name", "").casefold() != basename.casefold():
+        return None
+
+    lines = [line.strip() for line in excerpt.splitlines() if line.strip()]
+    heading = re.compile(r"([\w .-]+) \(([^()]+)\)")
+    if len(lines) < 2 or (title := heading.fullmatch(lines[0])) is None:
+        return None
+    name, publisher = title.groups()
+    if re.sub(r"[\W_]+", "", publisher.casefold()) != re.sub(r"[\W_]+", "", namespace.casefold()):
+        return None
+    if not _offering_key(basename).startswith(_offering_key(name) + "-"):
+        return None
+
+    # Titles and links paired with multiple offerings cannot identify which
+    # one the repository describes. Require a standalone link in this block.
+    matching_titles = [
+        match.group(1)
+        for line in (post.text or "").splitlines()
+        if (match := heading.fullmatch(line.strip())) and
+        (_offering_key(basename) + "-").startswith(_offering_key(match.group(1)) + "-")
+    ]
+    link = re.fullmatch(r"(?:🔗\s*)?(https?://[^\s<>]+)", lines[-1])
+    if matching_titles != [name] or link is None or any(heading.fullmatch(line) for line in lines[1:-1]):
+        return None
+    if any(re.search(r"\b(?:teacher|base model|comparison|comparator|reference)\b", line, re.IGNORECASE)
+           for line in lines[1:-1]):
+        return None
+    linked_repos = {
+        repo.casefold()
+        for url in _urls({"text": excerpt, "entities": post.entities})
+        if (repo := _repo_from_hf_url(url))
+    }
+    attached_repos = {
+        repo.casefold()
+        for url in _urls({"text": link.group(1), "entities": post.entities})
+        if (repo := _repo_from_hf_url(url))
+    }
+    return name if linked_repos == attached_repos == {candidate.casefold()} else None
+
+
+def offering_hf_repositories(post, name, excerpts=()):
+    """Find exact names or literal title-and-repository blocks in this source."""
+    from core.product_identity_locks import hf_offering_key
+    from core.product_verification import _repo_from_hf_url
+    from core.release_publisher_recovery import _urls
+
+    if not name:
+        return set()
+    excerpts = tuple(excerpts)
+    repos = {
+        repo for url in _urls({"text": post.text, "entities": post.entities})
+        if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
+    }
+    names = {repo for repo in repos if hf_offering_key(repo.split("/")[1]) == hf_offering_key(name)}
+    for repo in repos - names:
+        record = {"model_name": repo.split("/")[1], "candidate_repo_id": repo}
+        if any(
+            excerpt and excerpt in (post.text or "") and _linked_repository_title(post, excerpt, record) == name
+            for excerpt in excerpts
+        ):
+            names.add(repo)
+    return names
+
+
+def _targeted_offering(
+    post: Post, passages: dict[str, str], record: Mapping[str, Any],
+    limits: FindingLimits, channels: Collection[str],
+) -> dict[str, Any]:
+    from core.product_release_findings import visible_version_text
+
+    locator, excerpt, name = _offering_quote(post, passages, record)
+    name = _versioned_handle_name(excerpt, name, record.get("organization_handle"))
+    relation = record.get("publisher_relation")
+    organization = record.get("organization_name")
+    software_quote = None
+    if relation == "attributed_party" and locator == "post" and record.get("categories") == ["other"]:
+        software_quote = cited_release_sentence(
+            passages["post"], name, organization, record.get("organization_handle"), record.get("version"),
+        )
+    if name and locator == "post":
+        subjects = _named_launch_publishers(name, excerpt)
+        if len(subjects) == 1:
+            named_party, handle = subjects.pop()
+            if handle != str(getattr(post, "author_handle", "") or "").lower().lstrip("@"):
+                relation, organization = "attributed_party", named_party
+        elif subjects:
+            relation = None
+    if relation == "source_author" and locator == "post" and not _source_author_statement(name, excerpt):
+        relation = None
+    builder = cited_builder(name, excerpt) if locator == "post" else None
+    if builder and relation in (None, "attributed_party"):
+        relation, organization = "attributed_party", builder
+    if relation == "attributed_party" and locator == "post":
+        organization = _quoted_lab_publisher(name, organization, excerpt) or organization
+    issuer = None
+    if relation == "source_author" and locator == "post":
+        issuer = {
+            "relation": relation, "source_locator": locator,
+            "source_excerpt": excerpt, "observed_name": None,
+        }
+    elif (relation == "attributed_party" and isinstance(organization, str)
+          and organization.strip() and organization in (software_quote or excerpt)):
+        issuer = {
+            "relation": relation, "source_locator": locator,
+            "source_excerpt": software_quote or excerpt, "observed_name": organization,
+        }
+    categories = record.get("categories") or []
+    if not isinstance(categories, list):
+        raise ValueError("targeted_release_categories_invalid")
+    category = categories[0] if len(categories) == 1 else None
+    novelty = record.get("novelty")
+    if software_quote and name.casefold() == organization.casefold() and record.get("version"):
+        novelty = "availability_update"
+    if novelty not in ("new_release", "historical_release", "availability_update", "unresolved"):
+        novelty = "unresolved"
+    precision = record.get("release_precision")
+    value = record.get("release_value")
+    effective = {"precision": "unknown", "value": None, "timezone": None}
+    if _release_date_supported(precision, value, excerpt, offering_name=name):
+        effective = {"precision": precision, "value": value, "timezone": None}
+    family_name = record.get("family_name")
+    family_excerpt = record.get("family_excerpt")
+    family = None
+    if family_name is not None or family_excerpt is not None:
+        family_matches = [key for key, value in passages.items()
+                          if isinstance(family_excerpt, str) and family_excerpt in value]
+        if len(family_matches) != 1:
+            raise ValueError("targeted_release_family_excerpt_ambiguous")
+        family = {"name": family_name, "source_locator": family_matches[0],
+                  "source_excerpt": family_excerpt}
+    reported_lineage = record.get("lineage_evidence")
+    lineage = _targeted_lineage(reported_lineage, name, passages, limits)
+    if reported_lineage and (not isinstance(reported_lineage, list) or len(lineage) < len(reported_lineage)):
+        logging.getLogger(__name__).info("Unresolved optional lineage on release post %s", post.pk)
+    claim_kind = record.get("claim_kind")
+    channel = record.get("access_channel")
+    if claim_kind != "availability" or not isinstance(channel, str) or channel not in channels:
+        claim_kind, channel = "release_report", None
+    assertions = [{
+        "claim_kind": claim_kind, "assertion_text": excerpt,
+        "source_excerpt": excerpt, "source_locator": locator,
+        "access_channel": channel, "effective": effective,
+    }]
+    milestones = record.get("milestones") or []
+    if not isinstance(milestones, list):
+        raise ValueError("targeted_release_milestones_invalid")
+    for milestone in milestones:
+        if not isinstance(milestone, dict):
+            raise ValueError("targeted_release_milestone_invalid")
+        quote = milestone.get("source_excerpt")
+        locations = [key for key, text in passages.items()
+                     if isinstance(quote, str) and quote.strip() and quote in text]
+        if isinstance(quote, str) and quote.strip() and any("\u200b" in value for value in passages.values()):
+            matches = _quote_matches(passages, quote)
+            if len(matches) == 1:
+                key, match = matches[0]
+                locations, quote = [key], match.group()
+            elif matches:
+                raise ValueError("targeted_release_milestone_excerpt_ambiguous")
+        if len(locations) != 1:
+            raise ValueError("targeted_release_milestone_excerpt_ambiguous")
+        # An explicitly named different owner is evidence for that owner,
+        # not for the offering in this finding.
+        possessive = re.search(r"\b([A-Z][\w.-]*)[’']s\b", quote)
+        named_offering = bool(name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", visible_version_text(quote), re.IGNORECASE))
+        if possessive and name and not named_offering:
+            continue
+        if not named_offering and re.search(r"\b(?:for|of)\s+[A-Z][\w.-]*", quote):
+            continue
+        other_prefix = re.match(r"^([A-Z][\w.-]*)\s+(?:API|weights?)\b", quote.strip())
+        if name and not named_offering and other_prefix and other_prefix.group(1) not in {"The", "Its"}:
+            continue
+        milestone_channel = milestone.get("access_channel")
+        if (milestone.get("claim_kind") != "availability"
+                or not isinstance(milestone_channel, str) or milestone_channel not in channels):
+            raise ValueError("targeted_release_milestone_invalid")
+        milestone_precision = milestone.get("release_precision")
+        milestone_value = milestone.get("release_value")
+        milestone_effective = {"precision": "unknown", "value": None, "timezone": None}
+        if _release_date_supported(milestone_precision, milestone_value, quote, offering_name=name):
+            milestone_effective = {"precision": milestone_precision, "value": milestone_value, "timezone": None}
+        assertion = {"claim_kind": "availability", "assertion_text": quote,
+                     "source_excerpt": quote, "source_locator": locations[0],
+                     "access_channel": milestone_channel, "effective": milestone_effective}
+        if assertion not in assertions:
+            assertions.append(assertion)
+    return {
+        "observed_name": name, "version": record.get("version") or None,
+        "variant": None, "novelty": novelty, "category": category,
+        "issuer_evidence": issuer, "family_evidence": family, "lineage_evidence": lineage,
+        "assertions": assertions,
+    }
+
+
+def targeted_release_findings(
+    *, post: Post, tweet: Mapping[str, Any], records: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], ...]:
     """Convert source-quoted release extraction into the shared finding contract."""
-    from core.product_release_findings import parse_release_findings, visible_version_text
+    from core.product_release_findings import model_guide_only, parse_release_findings
     from x_monitor.compressed_classifier import RELEASE_LIMITS, sources
     from x_monitor.compressed_classifier_prompts import CHANNEL_MEANINGS
 
@@ -575,141 +850,55 @@ def targeted_release_findings(*, post, tweet, records):
         "source_text": tweet["text"], "english_translation": tweet.get("english_translation"),
         "context": tweet.get("context") or [],
     }) if row["id"] != "translation"}
-    raw = []
-    owners = []
-    for record in records:
-        name = record.get("model_name") or None
-        locator, excerpt = _offering_quote(passages, record.get("source_excerpt"), name)
-        name = _versioned_handle_name(excerpt, name, record.get("organization_handle"))
-        relation = record.get("publisher_relation")
-        organization = record.get("organization_name")
-        software_quote = None
-        if relation == "attributed_party" and locator == "post" and record.get("categories") == ["other"]:
-            software_quote = cited_release_sentence(
-                passages["post"], name, organization, record.get("organization_handle"), record.get("version"),
+    if len(records) > RELEASE_LIMITS.max_findings:
+        raise ValueError("finding_count_limit")
+    accepted = {}
+    conflicts = set()
+    first_error = None
+    for index, record in enumerate(records):
+        try:
+            raw = _targeted_offering(post, passages, record, RELEASE_LIMITS, CHANNEL_MEANINGS)
+            if model_guide_only(raw):
+                continue
+            (finding,) = parse_release_findings(
+                {"schema": SCHEMA, "findings": [raw]},
+                source={"kind": "post", "id": str(post.pk)}, passages=passages,
+                allowed_channels=tuple(CHANNEL_MEANINGS), limits=RELEASE_LIMITS,
             )
-        if name and locator == "post":
-            subjects = _named_launch_publishers(name, excerpt)
-            if len(subjects) == 1:
-                named_party, handle = subjects.pop()
-                if handle != str(getattr(post, "author_handle", "") or "").lower().lstrip("@"):
-                    relation, organization = "attributed_party", named_party
-            elif subjects:
-                relation = None
-        builder = cited_builder(name, excerpt) if locator == "post" else None
-        if builder and relation in {None, "attributed_party"}:
-            relation, organization = "attributed_party", builder
-        if relation == "attributed_party" and locator == "post":
-            organization = _quoted_lab_publisher(name, organization, excerpt) or organization
-        issuer = None
-        if relation == "source_author" and locator == "post":
-            issuer = {
-                "relation": relation, "source_locator": locator,
-                "source_excerpt": excerpt, "observed_name": None,
-            }
-        elif (relation == "attributed_party" and isinstance(organization, str)
-              and organization.strip() and organization in (software_quote or excerpt)):
-            issuer = {
-                "relation": relation, "source_locator": locator,
-                "source_excerpt": software_quote or excerpt, "observed_name": organization,
-            }
-        categories = record.get("categories") or []
-        if not isinstance(categories, list):
-            raise ValueError("targeted_release_categories_invalid")
-        category = categories[0] if len(categories) == 1 else None
-        novelty = record.get("novelty")
-        if software_quote and name.casefold() == organization.casefold() and record.get("version"):
-            novelty = "availability_update"
-        if novelty not in {"new_release", "historical_release", "availability_update", "unresolved"}:
-            novelty = "unresolved"
-        precision = record.get("release_precision")
-        value = record.get("release_value")
-        effective = {"precision": "unknown", "value": None, "timezone": None}
-        if _release_date_supported(precision, value, excerpt, offering_name=name):
-            effective = {"precision": precision, "value": value, "timezone": None}
-        family_name = record.get("family_name")
-        family_excerpt = record.get("family_excerpt")
-        family = None
-        if family_name is not None or family_excerpt is not None:
-            family_matches = [key for key, value in passages.items()
-                              if isinstance(family_excerpt, str) and family_excerpt in value]
-            if len(family_matches) != 1:
-                raise ValueError("targeted_release_family_excerpt_ambiguous")
-            family = {"name": family_name, "source_locator": family_matches[0],
-                      "source_excerpt": family_excerpt}
-        reported_lineage = record.get("lineage_evidence")
-        lineage = _targeted_lineage(reported_lineage, name, passages, RELEASE_LIMITS)
-        if reported_lineage and (not isinstance(reported_lineage, list) or len(lineage) < len(reported_lineage)):
-            logging.getLogger(__name__).info("Unresolved optional lineage on release post %s", post.pk)
-        claim_kind = record.get("claim_kind")
-        channel = record.get("access_channel")
-        if claim_kind != "availability" or channel not in CHANNEL_MEANINGS:
-            claim_kind, channel = "release_report", None
-        assertions = [{
-            "claim_kind": claim_kind, "assertion_text": excerpt,
-            "source_excerpt": excerpt, "source_locator": locator,
-            "access_channel": channel, "effective": effective,
-        }]
-        milestones = record.get("milestones") or []
-        if not isinstance(milestones, list):
-            raise ValueError("targeted_release_milestones_invalid")
-        for milestone in milestones:
-            if not isinstance(milestone, dict):
-                raise ValueError("targeted_release_milestone_invalid")
-            quote = milestone.get("source_excerpt")
-            locations = [key for key, text in passages.items()
-                         if isinstance(quote, str) and quote.strip() and quote in text]
-            if isinstance(quote, str) and quote.strip() and any("\u200b" in value for value in passages.values()):
-                matches = _quote_matches(passages, quote)
-                if len(matches) == 1:
-                    key, match = matches[0]
-                    locations, quote = [key], match.group()
-                elif matches:
-                    raise ValueError("targeted_release_milestone_excerpt_ambiguous")
-            if len(locations) != 1:
-                raise ValueError("targeted_release_milestone_excerpt_ambiguous")
-            # An explicitly named different owner is evidence for that owner,
-            # not for the offering in this finding.
-            possessive = re.search(r"\b([A-Z][\w.-]*)[’']s\b", quote)
-            named_offering = bool(name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", visible_version_text(quote), re.IGNORECASE))
-            if possessive and name and not named_offering:
-                continue
-            if not named_offering and re.search(r"\b(?:for|of)\s+[A-Z][\w.-]*", quote):
-                continue
-            other_prefix = re.match(r"^([A-Z][\w.-]*)\s+(?:API|weights?)\b", quote.strip())
-            if name and not named_offering and other_prefix and other_prefix.group(1) not in {"The", "Its"}:
-                continue
-            milestone_channel = milestone.get("access_channel")
-            if milestone.get("claim_kind") != "availability" or milestone_channel not in CHANNEL_MEANINGS:
-                raise ValueError("targeted_release_milestone_invalid")
-            milestone_precision = milestone.get("release_precision")
-            milestone_value = milestone.get("release_value")
-            milestone_effective = {"precision": "unknown", "value": None, "timezone": None}
-            if _release_date_supported(milestone_precision, milestone_value, quote, offering_name=name):
-                milestone_effective = {"precision": milestone_precision, "value": milestone_value, "timezone": None}
-            assertion = {"claim_kind": "availability", "assertion_text": quote,
-                         "source_excerpt": quote, "source_locator": locations[0],
-                         "access_channel": milestone_channel, "effective": milestone_effective}
-            if assertion not in assertions:
-                assertions.append(assertion)
-        raw.append({
-            "observed_name": name, "version": record.get("version") or None,
-            "variant": None, "novelty": novelty, "category": category,
-            "issuer_evidence": issuer, "family_evidence": family, "lineage_evidence": lineage,
-            "assertions": assertions,
-        })
-        owners.append(record.get("brand_id"))
-    findings = parse_release_findings(
-        {"schema": SCHEMA, "findings": raw},
-        source={"kind": "post", "id": str(post.pk)}, passages=passages,
-        allowed_channels=tuple(CHANNEL_MEANINGS), limits=RELEASE_LIMITS,
-    )
-    for finding, owner, record in zip(findings, owners, records):
+        except ValueError as exc:
+            if first_error is None:
+                first_error = exc
+            logging.getLogger(__name__).info(
+                "Unresolved release offering %s on post %s: %s", index + 1, post.pk, exc,
+            )
+            continue
+        key = finding["finding_key"]
+        if key in conflicts:
+            continue
+        candidate = (finding, record)
+        if key in accepted and accepted[key] != candidate:
+            conflicts.add(key)
+            accepted.pop(key)
+            logging.getLogger(__name__).info(
+                "Conflicting release evidence for offering %s on post %s", index + 1, post.pk,
+            )
+            continue
+        accepted[key] = candidate
+    if not accepted:
+        if conflicts:
+            raise ValueError("conflicting_finding_key")
+        if first_error is not None:
+            raise first_error
+
+    for finding, record in accepted.values():
+        owner = record.get("brand_id")
         repository = record.get("candidate_repo_id")
         if isinstance(repository, str) and repository:
-            from core.product_verification import source_repo_evidence
-
-            if source_repo_evidence(post, repository)["exact_hf_repo_link"]:
+            repos = offering_hf_repositories(
+                post, finding["observed_name"],
+                (row["source_excerpt"] for row in finding["assertions"] if row["source_locator"] == "post"),
+            )
+            if {repo.casefold() for repo in repos} == {repository.casefold()}:
                 finding["candidate_repo_id"] = repository
         issuer = finding["issuer_evidence"]
         if issuer is None:
@@ -751,7 +940,7 @@ def targeted_release_findings(*, post, tweet, records):
             if issuer_name in {str(value).casefold() for value in
                                [entry.get("display_name"), *entry.get("aliases", [])] if value}:
                 finding["brand_id"] = owner
-    return findings
+    return tuple(finding for finding, _ in accepted.values())
 
 
 def persist_publication_findings(*, post, findings):

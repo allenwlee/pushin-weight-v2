@@ -1,5 +1,6 @@
 """Publisher identity and ownership use the shared account/company relationship."""
 
+import re
 import unicodedata
 
 from django.db import transaction
@@ -108,6 +109,16 @@ def link_brand_company(*, brand, company):
     return BrandCompany.objects.get_or_create(brand=brand, company=company)
 
 
+def _link_confirmed_publisher_company(brand, companies):
+    """Use a clear CompanyAccount attestation for an already official Brand."""
+    if len(companies) != 1 or not companies[0].ownership_confirmed:
+        return
+    brand = Brand.objects.select_for_update().get(pk=brand.pk)
+    company = companies[0].company
+    if not BrandCompany.objects.filter(brand=brand).exclude(company=company).exists():
+        link_brand_company(brand=brand, company=company)
+
+
 def _release_brand_candidates(name):
     from core.models import BrandDiscoveryCandidateToken
 
@@ -148,6 +159,18 @@ def cited_company_lines(post, offering, company, excerpt):
     """Find an existing line explicitly named by this offering under its cited Company."""
     if not offering or not company or not excerpt or offering not in excerpt or company not in excerpt or excerpt not in (getattr(post, "text", None) or ""):
         return set()
+    team = re.fullmatch(r"(.+?)['’]s\s+(.+?)\s+team", company, re.IGNORECASE)
+    if team:
+        company_name, line = team.groups()
+        from core.models import Company
+
+        owners = Company.objects.filter(Q(nickname__iexact=company_name) | Q(labels__label__iexact=company_name))
+        return {
+            brand_id
+            for label in (line, f"{company_name} {line}")
+            for brand_id in _release_brand_candidates(label).filter(companies__company__in=owners)
+            .values_list("pk", flat=True).distinct()
+        }
     rows = Brand.objects.filter(companies__company__nickname__iexact=company, is_sentinel=False)
     result = set()
     for brand in rows.only("nickname", "display_name", "display_name_en", "display_name_zh_cn"):
@@ -169,9 +192,21 @@ def only_official_x_handle(brand_id):
 @transaction.atomic
 def resolve_release_publisher(*, post, finding, verified_account=None):
     """Resolve the selected P1 issuer. A verified account must come from publisher-owned evidence."""
-    from core.models import BrandAccount, BrandKeyword, OfficialCompanyAccountState, Product, ProductGroup
-    from core.official_company_accounts import official_organization_links, registration_slug
-    from core.organization_identity_locks import acquire_writer_identity_locks, organization_lock_keys
+    from core.models import (
+        BrandAccount,
+        BrandKeyword,
+        OfficialCompanyAccountState,
+        Product,
+        ProductGroup,
+    )
+    from core.official_company_accounts import (
+        official_organization_links,
+        registration_slug,
+    )
+    from core.organization_identity_locks import (
+        acquire_writer_identity_locks,
+        organization_lock_keys,
+    )
 
     issuer = finding.get("issuer_evidence") or {}
     name = (issuer.get("observed_name") or "").strip()
@@ -234,7 +269,10 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
     # One publisher account can officially represent several catalog lines.
     # P1 may select a specific, already verified member of that set.
     if selected in owner_ids:
-        return selected if not matches or selected in matches else None
+        if matches and selected not in matches:
+            return None
+        _link_confirmed_publisher_company(next(link.brand for link in owners if link.brand_id == selected), companies)
+        return selected
     if len(owner_ids) > 1 or len(companies) > 1:
         return None
     owner = next(iter(owner_ids), None)
@@ -244,7 +282,10 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         if (owner and selected != owner) or (name and owner != selected and matches != {selected}):
             return None
     if owner:
-        return owner if not matches or owner in matches else None
+        if matches and owner not in matches:
+            return None
+        _link_confirmed_publisher_company(next(link.brand for link in owners if link.brand_id == owner), companies)
+        return owner
     if len(matches) > 1:
         return None
     known = selected or next(iter(matches), None)
@@ -283,14 +324,14 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
                 domain.count(".") == 1 and domain.partition(".")[0] == label
                 for domain in evidence["domains"]
             ))
-    if not known and name:
-        # Discovery keywords (including transliterations), Products and
-        # families locate plausible existing identities. They cannot certify
-        # the publisher of a new Brand.
-        if (BrandKeyword.objects.filter(pattern__iexact=name, is_regex=False).exists()
-                or Product.objects.filter(display_name__iexact=name).exists()
-                or ProductGroup.objects.filter(group_kind="family", name__iexact=name).exists()):
-            return None
+    # Search terms, Products and families locate plausible existing identities.
+    # They cannot certify the publisher of a new Brand.
+    if not known and name and (
+        BrandKeyword.objects.filter(pattern__iexact=name, is_regex=False).exists()
+        or Product.objects.filter(display_name__iexact=name).exists()
+        or ProductGroup.objects.filter(group_kind="family", name__iexact=name).exists()
+    ):
+        return None
     if not (account and attested and name and str(account.author_id or "").isdecimal()):
         if name and (finding.get("observed_name") or "").casefold() == name.casefold():
             return None

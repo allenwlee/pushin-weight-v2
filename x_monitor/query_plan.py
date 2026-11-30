@@ -473,6 +473,7 @@ def plan_calls(
     *,
     primary_keywords: dict[str, list[str]] | None = None,
     excluded_author_handles: tuple[str, ...] = (),
+    validate_query_lengths: bool = True,
 ) -> list[PlannedCall]:
     """Build the per-cycle call list.
 
@@ -508,13 +509,14 @@ def plan_calls(
             through.
 
     Returns:
-        [Call A, *x_query_specs]. Each call has already been
-        length-capped.
+        [Call A, *x_query_specs]. By default each base query is checked.
+        A scheduled runner may defer the check to dispatch, where each
+        fully rendered request is validated independently.
 
     Raises:
         TypeError: if x_monitor_list_id is not provided.
-        ValueError: if any emitted query exceeds 512 chars
-            (propagated from `assert_under_length_cap`), or if a
+        ValueError: if base validation is enabled and a query exceeds
+            the byte limit, or if a
             wide-net spec is missing `primary_keywords`.
     """
     if x_monitor_list_id is None:
@@ -546,7 +548,8 @@ def plan_calls(
     call_a_query = _build_query(
         call_a_spec, x_monitor_list_id=x_monitor_list_id
     ) + exclusion_suffix
-    assert_under_length_cap(call_a_query)
+    if validate_query_lengths:
+        assert_under_length_cap(call_a_query)
     result.append(
         PlannedCall(
             call_id="A",
@@ -564,7 +567,8 @@ def plan_calls(
             x_monitor_list_id=x_monitor_list_id,
             primary_keywords=primary_keywords,
         ) + exclusion_suffix
-        assert_under_length_cap(call_query)
+        if validate_query_lengths:
+            assert_under_length_cap(call_query)
         # Pick a placeholder brand_id for raw-file naming
         # (one raw file per call) — prefer an explicit `call_id` from
         # the spec, else the first brand in iteration order, else "*".

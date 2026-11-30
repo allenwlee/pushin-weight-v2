@@ -4,7 +4,7 @@
           <label for="ce-search">{% translate "Find product" %}</label><input id="ce-search" type="search" autocomplete="off" placeholder="{% translate 'Search products' %}">
           <label for="ce-product">{% translate "Product" %}</label><select id="ce-product"><option value="">{% translate "Choose a product" %}</option></select>
           <label for="ce-release">{% translate "Release date" %}</label><input id="ce-release" type="date">
-          <label for="ce-window">{% translate "Date window" %}</label><select id="ce-window"><option value="full">{% translate "14 days before to 28 days after release" %}</option><option value="post">{% translate "Release to 28 days after" %}</option></select>
+          <label for="ce-window">{% translate "Date window" %}</label><select id="ce-window">{% if chart_release_id %}<option value="full">{% translate "Full chart window" %}</option><option value="post">{% translate "From release onward" %}</option>{% else %}<option value="full">{% translate "14 days before to 28 days after release" %}</option><option value="post">{% translate "Release to 28 days after" %}</option>{% endif %}</select>
           {% if chart_release_id %}
           <label for="ce-scale">{% translate "Chart values" %}</label><select id="ce-scale"><option value="">{% translate "Change from reference (%)" %}</option></select>
           {% endif %}
@@ -12,7 +12,19 @@
           <button id="ce-refresh" type="button">{% translate "Update data" %}</button>
         </div>
         <p id="ce-status" role="status">{% translate "Loading chart…" %}</p>
-        <div id="ce-content" hidden><div class="ce-chart-layout"><div class="ce-chart-column">
+        <div id="ce-content" hidden>
+          {% if chart_release_id %}
+          <div id="ce-history-pages" hidden>
+            <button id="ce-history-older" type="button">{% translate "Earlier chart dates" %}</button>
+            <output id="ce-history-range"></output>
+            <button id="ce-history-newer" type="button">{% translate "Later chart dates" %}</button>
+          </div>
+          <p id="ce-pending-launch" hidden>{% translate "Launch date pending" %}</p>
+          <section id="ce-latest" hidden aria-labelledby="ce-latest-heading" data-captured="{% translate 'Captured' %}" data-source-date="{% translate 'Source date' %}">
+            <h3 id="ce-latest-heading">{% translate "Latest observations" %}</h3><ul id="ce-latest-values"></ul>
+          </section>
+          {% endif %}
+          <div class="ce-chart-layout"><div class="ce-chart-column">
           <div class="ce-reference"><strong id="ce-axis-label">{% translate "Change from reference (%)" %}</strong><span id="ce-reference"></span></div>
           <div class="ce-frame"><canvas id="ce-chart" role="img" aria-label="{% translate 'Product source metrics; missing dates are gaps' %}"></canvas></div>
           <div id="ce-legend" aria-label="{% translate 'Metric visibility' %}"></div>

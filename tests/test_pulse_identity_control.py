@@ -413,7 +413,8 @@ def test_regular_release_worker_services_due_chart_metrics_without_new_releases(
     from monitor.tasks import recover_due_product_releases
 
     calls = []
-    def collect(*, client, max_seconds):
+    def collect(*, client, max_seconds, confirm_identities):
+        assert confirm_identities is True
         calls.append(max_seconds)
         return {"status": "checked", "requests": 2}
     monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
@@ -434,3 +435,49 @@ def test_regular_release_worker_services_due_chart_metrics_without_new_releases(
     monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", stop_at_deadline)
     with pytest.raises(SoftTimeLimitExceeded):
         recover_due_product_releases()
+
+
+def test_release_worker_wakes_again_for_remaining_fresh_measurements(monkeypatch, settings):
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    wakes = []
+    remaining = [True, False]
+
+    def collect(*, client, max_seconds, confirm_identities):
+        return {"status": "checked", "requests": 1, "fresh_due_remaining": remaining.pop(0)}
+
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(product_release_acquisition, "dispatch_due_recovery", lambda: wakes.append(True))
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
+    assert recover_due_product_releases()["chart_metrics"]["fresh_due_remaining"]
+    assert not recover_due_product_releases()["chart_metrics"]["fresh_due_remaining"]
+    assert wakes == [True]
+
+
+def test_release_worker_schedules_transport_retry_at_recorded_time(monkeypatch, settings):
+    from datetime import UTC, datetime, timedelta
+
+    from django.utils import timezone
+
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    now = datetime(2026, 11, 30, 13, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    wakes = []
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(
+        release_chart_collection, "collect_due_release_metrics",
+        lambda **kwargs: {"requests": 1, "fresh_retry_at": (now + timedelta(seconds=30)).isoformat()},
+    )
+    monkeypatch.setattr(
+        product_release_acquisition, "dispatch_due_recovery",
+        lambda *, countdown=None: wakes.append(countdown),
+    )
+    assert recover_due_product_releases()["provider_calls"] == 1
+    assert wakes == [30]

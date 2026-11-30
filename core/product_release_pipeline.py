@@ -212,12 +212,14 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     from django.db.models import Exists, Func, OuterRef, Q, TextField, Value
     from django.db.models.functions import Length, Trim
 
+    from core.product_identity_locks import hf_offering_key
     from core.product_release_intake import _FUTURE, _NEGATED
     from core.release_publisher_recovery import PUBLISHER_IS_HERE
 
     name = (finding.get("observed_name") or "").strip()
     if not (post and post.created_at and product.brand_id and len(name) >= 3
-            and name.casefold() in {(product.display_name or "").casefold(), (product.repo_id or "").rsplit("/", 1)[-1].casefold()}):
+            and (name.casefold() == (product.display_name or "").casefold()
+                 or product.repo_id and hf_offering_key(name) == hf_offering_key(product.repo_id.rsplit("/", 1)[-1]))):
         return
     # A bare family name cannot pick a version or a variant.
     if any(value and value.casefold() not in name.casefold()
@@ -249,15 +251,19 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     # before applying the row budget. PostgreSQL spells a word boundary `\y`.
     excluded = (rf"{_FUTURE.pattern}|{_NEGATED.pattern}|[?？]|"
                 r"\b(?:now (?:available|live) on|integration with|price (?:cut|drop))\b")
-    assigned_elsewhere = models.EventDossierSource.objects.filter(
+    source_links = models.EventDossierSource.objects.filter(
         post_id=OuterRef("pk"), event_dossier__merged_into__isnull=True,
-    ).exclude(event_dossier=dossier)
+    )
+    # A multi-offering post can support the launch of one Product and an
+    # earlier-release reference for another. Retain the existing source link.
+    assigned_elsewhere = source_links.exclude(event_dossier=dossier)
+    assigned_here = source_links.filter(event_dossier=dossier)
     candidates = (candidates.alias(first_line=Func(Trim("text"), Value("\n"), Value(1),
                                                     function="SPLIT_PART", output_field=TextField()))
                   .alias(line_length=Length("first_line"))
                   .filter(first_line__iregex=statement, line_length__lte=512)
                   .exclude(first_line__iregex=excluded.replace(r"\b", r"\y"))
-                  .exclude(Exists(assigned_elsewhere)))
+                  .filter(Exists(assigned_here) | ~Exists(assigned_elsewhere)))
     for prior in candidates.only("tweet_id", "created_at", "text", "tweet_url")[:16]:
         line = prior.text.strip().splitlines()[0]
         observed = extract_milestones(line, published_at=prior.created_at)
@@ -650,7 +656,7 @@ def _copy_claim(claim, source_id):
 
 @transaction.atomic
 def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post=None,
-                   guard_target_review_id=None):
+                   guard_target_review_id=None, guard_consolidated_update_posts=None):
     # A shared advisory lock serializes merge-graph changes before row locks;
     # immutable evidence is copied by semantic identity, never moved or deleted.
     with connection.cursor() as cursor:
@@ -670,12 +676,20 @@ def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post
         if canonical_dossier(source.pk).pk == target.pk:
             return target
         raise ValueError("A dossier merge cannot be reassigned")
-    if guard_unreviewed_post is not None:
+    if guard_unreviewed_post is not None or guard_consolidated_update_posts is not None:
         latest = source.intake_decisions.order_by("-recorded_at", "-pk").first()
         if (target.current_review_id != guard_target_review_id
                 or source.current_review_id or source.reviews.exists()
-                or latest and latest.outcome in {"non_release", "scam"}
-                or source.sources.filter(post__isnull=False).exclude(post_id=guard_unreviewed_post).exists()):
+                or latest and latest.outcome in {"non_release", "scam"}):
+            raise ValueError("source dossier is not safe for automatic reconciliation")
+        post_sources = source.sources.filter(post_id__isnull=False)
+        if guard_consolidated_update_posts is not None:
+            post_ids = frozenset(post_sources.values_list("post_id", flat=True))
+            safe = (len(post_ids) > 1 and post_ids == guard_consolidated_update_posts
+                    and (latest is None or latest.outcome != "superseded"))
+        else:
+            safe = not post_sources.exclude(post_id=guard_unreviewed_post).exists()
+        if not safe:
             raise ValueError("source dossier is not safe for automatic reconciliation")
     if source.event_kind_reference_id != target.event_kind_reference_id:
         raise ValueError("A dossier merge must preserve event kind")

@@ -1552,3 +1552,27 @@ msgstr "資料の審査で確認済み"
 
 msgid "Chart values"
 msgstr "グラフの値"
+
+msgid "Launch date pending"
+msgstr "発売日未確定"
+
+msgid "Latest observations"
+msgstr "最新の観測値"
+
+msgid "Full chart window"
+msgstr "グラフの全期間"
+
+msgid "From release onward"
+msgstr "発売日以降"
+
+msgid "Earlier chart dates"
+msgstr "前の期間"
+
+msgid "Later chart dates"
+msgstr "次の期間"
+
+msgid "Captured"
+msgstr "取得時刻"
+
+msgid "Source date"
+msgstr "ソースの日付"

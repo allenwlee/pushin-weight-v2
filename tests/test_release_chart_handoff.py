@@ -267,3 +267,43 @@ def test_kimi_compatible_member_hashes_do_not_clear_conflicting_announcement_dat
     merge_dossiers(update, launch, actor="test", reason="Same product with conflicting announcements")
     with pytest.raises(ValueError, match="conflicting dates"):
         resolve_release(launch)
+
+
+@pytest.mark.parametrize("claim_prefix,disposition", [
+    ("pulse-finding-v1:", "rejected"),
+    ("pulse-assertion-v1:", "uncertain"),
+])
+def test_reviewed_release_uses_unadjudicated_updates_but_excludes_declined_activity(claim_prefix, disposition):
+    from core.models import EventDossierClaim
+    from core.product_release_pipeline import merge_dossiers
+    from core.release_chart_handoff import resolve_pulse_chart_release
+
+    launch_day = date(2026, 10, 23)
+    product, original, current_review, [launch] = confirmed(launch_day)
+    declined_source = _kimi_source("declined-update", product, update=True, subtype="availability_update")
+    merge_dossiers(declined_source, original.pk, actor="test reviewer", reason="same product")
+    declined = EventDossierClaim.objects.get(
+        event_dossier_source__event_dossier=original,
+        event_dossier_source__post__tweet_id="declined-update",
+        scope_key__startswith=claim_prefix,
+    )
+    review(original, launch, expected_current_review_id=current_review.pk, review_state="confirmed",
+           claims=[ClaimDecision(launch.pk, "accepted", "Original announcement"),
+                   ClaimDecision(declined.pk, disposition, "Unverified availability")],
+           product_release=ProductReleaseInput(
+               observed_name=product.display_name, product_key=product.product_key, disclosure_state="announced",
+           ))
+
+    before = resolve_pulse_chart_release(original.pk)
+    assert before.product_key == product.product_key
+    assert before.date == launch_day
+    assert before.update_date is None
+    assert before.intake_claim_id == launch.pk
+
+    supported = _kimi_source("supported-update", product, update=True, subtype="availability_update")
+    merge_dossiers(supported, original.pk, actor="test reviewer", reason="same product")
+    after = resolve_pulse_chart_release(original.pk)
+    assert after.date == launch_day
+    assert after.update_date == date(2026, 11, 4)
+    assert after.intake_at > before.intake_at
+    assert EventDossierClaim.objects.get(pk=after.intake_claim_id).event_dossier_source.post.tweet_id == "supported-update"

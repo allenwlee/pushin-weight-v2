@@ -13,6 +13,7 @@ from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from core import models
+from core.product_identity_locks import ProductNameBusy
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -452,6 +453,9 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                     progress.update(completed_at=requested, attempts=0, retry_at=None, error_code="")
             result["processed"] += 1
             result["candidates"] += candidate_count
+        except ProductNameBusy:
+            # Same as a busy publication row: keep the saved post due for the next drain.
+            result["busy"] += 1
         except Exception:
             logger.exception("Release detection failed for saved Post %s", post_id)
             result["failed"] += 1

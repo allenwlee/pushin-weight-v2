@@ -176,12 +176,20 @@ def hf_model_metadata(repo, budget, *, publisher_cited=False):
             if response.status_code != 200:
                 return None
             raw = budget.response_bytes(response)
+    return validated_hf_model_payload(repo, raw)
+
+
+def validated_hf_model_payload(repo, raw):
+    """Read a native public model identity from a bounded exact response body."""
     if len(raw) > 1024 * 1024:
         return None
     metadata = json.loads(raw)
     if not isinstance(metadata, dict):
         return None
-    created = parse_datetime(str(metadata.get("createdAt", "")))
+    try:
+        created = parse_datetime(str(metadata.get("createdAt", "")))
+    except ValueError:
+        return None
     if (
         str(metadata.get("id", "")).casefold() != repo.casefold()
         or not re.fullmatch("[0-9a-f]{24}", str(metadata.get("_id")))
@@ -307,7 +315,7 @@ def _model_mappings(product):
 
 
 @transaction.atomic
-def bind_hf_model(product, payload, evidence_url, *, cited_repo=None):
+def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_existing_ownership=False):
     raw, metadata, created = payload
     repo = metadata["id"]
     namespace = repo.split("/")[0]
@@ -315,7 +323,9 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None):
         pk=product.pk, brand_id=product.brand_id
     )
     if (
-        product.product_type_code not in {"model-other", "model-llm"}
+        (not product.brand_id and (not product.repo_id or not product.publisher_account_id))
+        or product.hf_type not in {"", "model"}
+        or product.product_type_code not in {"model-other", "model-llm"}
         or product.repo_id
         and product.repo_id.casefold() != repo.casefold()
         or product.created_at
@@ -331,21 +341,39 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None):
         .exists()
     ):
         return False
-    existing = _model_mappings(product).filter(external_identifier__iexact=repo).first()
+    mappings = models.SourceSubjectMapping.objects.filter(
+        purpose="catalog", source_id="hf", source_subject_kind="repository",
+        identifier_scope__code="model", normalized_identifier=repo.casefold(),
+    )
+    if mappings.exclude(subject__product=product).exists():
+        return False
+    existing = mappings.select_related("publisher_account").first()
     if existing and (
-        not existing.publisher_account_id
+        not dedicated_product_mapping(existing)
+        or not existing.publisher_account_id
+        or existing.publisher_account.data_source_id != "hf"
         or existing.publisher_account.normalized_identifier != namespace.casefold()
     ):
         return False
-    account = bind_hf_publisher(product.brand_id, namespace, evidence_url)
-    if account is None:
-        return False
+    if require_existing_ownership or not product.brand_id:
+        if product.brand_id:
+            models.Brand.objects.select_for_update().get(pk=product.brand_id)
+        account = models.Account.objects.select_for_update().filter(
+            data_source_id="hf", normalized_identifier=namespace.casefold(),
+        ).first()
+        if account is None or not qualified_catalog_ownership(account, product=product):
+            return False
+    if product.brand_id:
+        account = bind_hf_publisher(product.brand_id, namespace, evidence_url)
+        if account is None:
+            return False
     url = "https://huggingface.co/" + repo
     endpoint = "https://huggingface.co/api/models/" + repo
     product.repo_id = metadata["id"]
     product.publisher_account = account
     product.created_at = created
-    product.save(update_fields=["repo_id", "publisher_account", "created_at"])
+    product.hf_type = "model"
+    product.save(update_fields=["repo_id", "publisher_account", "created_at", "hf_type"])
     aliases = [cited_repo] if cited_repo and cited_repo.casefold() != repo.casefold() else []
     if existing and (not aliases or cited_repo in existing.identifier_metadata.get("aliases", [])):
         return True
@@ -373,6 +401,28 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None):
         },
     )
     return True
+
+
+def bind_captured_hf_identity(product):
+    """Complete the catalog mapping when P2 identifies a previously captured native Product."""
+    from core.product_release_acquisition import hf_exact_observation_documents
+
+    repo = product.repo_id
+    if not repo or _model_mappings(product).exists():
+        return False
+    capture = models.CollectionObservation.objects.filter(
+        product=product, source_identifier__iexact=repo, run__status="success",
+        projection_kind__in=("hf-release-exact-v1", "hf-release-parent-v1"),
+    ).order_by("-observed_at", "-pk").first()
+    if capture is None:
+        return False
+    # Reuse the archive only after the receipt, target, HTTP status and checksum agree.
+    hf_exact_observation_documents(capture)
+    archive = capture.inputs.select_related("input_request__archive").get().input_request.archive
+    payload = validated_hf_model_payload(repo, bytes(archive.body))
+    if payload is None or str(payload[1].get("author", "")).casefold() != repo.split("/")[0].casefold():
+        return False
+    return bind_hf_model(product, payload, "https://huggingface.co/" + repo, require_existing_ownership=True)
 
 
 def reported_product_repo(release, product, source):

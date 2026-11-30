@@ -18,6 +18,7 @@ from core.official_company_offerings import TYPES
 
 SCHEMA = "pulse-release-findings-v1"
 CATEGORIES = frozenset(TYPES)
+MODEL_CATEGORIES = ("model-llm", "model-other")
 NOVELTIES = frozenset({"new_release", "availability_update", "historical_release", "unresolved"})
 # Verification/ownership claims belong to the independently evidenced resolver.
 CLAIM_KINDS = frozenset({
@@ -33,8 +34,24 @@ _TEMPORAL_FIELDS = {
 }
 
 
+def model_guide_only(finding):
+    """Check whether every selected model assertion describes its guide."""
+    name = finding.get("observed_name")
+    assertions = finding["assertions"]
+    if not name or not assertions or finding.get("category") not in {"model-llm", "model-other"}:
+        return False
+    guide = re.compile(
+        rf"(?:(?:the|our)\s+)?(?:official\s+)?{re.escape(name)}\s+(?:user\s+)?guide\s+"
+        r"(?:is\s+(?:now\s+)?(?:live|available|out)|(?:went|goes)\s+live)[.!]?",
+        re.IGNORECASE,
+    )
+    return all(guide.fullmatch(assertion["source_excerpt"].strip()) for assertion in assertions)
+
+
 def discussion_only_reason(finding):
-    """Recognize explicit ranking-only or training-base assertions for the named offering."""
+    """Recognize assertions that discuss a model without offering it."""
+    if model_guide_only(finding):
+        return "The source announces a guide about the model."
     name = finding.get("observed_name")
     excerpts = {a["source_excerpt"].strip() for a in finding["assertions"]}
     if not name or not excerpts:

@@ -1,6 +1,7 @@
 """Connect a qualified Pulse release to existing reviewed product measurement jobs."""
 
 import logging
+from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
 from itertools import groupby, zip_longest
 
@@ -35,14 +36,22 @@ from core.models import (
     EventDossier,
     EventDossierClaim,
     EventDossierClaimCollectionJob,
+    MetricValue,
     Product,
     SourceSubjectMapping,
 )
-from core.release_chart_handoff import lock_qualified_release, resolve_release
+from core.product_release_findings import MODEL_CATEGORIES
+from core.release_chart_handoff import (
+    lock_pulse_chart_release,
+    resolve_catalog_release,
+    resolve_pulse_chart_release,
+    resolve_release,
+)
 
 # GitHub statistics are already collected through catalog/release observations and
 # their dedicated projection worker. They are not a direct numeric HTTP adapter.
 DIRECT_SOURCES = ("hf", "openrouter", "opencode", "arena")
+FRESH_READING_WINDOW = timedelta(minutes=15)
 # One cold release can need X, the publisher article, model identity and a measurement.
 RELEASE_REQUEST_LIMIT = 4
 CATALOG_REQUEST_LIMIT = 8
@@ -181,6 +190,34 @@ def _catalog_recipe(mapping, *, coordinate=None):
     }
 
 
+def matches_non_hf_release_recipe(subject, row, config, spec):
+    """Admit a single exact release adapter without expanding the benchmark cohort."""
+    source = row["source"]
+    if source == "hf" or source not in DIRECT_SOURCES or len(spec["mappings"]) != 1 or set(config) != {source}:
+        return False
+    marker = row.get("identifier_metadata", {}).get("release_catalog")
+    if not isinstance(marker, dict):
+        return False
+    catalog = SourceSubjectMapping.objects.filter(
+        purpose="catalog", source_id=source, subject=subject,
+        source_subject_kind="model",
+        identifier_scope__code=RELEASE_IDENTIFIER_SCOPES[source],
+        normalized_identifier=row["external_identifier"],
+        mapping_hash=marker.get("mapping_hash"),
+    ).select_related("publisher_account", "identifier_scope").first()
+    if catalog is None:
+        return False
+    coordinates = catalog.identifier_metadata.get("release_endpoint_coordinates") or [None]
+    if len(coordinates) != 1:
+        return False
+    recipe = _catalog_recipe(catalog, coordinate=coordinates[0])
+    return (
+        all(row.get(key) == value for key, value in recipe["mapping"].items())
+        and all(config[source].get(key) == value for key, value in recipe["configuration"].items())
+        and spec.get("methodology") == recipe["methodology"]
+    )
+
+
 def _release_page(now, *, discovery_enabled=False):
     """Rotate through dated Products. Discovery also accepts an empty crosswalk."""
     from core.chart_engine import single_brand_dates
@@ -297,7 +334,14 @@ def _metric_mappings(release):
         metric.extend(group.get("metric", []))
         catalog.extend(group.get("catalog", []))
     catalog = [m for m in catalog if m.identifier_scope_code == RELEASE_IDENTIFIER_SCOPES.get(m.source_id)]
-    existing_sources = {m.source_id for m in metric}
+    # An HF statistics contract replays retained captures. It cannot read the
+    # current model counter when the last saved capture predates this intake.
+    existing_sources = {
+        m.source_id for m in metric
+        if m.source_id != "hf" or m.contract.source_configuration["hf"].get(
+            "eligibility_policy"
+        ) != SOURCE_STATISTICS_POLICY
+    }
     for m in catalog:
         if m.source_id in existing_sources:
             continue
@@ -378,49 +422,116 @@ def _source_job(mapping, now):
     return take_metric_authority(job.pk)
 
 
-def release_metric_job_is_current(job, now, *, require_unread=False):
-    """The hourly dispatcher may also see this job; honor corrected dossiers and ownership."""
+def _eligible_metric_product(mapping):
+    product = mapping.subject.product
+    return (
+        product is not None
+        and not product.private
+        and not product.disabled
+        and product.product_type_code in MODEL_CATEGORIES
+    )
+
+
+def _release_metric_scope(job, now):
+    """Pin the job to the current public offering and its supported evidence."""
     from core.chart_engine import single_brand_dates
 
-    mappings = list(
-        job.contract.mappings.filter(
-            purpose="metric",
-            source=job.source,
-        ).select_related("contract", "subject", "identifier_scope")[:2]
-    )
-    if len(mappings) != 1 or not release_metric_mapping_is_current(mappings[0]):
-        return False
-    if require_unread:
-        from core.collection_identity import release_metric_catalog_state
-        from core.models import MetricValue
-
-        mapping = mappings[0]
-        if not release_metric_catalog_state(mapping) or MetricValue.objects.filter(
-            observation__mapping__source_id=job.source_id,
-            observation__mapping__subject_id=mapping.subject_id,
-        ).exists():
-            return False
-    product_key = mappings[0].subject.product_id
-    dates = single_brand_dates(now.astimezone(UTC).date())
+    mappings = list(job.contract.mappings.filter(
+        purpose="metric", source=job.source,
+    ).select_related("contract", "subject__product__product_type", "identifier_scope")[:2])
+    if len(mappings) != 1:
+        return None, ()
+    mapping = mappings[0]
+    if not _eligible_metric_product(mapping) or not release_metric_mapping_is_current(mapping):
+        return None, ()
     today = now.astimezone(UTC).date()
-    oldest, newest = today - (dates[1] - today), today + (today - dates[0])
+    start, end = single_brand_dates(today)
+    oldest, newest = today - (end - today), today + (today - start)
     linked = job.dossier_claim_links.filter(
         Q(claim__effective_date__range=(oldest, newest))
-        | Q(
-            claim__effective_at__gte=datetime.combine(oldest, time.min, UTC),
-            claim__effective_at__lt=datetime.combine(
-                newest + timedelta(days=1), time.min, UTC
-            ),
-        )
-    ).values_list("claim_id", "claim__event_dossier_source__event_dossier_id")
-    for claim_id, event_id in linked.order_by("-created_at")[:100]:
-        try:
-            release = resolve_release(event_id, cutoff=now)
-        except ValueError:
-            continue
-        if release.product_key == product_key and release.claim_id == claim_id:
-            return True
-    return False
+        | Q(claim__effective_at__gte=datetime.combine(oldest, time.min, UTC),
+            claim__effective_at__lt=datetime.combine(newest + timedelta(days=1), time.min, UTC))
+        | Q(claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now))
+    ).order_by("-created_at").values_list("claim_id", "claim__event_dossier_source__event_dossier_id")[:100]
+    by_event = {}
+    releases = []
+    for claim_id, event_id in linked:
+        if event_id not in by_event:
+            try:
+                by_event[event_id] = resolve_pulse_chart_release(event_id, cutoff=now)
+            except ValueError:
+                by_event[event_id] = None
+        release = by_event[event_id]
+        if (release and release.product_key == mapping.subject.product_id
+                and claim_id in (release.claim_id, release.intake_claim_id)
+                and release not in releases):
+            releases.append(release)
+    return mapping, releases
+
+
+def _in_launch_window(release, now):
+    from core.chart_engine import single_brand_dates
+
+    if release.date is None:
+        return False
+    start, end = single_brand_dates(release.date)
+    return start <= now.date() <= end
+
+
+def release_metric_dispatch_state(job, now, *, early_candidate, allow_fresh):
+    """Resolve once for this decision. The claim fence revalidates independently."""
+    mapping, releases = _release_metric_scope(job, now)
+    active = any(_in_launch_window(release, now) for release in releases)
+    fresh_slot = _fresh_release_metric_slot(job, now, mapping, releases) if allow_fresh else None
+    if early_candidate and active:
+        from core.collection_identity import release_metric_catalog_state
+
+        first = bool(release_metric_catalog_state(mapping)) and not MetricValue.objects.filter(
+            observation__mapping__source_id=job.source_id,
+            observation__mapping__subject_id=mapping.subject_id,
+        ).exists()
+        return active, first, fresh_slot
+    return active, False, fresh_slot
+
+
+def _fresh_intake(release, now):
+    return release.intake_at is not None and now - FRESH_READING_WINDOW <= release.intake_at <= now
+
+
+def _fresh_mapping_supported(mapping):
+    return mapping.source_id == "hf" or (
+        mapping.source_id in DIRECT_SOURCES
+        and mapping.source_subject_kind == "model"
+        and dedicated_product_mapping(mapping)
+    )
+
+
+def _fresh_release_metric_slot(job, now, mapping, releases):
+    """A real post intake opens one immediate slot for an exact model reading."""
+    if job.source_id not in DIRECT_SOURCES or job.operation != "collect_metrics":
+        return None
+    intake = max((r.intake_at for r in releases if _fresh_intake(r, now)), default=None)
+    if intake is None or not _fresh_mapping_supported(mapping):
+        return None
+    if job.source_id == "hf" and MetricValue.objects.filter(
+        observation__mapping__subject_id=mapping.subject_id,
+        observation__mapping__source_id="hf",
+        observation__mapping__normalized_identifier=mapping.normalized_identifier,
+        observation__observed_at__range=(intake, now),
+        source_metric__metric_key="downloads",
+    ).exists():
+        return None
+    # A successful request that carries no usable metric is a measured miss.
+    # The same intake must not dispatch indefinitely while the provider has no value.
+    if job.runs.filter(scheduled_slot_at=intake, status="success").exists():
+        return None
+    # Periodic direct collection may already have checked this endpoint after
+    # intake. OpenCode checks retain references when its published values are unchanged.
+    if job.source_id != "hf" and job.runs.filter(
+        direct_ingestion=True, observed_at__range=(intake, now), status="success",
+    ).exists():
+        return None
+    return intake
 
 
 def collect_due_release_metrics(
@@ -486,10 +597,11 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
         scope_key__startswith="pulse-novelty-v1:",
         assertion_text__in=("new_release", "historical_release", "availability_update"),
         event_dossier_source__event_dossier__merged_into__isnull=True,
-        event_dossier_source__event_dossier__current_review__isnull=True,
     )
     if not include_confirmed:
-        pending = pending.filter(~Exists(proof))
+        pending = pending.filter(
+            ~Exists(proof), event_dossier_source__event_dossier__current_review__isnull=True,
+        )
     pending = pending.order_by().values(dossier_key).annotate(latest=Max("recorded_at"))
     # Reserve space for new launches and rotate through overflow from prior cycles.
     fresh = list(pending.filter(latest__gte=now - timedelta(minutes=30))
@@ -508,10 +620,10 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
             event_kind_reference__code="product_release",
             current_review__review_state="confirmed",
             current_review__recorded_at__range=(now - timedelta(days=1), now),
-            current_review__product_release__product__brand__is_sentinel=False,
-            current_review__product_release__product__product_type__code__in=("model-llm", "model-other"),
+            current_review__product_release__product__product_type__code__in=MODEL_CATEGORIES,
         )
         .exclude(current_review__product_release__disclosure_state="unannounced")
+        .exclude(current_review__product_release__product__brand__is_sentinel=True)
         .exclude(current_review__product_release__product__private=True)
         .exclude(current_review__product_release__product__disabled=True)
         .order_by("-current_review__recorded_at", "pk")
@@ -525,7 +637,10 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
 
 def _discover_public_catalogs(release, budget, result, now):
     from core.product_availability_identity import record_saved_weights_availability
-    from core.release_catalog_discovery import confirm_saved_openrouter_ranking, discover_release_catalogs
+    from core.release_catalog_discovery import (
+        confirm_saved_openrouter_ranking,
+        discover_release_catalogs,
+    )
     from core.release_github_identity import discover_github_release
     from core.release_provider_identity import discover_reported_hf_model
 
@@ -556,13 +671,32 @@ def _discover_public_catalogs(release, budget, result, now):
         counts[state] = counts.get(state, 0) + 1
 
 
+@contextmanager
+def _discovery_budget(budget, reserve):
+    """Keep one request and clock time for a ready metric in this same invocation."""
+    if not reserve:
+        yield budget
+        return
+    deadline = budget.deadline
+    remaining = budget.remaining
+    if remaining <= 1 or deadline - budget.clock() <= reserve:
+        yield None
+        return
+    budget.deadline -= reserve
+    budget.remaining -= 1
+    try:
+        yield budget
+    finally:
+        budget.deadline = deadline
+        budget.remaining += 1
+
+
 def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints, *, live, measure=True, catalog_budget=None):
     from core.benchmark_attribution import UseNotPermitted, enforce_source_collection
-    from core.chart_engine import single_brand_dates
 
     if dossier_ids is None:
         with bounded_planning(budget):
-            dossier_ids = _recent_publisher_findings(now, include_confirmed=catalog_budget is not None)
+            dossier_ids = _recent_publisher_findings(now, include_confirmed=catalog_budget is not None or measure)
             if measure:
                 dossier_ids += _release_page(now, discovery_enabled=True)
     else:
@@ -574,6 +708,8 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
 
     histories = []
     job_ids = set()
+    fresh_jobs = False
+    reserve = min(3, max(1, (budget.deadline - budget.clock()) / 2)) if measure else 0
     for identifier in dict.fromkeys(dossier_ids):
         if budget.deadline - budget.clock() < 1:
             break
@@ -587,19 +723,19 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
         evidence_cutoff = now
         recovered = False
         try:
-            recovered = recover_release_publisher(dossier, client=budget.client, now=now, budget=budget)
+            with _discovery_budget(budget, reserve) as discovery:
+                if discovery is not None:
+                    recovered = recover_release_publisher(dossier, client=budget.client, now=now, budget=discovery)
             if recovered and live:
                 evidence_cutoff = timezone.now()
         except (ValueError, httpx.HTTPError) as exc:
             logging.getLogger(__name__).warning("Publisher recovery pending for %s: %s", identifier, type(exc).__name__)
         try:
             with bounded_planning(budget):
-                release = resolve_release(identifier, cutoff=evidence_cutoff)
+                release = resolve_pulse_chart_release(identifier, cutoff=evidence_cutoff)
         except ValueError:
             # Catalog identity can be confirmed before its launch date is known.
             if catalog_budget is not None:
-                from core.release_chart_handoff import resolve_catalog_release
-
                 try:
                     with bounded_planning(budget):
                         identity = resolve_catalog_release(identifier, cutoff=evidence_cutoff)
@@ -608,30 +744,42 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
                 _discover_public_catalogs(identity, catalog_budget, result, now)
             continue
         if not Product.objects.filter(product_key=release.product_key,
-                                      product_type__code__in=("model-llm", "model-other")).exists():
+                                      product_type__code__in=MODEL_CATEGORIES).exists():
             continue
-        start, end = single_brand_dates(release.date)
-        active = start <= now.date() <= end
-        if start > now.date():
-            continue
-        result["qualified"] += 1
+        active = _in_launch_window(release, now)
+        fresh = live and _fresh_intake(release, now)
+        result["qualified"] += active or fresh
+        # Discovery and historical collectors keep their stricter milestone and publisher pins.
+        try:
+            strict = resolve_release(identifier, cutoff=evidence_cutoff)
+        except ValueError:
+            strict = None
         if discover_saved_endpoints is not None:
             # This operation only reads retained identity evidence. Metric HTTP
             # requests remain under the worker's shared invocation budget.
             with bounded_planning(budget):
                 discover_saved_endpoints(release, now)
-        elif not recovered:
+        elif not recovered and strict is not None:
             try:
-                discover_verified_hf_model(release, budget=budget)
+                with _discovery_budget(budget, reserve) as discovery:
+                    if discovery is not None:
+                        discover_verified_hf_model(strict, budget=discovery)
             except (ValueError, httpx.HTTPError) as exc:
                 logging.getLogger(__name__).warning("HF mapping pending for %s: %s", identifier, type(exc).__name__)
         if catalog_budget is not None:
-            _discover_public_catalogs(release, catalog_budget, result, now)
+            identity = strict
+            if identity is None:
+                try:
+                    identity = resolve_catalog_release(identifier, cutoff=evidence_cutoff)
+                except ValueError:
+                    pass
+            if identity is not None:
+                _discover_public_catalogs(identity, catalog_budget, result, now)
         if not measure:
             continue
         with bounded_planning(budget):
             try:
-                lock_qualified_release(
+                lock_pulse_chart_release(
                     release.dossier_id, fingerprint=release.fingerprint
                 )
             except ValueError:
@@ -643,26 +791,27 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
                     enforce_source_collection(mapping.contract, mapping.source_id)
                 except UseNotPermitted:
                     continue
-                if mapping.source_id in HISTORY_SOURCES and (
+                if strict is not None and mapping.source_id in HISTORY_SOURCES and (
                     not active or mapping.source_id != "opencode"
                 ):
-                    histories.append((release, mapping))
-                if not active:
+                    histories.append((strict, mapping))
+                fresh_mapping = fresh and _fresh_mapping_supported(mapping)
+                if not active and not fresh_mapping:
                     continue
                 job = _source_job(mapping, now)
                 if job is None:
                     continue
-                EventDossierClaimCollectionJob.objects.get_or_create(
-                    claim_id=release.claim_id, job=job
-                )
+                claim_id = release.claim_id if active else release.intake_claim_id
+                EventDossierClaimCollectionJob.objects.get_or_create(claim_id=claim_id, job=job)
                 job_ids.add(job.pk)
+                fresh_jobs |= fresh_mapping
     if not measure:
         result["status"] = "identity_only"
         return
     result["linked_jobs"] = len(job_ids)
     # Alternate priority when both lanes have due work; a continuously busy
     # live stream must not keep closed release windows waiting indefinitely.
-    history_first = int(now.timestamp()) // 900 % 2 == 0
+    history_first = not fresh_jobs and int(now.timestamp()) // 900 % 2 == 0
 
     def advance_history():
         for release, mapping in histories:
@@ -688,10 +837,24 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
         # Live recovery can establish the launch after selection began. The dispatcher's
         # independent release check must see that evidence. Historical checks keep their cutoff.
         rows = dispatch_due(
-            job_ids=job_ids, execute=True, budget=budget, limit=1,
-            now=timezone.now() if live else now, allow_initial_release=live,
+            job_ids=job_ids, execute=True, budget=budget,
+            limit=RELEASE_REQUEST_LIMIT if fresh_jobs else 1,
+            now=timezone.now() if live else now, allow_initial_release=live, require_pulse_scope=True,
         )
         result["applied"] = sum(row["applied"] for row in rows)
+        retry_at = min((row["fresh_retry_at"] for row in rows if row.get("fresh_retry_at")), default=None)
+        if retry_at is not None:
+            result["fresh_retry_at"] = retry_at
+        if live and any(row.get("initial_release_reading") and row.get("status") == "success" for row in rows):
+            # A new wake gets the same fixed budget. Only real progress can
+            # sponsor another wake, including when this one used its deadline.
+            result["fresh_due_remaining"] = any(
+                row.get("initial_release_reading") and row["reason"] == "invocation_budget_exhausted"
+                for row in rows
+            ) or (
+                len(job_ids) > len(rows)
+                and all(row.get("initial_release_reading") for row in rows)
+            )
     if not history_first and not result["applied"]:
         advance_history()
     result["status"] = "checked"

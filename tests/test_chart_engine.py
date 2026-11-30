@@ -1196,8 +1196,9 @@ def test_public_release_refresh_reads_import_and_separates_mapped_and_legacy_boa
         )
         == 2
     )
-    assert read() == empty
-    lines = read(refresh="1")
+    lines = read()
+    assert lines != empty
+    assert read(refresh="1") == lines
     ranks = {
         r["arena_scope"]["config"]: r
         for r in lines

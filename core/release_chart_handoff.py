@@ -20,6 +20,7 @@ from core.models import (
     EventDossier,
     EventDossierClaim,
     EventDossierReviewClaim,
+    Post,
     ProductReleaseDetail,
 )
 from core.product_release_dossiers import _read_pulse_packet
@@ -38,8 +39,8 @@ class CatalogRelease:
 class QualifiedRelease:
     dossier_id: UUID
     product_key: UUID
-    brand_id: str
-    date: date
+    brand_id: str | None
+    date: date | None
     precision: str
     effective_at: datetime | None
     source: str
@@ -47,10 +48,21 @@ class QualifiedRelease:
     review_id: UUID | None
     issuer_company_id: str | None
     fingerprint: str
-    milestone_kind: str
+    milestone_kind: str | None
+    update_date: date | None = None
+    intake_at: datetime | None = None
+    intake_claim_id: UUID | None = None
 
 
 _DATE_KINDS = ("source_stated_release", "announcement", "release_report")
+_PULSE_ACTIVITY_PREFIXES = (
+    "pulse-finding-v1:", "pulse-novelty-v1:", "pulse-event-member-v1:", "pulse-self-identity-v1:",
+    "pulse-assertion-v1:", "pulse-weights-update-v1:", "pulse-category-v1:",
+)
+
+
+class ReleaseDayUnavailable(ValueError):
+    """Exact Product evidence is present while the release day is unresolved."""
 
 
 def _bounded(rows, limit=256):
@@ -77,16 +89,16 @@ def _dated_claim(rows, cutoff):
             continue
         instants = {r.effective_at for r in relevant if r.effective_at is not None}
         if len({_day(r) for r in relevant}) != 1 or len(instants) > 1:
-            raise ValueError("Release evidence has conflicting dates")
+            raise ReleaseDayUnavailable("Release evidence has conflicting dates")
         chosen = min(
             relevant, key=lambda r: (r.effective_at is None, r.recorded_at, str(r.pk))
         )
         if _day(chosen) > cutoff.astimezone(UTC).date() or (
             chosen.effective_at and chosen.effective_at > cutoff
         ):
-            raise ValueError("Release milestone is after the requested cutoff")
+            raise ReleaseDayUnavailable("Release milestone is after the requested cutoff")
         return chosen
-    raise ValueError("Release has no qualified day or instant")
+    raise ReleaseDayUnavailable("Release has no qualified day or instant")
 
 
 def _finding_evidence(claims, cutoff):
@@ -170,16 +182,41 @@ def _assertion_claims(finding, siblings, anchor):
         yield row
 
 
-def _compatible_p2_memberships(product, hashes, observed_names):
+def _compatible_p2_memberships(product, memberships, claims):
+    hashes = {membership_hash for _, membership_hash in memberships}
     if len(hashes) == 1:
         return True
+    observed_names = {anchor.assertion_text.casefold() for anchor, _ in memberships}
+    if len(observed_names) != 1:
+        return False
 
-    from core.product_identity import _event_identity_hash
+    from core.product_identity import (
+        _EVENT_COMPATIBILITY_REVISION,
+        _event_compatibility_scope,
+        _event_identity_hash,
+        _event_membership_binding,
+    )
+    from core.product_identity_locks import hf_offering_key
 
-    # The public reader cannot open archives. Prove the second stored hash
-    # against the exact projected name and the original membership hash format.
-    name = (product.display_name or "").casefold()
-    if len(hashes) != 2 or not name or len(name) > 256 or observed_names != {name}:
+    scope = _event_compatibility_scope(product, [
+        _event_membership_binding(anchor, membership_hash) for anchor, membership_hash in memberships
+    ])
+    anchors = {(anchor.event_dossier_source_id, anchor.source_archive_id) for anchor, _ in memberships}
+    if any(row.scope_key == scope and row.extraction_version == _EVENT_COMPATIBILITY_REVISION
+           and row.claim_kind_reference.code == "release_context" and row.reported_product_id == product.pk
+           and (row.event_dossier_source_id, row.source_archive_id) in anchors for row in claims):
+        return True
+
+    # Earlier dossiers can show a version supported by the common projected
+    # name, which may use spaces in place of native Hub repository separators.
+    if len(hashes) != 2:
+        return False
+    name = next(iter(observed_names))
+    if not name or len(name) > 256:
+        return False
+    if name != (product.display_name or "").casefold() and (
+        not product.repo_id or hf_offering_key(name) != hf_offering_key(product.repo_id.rsplit("/", 1)[-1])
+    ):
         return False
     omitted = _event_identity_hash(product, {})
     if omitted not in hashes:
@@ -192,55 +229,106 @@ def _compatible_p2_memberships(product, hashes, observed_names):
     )
 
 
-def _p2_evidence(claims, cutoff):
+def _p2_member(anchor, siblings, finding):
+    key = anchor.scope_key.removeprefix("pulse-finding-v1:")
+    prefix = f"pulse-event-member-v1:{key}:"
+    members = [
+        row for row in siblings if row.scope_key.startswith(prefix)
+        and row.extraction_version == "pulse-event-identity-v1" and row.reported_product_id
+    ]
+    identities = {
+        row.reported_product_id for row in siblings
+        if row.scope_key == f"pulse-self-identity-v1:{key}"
+        and row.extraction_version == "pulse-product-identity-v1"
+    }
+    if not members and not identities:
+        return None, None
+    if len(members) != 1 or identities != {members[0].reported_product_id}:
+        raise ValueError("Exact P2 release identity is pending or conflicting")
+    member = members[0]
+    suffix = member.scope_key.removeprefix(prefix)
+    product = member.reported_product
+    # Older P2 rows could match a model on publisher and title even when the
+    # same selected packet reported a different offering. Keep other sources usable.
+    categories = [
+        row.assertion_text for row in siblings if row.scope_key == f"pulse-category-v1:{key}"
+        and row.extraction_version == anchor.extraction_version and row.claim_kind_reference.code == "release_context"
+    ]
+    if categories:
+        from core.product_identity import release_category_supports_product
+
+        if len(categories) != 1 or not release_category_supports_product(
+            product, None if categories[0] == "unknown" else categories[0],
+            post_id=anchor.event_dossier_source.post_id, name=anchor.assertion_text,
+        ):
+            return None, None
+    if not re.fullmatch(r"[0-9a-f]{64}", suffix) or anchor.reported_brand_id not in (None, product.brand_id):
+        raise ValueError("Product version or owner conflicts with qualified release")
+    if finding is not None:
+        from core.product_identity import _event_identity_hash
+
+        if _event_identity_hash(product, finding) != suffix:
+            raise ValueError("Product version conflicts with release archive")
+    return member, suffix
+
+
+def _selected_assertions(anchor, siblings, finding):
+    if finding is not None:
+        yield from _assertion_claims(finding, siblings, anchor)
+        return
+    # Match projections to the same source, archive, finding key and producer revision.
+    key = anchor.scope_key.removeprefix("pulse-finding-v1:")
+    prefix = f"pulse-assertion-v1:{key}:"
+    yield from (
+        row for row in siblings if row.extraction_version == anchor.extraction_version
+        and row.scope_key.startswith(prefix)
+        and re.fullmatch(r"[0-9a-f]{64}", row.scope_key.removeprefix(prefix))
+    )
+
+
+def _update_claims(anchor, siblings, finding, product):
+    yield from (
+        row for row in _selected_assertions(anchor, siblings, finding)
+        if row.claim_kind_reference.code == "availability"
+    )
+    key = anchor.scope_key.removeprefix("pulse-finding-v1:")
+    yield from (
+        row for row in siblings
+        if row.extraction_version == "pulse-weights-update-v1"
+        and row.scope_key == f"pulse-weights-update-v1:{key}"
+        and row.claim_kind_reference.code == "availability"
+        and row.reported_product_id == product.pk
+        and row.reported_brand_id == product.brand_id
+    )
+
+
+def _p2_evidence(claims, cutoff, *, activity=None):
     """Read exact Product and version membership written by P2 for each declared release."""
-    membership_hashes = set()
-    observed_names = set()
+    memberships = []
     identity_hashes = []
     milestones = []
     product = None
     for anchor, siblings, subtype, finding in _finding_evidence(claims, cutoff):
         if subtype not in {"new_release", "historical_release", "availability_update"}:
             continue
-        key = anchor.scope_key.removeprefix("pulse-finding-v1:")
-        prefix = f"pulse-event-member-v1:{key}:"
-        members = [row for row in siblings if row.scope_key.startswith(prefix)
-                   and row.extraction_version == "pulse-event-identity-v1" and row.reported_product_id]
-        identities = {row.reported_product_id for row in siblings if row.scope_key == f"pulse-self-identity-v1:{key}"
-                      and row.extraction_version == "pulse-product-identity-v1"}
-        if not members and not identities:
+        member, suffix = _p2_member(anchor, siblings, finding)
+        if member is None:
             continue
-        if len(members) != 1 or identities != {members[0].reported_product_id}:
-            raise ValueError("Exact P2 release identity is pending or conflicting")
-        member = members[0]
-        suffix = member.scope_key.removeprefix(prefix)
         if product is not None and product.pk != member.reported_product_id:
             raise ValueError("Release has no unique qualified P2 product and milestone")
         product = member.reported_product
-        if not re.fullmatch(r"[0-9a-f]{64}", suffix) or anchor.reported_brand_id not in (None, product.brand_id):
-            raise ValueError("Product version or owner conflicts with qualified release")
-        membership_hashes.add(suffix)
-        observed_names.add(anchor.assertion_text.casefold())
+        memberships.append((anchor, suffix))
         identity_hashes.append(member.claim_hash)
-        if finding is not None:
-            from core.product_identity import _event_identity_hash
-
-            if _event_identity_hash(product, finding) != suffix:
-                raise ValueError("Product version conflicts with release archive")
+        if activity is not None:
+            activity.append((anchor, subtype))
         if subtype == "availability_update":
-            continue
-        if finding is not None:
-            milestones.extend(_assertion_claims(finding, siblings, anchor))
+            if activity is not None:
+                activity.extend((row, subtype) for row in _update_claims(anchor, siblings, finding, product))
         else:
-            # Both projections and assertions were written from the same validated
-            # source packet. Match source, archive, finding key and producer revision.
-            assertion_prefix = f"pulse-assertion-v1:{key}:"
-            milestones.extend(row for row in siblings if row.extraction_version == anchor.extraction_version
-                              and row.scope_key.startswith(assertion_prefix)
-                              and re.fullmatch(r"[0-9a-f]{64}", row.scope_key.removeprefix(assertion_prefix)))
+            milestones.extend(_selected_assertions(anchor, siblings, finding))
     if product is None:
         return None, [], []
-    if not _compatible_p2_memberships(product, membership_hashes, observed_names):
+    if not _compatible_p2_memberships(product, memberships, claims):
         raise ValueError("Release has no unique qualified P2 product and milestone")
     milestones.extend(row for row in claims if row.extraction_version == "pulse-historical-announcement-v1"
                       and row.scope_key == f"pulse-history-v1:{product.product_key}"
@@ -260,7 +348,7 @@ def _release_claims(event, cutoff):
         .select_related(
             "source_archive",
             "event_dossier_source",
-            "reported_product",
+            "reported_product__product_type",
             "claim_kind_reference",
         )
         .defer("source_archive__body")
@@ -285,7 +373,31 @@ def resolve_catalog_release(dossier_id, *, cutoff=None):
     return _resolve(dossier_id, cutoff=cutoff, catalog_only=True)
 
 
-def _resolve(dossier_id, *, cutoff, catalog_only):
+def resolve_pulse_chart_release(dossier_id, *, cutoff=None):
+    """Resolve exact Pulse identity independently of a supported launch day or Brand."""
+    return _resolve(dossier_id, cutoff=cutoff, catalog_only=False, pulse_chart=True)
+
+
+def _pulse_activity(activity, cutoff):
+    intake = []
+    update_days = []
+    post_ids = {row.event_dossier_source.post_id for row, _ in activity} - {None}
+    posted = dict(Post.objects.filter(pk__in=post_ids, fetched_at__lte=cutoff).values_list("pk", "fetched_at"))
+    cutoff_day = cutoff.astimezone(UTC).date()
+    for row, kind in activity:
+        fetched = posted.get(row.event_dossier_source.post_id)
+        if fetched is not None:
+            original_finding = row.scope_key.startswith("pulse-finding-v1:")
+            intake.append((fetched, original_finding, str(row.pk), row.pk))
+        if kind == "availability_update" and row.claim_kind_reference.code == "availability":
+            day = _day(row)
+            if day and day <= cutoff_day and (row.effective_at is None or row.effective_at <= cutoff):
+                update_days.append(day)
+    fetched, _, _, claim_id = max(intake, default=(None, None, None, None))
+    return max(update_days, default=None), fetched, claim_id
+
+
+def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
     cutoff = timezone.now() if cutoff is None else cutoff
     if not isinstance(cutoff, datetime) or timezone.is_naive(cutoff):
         raise ValueError("Release cutoff must include a timezone")
@@ -306,6 +418,8 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
     claims = _release_claims(event, cutoff)
     identity_hashes = []
     issuer_company = None
+    activity = [] if pulse_chart else None
+    reviewed_anchor = None
     if review:
         if review.review_state != "confirmed" or review.recorded_at > cutoff:
             raise ValueError("A current confirmed release review is required")
@@ -339,7 +453,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
                         if anchor.pk in approved_anchors]
         else:
             evidence = []
-        if catalog_only and approved_anchors:
+        if (catalog_only or pulse_chart) and approved_anchors:
             eligible = [
                 anchor for anchor, subtype in evidence
                 if subtype in {"new_release", "historical_release", "availability_update"}
@@ -370,6 +484,51 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
                      and (row.event_dossier_source_id, row.source_archive_id, row.extraction_version,
                           row.scope_key.split(":", 2)[1]) in update_packets)
         ]
+        if pulse_chart:
+            supported_update_claims = _bounded(claims.filter(
+                review_decisions__review=review,
+                review_decisions__disposition="accepted",
+                claim_kind_reference__code="availability",
+                event_dossier_source_id__in=update_sources,
+            ).filter(Q(reported_product_id__isnull=True) | Q(reported_product_id=product.pk)))
+            activity.extend((anchor, subtype) for anchor, subtype in evidence
+                            if subtype in {"new_release", "historical_release", "availability_update"})
+            activity.extend((row, "availability_update") for row in supported_update_claims
+                            if row.reported_brand_id in (None, product.brand_id))
+            activity.extend((row, "launch") for row in dates)
+            # A later update can have independently verified P2 evidence after
+            # the original release review was completed. It can extend coverage,
+            # while the review continues to control the launch milestone.
+            update_claims = claims.filter(
+                Q(*(Q(scope_key__startswith=prefix) for prefix in _PULSE_ACTIVITY_PREFIXES), _connector=Q.OR)
+            )
+            declined_updates = set(EventDossierReviewClaim.objects.filter(
+                review=review, disposition__in=("rejected", "uncertain"), claim__in=update_claims,
+            ).values_list("claim_id", flat=True))
+            for anchor, siblings, subtype, finding in _finding_evidence(_bounded(update_claims), cutoff):
+                if (subtype != "availability_update" or anchor.pk in approved_anchors
+                        or anchor.pk in declined_updates):
+                    continue
+                try:
+                    member, _ = _p2_member(anchor, siblings, finding)
+                except ValueError:
+                    continue
+                if member is None or member.reported_product_id != product.pk:
+                    continue
+                assertions = list(_update_claims(anchor, siblings, finding, product))
+                eligible_assertions = [row for row in assertions if row.pk not in declined_updates]
+                if assertions and not eligible_assertions:
+                    continue
+                activity.append((anchor, subtype))
+                activity.extend((row, subtype) for row in eligible_assertions)
+            reviewed_anchor = claims.filter(
+                review_decisions__review=review,
+                review_decisions__disposition="accepted",
+                claim_kind_reference__code__in=(*_DATE_KINDS, "availability"),
+            ).filter(
+                Q(reported_product_id__isnull=True) | Q(reported_product_id=product.pk),
+                Q(reported_brand_id__isnull=True) | Q(reported_brand_id=product.brand_id),
+            ).order_by("recorded_at", "pk").values_list("pk", flat=True)
         if any(
             row.reported_product_id not in (None, product.pk)
             or row.reported_brand_id not in (None, product.brand_id)
@@ -378,8 +537,8 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
             raise ValueError("Accepted claim conflicts with reviewed Product")
         source = "dossier-reviewed"
     else:
-        product, dates, identity_hashes = _p2_evidence(_bounded(claims), cutoff)
-        if product is None or (not dates and not catalog_only):
+        product, dates, identity_hashes = _p2_evidence(_bounded(claims), cutoff, activity=activity)
+        if product is None or (not dates and not (catalog_only or pulse_chart)):
             raise ValueError("Release has no unique qualified P2 product and milestone")
         source = "p2-qualified"
     if product.brand_id and product.display_name and not product.repo_id:
@@ -391,8 +550,8 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
         if product.pk in redirects:
             product = type(product).objects.select_related("brand").get(pk=redirects[product.pk])
     if (
-        not product.brand_id
-        or product.brand.is_sentinel
+        (not product.brand_id and not pulse_chart)
+        or (product.brand_id and product.brand.is_sentinel)
         or product.private
         or product.disabled
     ):
@@ -403,34 +562,51 @@ def _resolve(dossier_id, *, cutoff, catalog_only):
             str(event.current_review_id or ""), source, identity_hashes,
         ])
         return CatalogRelease(event.pk, product.product_key, product.brand_id, identity)
-    claim = _dated_claim(dates, cutoff)
-    day = _day(claim)
-    fingerprint = digest(
-        [
-            str(event.pk),
-            str(product.product_key),
-            str(event.current_review_id or ""),
-            str(claim.pk),
-            claim.claim_hash,
-            source,
-            day.isoformat(),
-            identity_hashes,
-        ]
-    )
+    try:
+        claim = _dated_claim(dates, cutoff)
+    except ReleaseDayUnavailable:
+        if not pulse_chart:
+            raise
+        claim = None
+    day = _day(claim) if claim else None
+    update_date, intake_at, intake_claim_id = _pulse_activity(activity, cutoff) if pulse_chart else (None, None, None)
+    claim_id = claim.pk if claim else intake_claim_id
+    if claim_id is None and reviewed_anchor is not None:
+        claim_id = reviewed_anchor.first()
+    if claim_id is None:
+        raise ValueError("Release lacks a supported Product evidence claim")
+    fingerprint = digest([
+        str(event.pk),
+        str(product.product_key),
+        str(event.current_review_id or ""),
+        str(claim_id),
+        claim.claim_hash if claim else "",
+        source,
+        day.isoformat() if day else "",
+        identity_hashes,
+        *([str(update_date or ""), str(intake_at or ""), str(intake_claim_id or "")] if pulse_chart else []),
+    ])
     return QualifiedRelease(
         event.pk,
         product.product_key,
         product.brand_id,
         day,
-        claim.effective_precision,
-        claim.effective_at,
+        claim.effective_precision if claim else "unknown",
+        claim.effective_at if claim else None,
         source,
-        claim.pk,
+        claim_id,
         event.current_review_id,
         issuer_company,
         fingerprint,
-        claim.claim_kind_reference.code,
+        claim.claim_kind_reference.code if claim else None,
+        update_date,
+        intake_at,
+        intake_claim_id,
     )
+
+
+def lock_pulse_chart_release(dossier_id, *, fingerprint):
+    return _lock_release(dossier_id, fingerprint, resolve_pulse_chart_release)
 
 
 def lock_qualified_release(dossier_id, *, fingerprint):

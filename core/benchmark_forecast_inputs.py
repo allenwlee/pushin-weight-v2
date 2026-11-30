@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q
 
 from core.benchmark_attribution import enforce_use
 from core.benchmark_metric_store import aware_instant
@@ -14,7 +14,7 @@ from core.benchmark_serving import (
     observation_provenance_metadata,
 )
 from core.measurement_taxonomy import require
-from core.models import MetricValue
+from core.models import CollectionObservationInput, MetricValue
 
 
 def evidence_selection(contract, mapping_ids, cutoff):
@@ -93,6 +93,8 @@ def forecast_inputs(
     chart_window_start=None,
     chart_window_end=None,
     direct_hf_snapshot=False,
+    captured_hf_snapshot=False,
+    capture_since=None,
     limit=10000,
 ):
     cutoff = aware_instant(
@@ -163,19 +165,69 @@ def forecast_inputs(
         if (
             direct_hf_snapshot
             and chart_metric_key == "downloads"
-            and end.time() != datetime.min.time()
+            and (capture_since is not None or end.time() != datetime.min.time())
         ):
-            window |= Q(
+            snapshot = Q(observation__run__direct_ingestion=True)
+            if captured_hf_snapshot:
+                from core.benchmark_metric_identity import SOURCE_STATISTICS_POLICY
+
+                origin = CollectionObservationInput.objects.filter(
+                    observation_id=OuterRef("observation_id"),
+                    input_role="numeric_projection",
+                    input_sha256=F("input_observation__observation_key"),
+                    input_observation__projection_kind="hf-release-exact-v1",
+                    input_observation__source_identifier__iexact=OuterRef("observation__source_identifier"),
+                    input_observation__observed_at=OuterRef("observation__observed_at"),
+                    input_observation__status="ok",
+                    input_observation__run__job__source_id="hf",
+                    input_observation__run__job__operation="release_acquisition",
+                    input_observation__inputs__input_request__archive__isnull=False,
+                    input_observation__inputs__input_request__http_status=200,
+                )
+                values = values.annotate(hf_release_capture_proven=Exists(origin))
+                snapshot |= Q(
+                    hf_release_capture_proven=True,
+                    observation__projection_kind=SOURCE_STATISTICS_POLICY,
+                    observation__source_identifier__iexact=F("observation__mapping__external_identifier"),
+                )
+            window |= snapshot & Q(
                 period_label_date=end.date(),
                 observation__run__job__source_id="hf",
-                observation__run__direct_ingestion=True,
                 observation__observed_at__gte=start,
                 observation__observed_at__lte=end,
                 observation__run__completed_at__lte=end,
             )
-        values = values.filter(source_metric__metric_key=chart_metric_key).filter(
-            window
-        )
+        if capture_since is not None:
+            from core.benchmark_metric_identity import SOURCE_STATISTICS_POLICY
+
+            live = Q(observation__run__direct_ingestion=True)
+            if captured_hf_snapshot:
+                live |= Q(
+                    hf_release_capture_proven=True,
+                    observation__projection_kind=SOURCE_STATISTICS_POLICY,
+                    observation__source_identifier__iexact=F("observation__mapping__external_identifier"),
+                )
+            window = live & Q(
+                observation__observed_at__range=(capture_since, cutoff),
+                observation__run__completed_at__lte=cutoff,
+            )
+            if "opencode" in contract.source_configuration:
+                endpoint_checks = CollectionObservationInput.objects.filter(
+                    input_observation_id=OuterRef("observation_id"),
+                    input_role="endpoint_revision_row",
+                    observation__mapping_id=OuterRef("observation__mapping_id"),
+                    observation__observation_kind="endpoint_check",
+                    observation__status="ok",
+                    observation__run__job__source_id="opencode",
+                    observation__run__job__contract=contract,
+                    observation__run__direct_ingestion=True,
+                    observation__run__status__in=["success", "partial"],
+                    observation__observed_at__range=(capture_since, cutoff),
+                    observation__run__completed_at__lte=cutoff,
+                )
+                window |= Q(Exists(endpoint_checks))
+            values = values.exclude(observation__history_reconstructed=True)
+        values = values.filter(source_metric__metric_key=chart_metric_key).filter(window)
     if mode == "operational":
         # Observed/imported locally is a conservative availability boundary. Never
         # promote a date-only archive label into a precise availability instant.
@@ -271,6 +323,8 @@ def forecast_inputs(
                 "metric": definition.metric_key,
                 "metric_definition_id": definition.pk,
                 "revision_conflict": observation.revision_conflict,
+                **({"hf_release_capture_proven": value.hf_release_capture_proven}
+                   if hasattr(value, "hf_release_capture_proven") else {}),
                 "value": str(value.integer_value)
                 if value.integer_value is not None
                 else value.float_value,

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from django.core.cache import caches
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Q
+from django.db.models import Count, Max, Q
 from django.db.models.functions import Collate
 from django.http import Http404, HttpResponseBadRequest, JsonResponse
 from django.utils import timezone, translation
@@ -26,7 +26,7 @@ from core.chart_engine import (
     build_single_brand_chart,
     single_brand_dates,
 )
-from core.models import Product
+from core.models import CollectionObservation, MetricValue, Product
 from monitor.content_views import content_locale, private_response
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,38 @@ def _busy():
     return response
 
 
+def _chart_window(request_data):
+    offsets = {}
+    if request_data.target.pulse:
+        origin = request_data.target.date or request_data.start.date()
+        offsets = {
+            "start_day": (request_data.start.date() - origin).days,
+            "end_day": (request_data.end.date() - origin).days,
+        }
+    return build_single_brand_chart(request_data, cache_catalog_states=True, **offsets)
+
+
+def _metric_cache_version(product_key, cutoff):
+    # The response depends on commits made by the metrics worker. Include the
+    # latest stored value in the server cache key even after an empty request.
+    recent = {
+        "mapping__subject__product_id": product_key,
+        "observed_at__range": (cutoff - timedelta(days=1), cutoff),
+        "run__completed_at__lte": cutoff,
+        "run__status__in": ("success", "partial"),
+    }
+    rows = MetricValue.objects.filter(
+        **{f"observation__{key}": value for key, value in recent.items()}
+    ).aggregate(max_id=Max("pk"), count=Count("pk"))
+    checks = CollectionObservation.objects.filter(
+        **recent,
+        observation_kind="endpoint_check",
+        run__job__source_id="opencode",
+        run__direct_ingestion=True,
+    ).aggregate(max_id=Max("pk"), count=Count("pk"))
+    return f"{rows['max_id'] or 0}:{rows['count']}:{checks['max_id'] or 0}:{checks['count']}"
+
+
 def _calculate_chart(request_data):
     with transaction.atomic():
         if connection.vendor == "postgresql":
@@ -88,7 +120,7 @@ def _calculate_chart(request_data):
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                 )
                 cursor.execute("SET LOCAL statement_timeout = '15000ms'")
-        return build_single_brand_chart(request_data, cache_catalog_states=True)
+        return _chart_window(request_data)
 
 
 @require_GET
@@ -130,11 +162,12 @@ def chart(request):
             return HttpResponseBadRequest(
                 "Choose one release or enter a product and date."
             )
-        from core.release_chart_handoff import resolve_release
+        from core.release_chart_handoff import resolve_pulse_chart_release
 
         try:
             dossier_id = UUID(request.GET["release"])
-            qualified = resolve_release(dossier_id, cutoff=now)
+            qualified = resolve_pulse_chart_release(dossier_id, cutoff=now)
+            readings_version = _metric_cache_version(qualified.product_key, now)
         except ValueError:
             return JsonResponse({"code": "release_pending", "error": "Release evidence is incomplete."}, status=400)
         except DatabaseError:
@@ -170,25 +203,44 @@ def chart(request):
         if product is None:
             raise Http404("Product is unavailable.")
         product_key = product.product_key
-    if anchor.year < 1970 or anchor > now.date():
+    if anchor is not None and (anchor.year < 1970 or anchor > now.date()):
         return HttpResponseBadRequest("Invalid release date.")
-    first, last = single_brand_dates(anchor)
-    request_data = ChartRequest(
-        target=(
-            ReleaseAnchor.from_qualified(qualified)
-            if qualified
-            else ReleaseAnchor(product_key, anchor, anchor_source)
-        ),
-        start=datetime.combine(first, time.min, tzinfo=UTC),
-        end=datetime.combine(last + timedelta(days=1), time.min, tzinfo=UTC),
-        cutoff=now,
-        history_mode="hindsight",
+    today = now.date()
+    recent_first = today - timedelta(days=14)
+    first, last = single_brand_dates(anchor) if anchor else (recent_first, today)
+    if qualified and qualified.update_date and anchor and qualified.update_date >= anchor:
+        last = max(last, qualified.update_date)
+
+    # ChartEngine bounds each request to 366 daily bins. Page the real
+    # release timeline so older observations stay available on long updates.
+    pages = (last - first).days // 366 + 1
+    history_page = 1
+    if "history_page" in request.GET:
+        raw_page = request.GET["history_page"]
+        if not qualified or not re.fullmatch(r"[1-9][0-9]{0,2}", raw_page):
+            return HttpResponseBadRequest("Invalid chart history page.")
+        history_page = min(int(raw_page), pages)
+    first += timedelta(days=(history_page - 1) * 366)
+    last = min(last, first + timedelta(days=365))
+    target = (
+        ReleaseAnchor.from_qualified(qualified, pulse=True)
+        if qualified
+        else ReleaseAnchor(product_key, anchor, anchor_source)
     )
-    cache_key = (
-        f"single-brand-comp:v2:{product_key}:{anchor.isoformat()}:{anchor_source}"
-    )
+
+    def request_for(first, last):
+        return ChartRequest(
+            target=target,
+            start=datetime.combine(first, time.min, tzinfo=UTC),
+            end=datetime.combine(last + timedelta(days=1), time.min, tzinfo=UTC),
+            cutoff=now,
+            history_mode="hindsight",
+        )
+
+    request_data = request_for(first, last)
+    cache_key = f"single-brand-comp:v2:{product_key}:{anchor}:{anchor_source}"
     if qualified:
-        cache_key += f":snapshot-v1:{qualified.dossier_id}:{qualified.fingerprint}"
+        cache_key += f":pulse-v3:{qualified.dossier_id}:{qualified.fingerprint}:{today}:{history_page}:{readings_version}"
     refresh = request.GET.get("refresh") == "1"
     result = None if refresh else _cached_chart(cache_key)
     if result is None:
@@ -203,7 +255,7 @@ def chart(request):
                 try:
                     Path(cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
                     fd = os.open(
-                        str(Path(cache_dir) / _build_lock_name(product_key, anchor)),
+                        str(Path(cache_dir) / _build_lock_name(product_key, anchor or today)),
                         os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
                         0o600,
                     )
@@ -256,6 +308,8 @@ def chart(request):
     locale = content_locale(request)
     result = {**result, "lines": [dict(line) for line in result["lines"]]}
     result.pop("_release_catalog_states", None)
+    if qualified and pages > 1:
+        result["history_pages"] = {"page": history_page, "total": pages}
     with translation.override("zh-hans" if locale == "zh-cn" else locale):
         for line in result["lines"]:
             line["label"] = gettext(line["label"])
@@ -275,4 +329,8 @@ def chart(request):
                         f" · {gettext('Reasoning setting')}: {scope['reasoning']}"
                     )
         result["notes"] = [gettext(note) for note in result["notes"]]
+        if "latest_observations" in result:
+            labels = {line["key"]: (line["label"], line["unit"]) for line in result["lines"]}
+            for reading in result["latest_observations"]:
+                reading["label"], reading["unit"] = labels[reading["key"]]
     return private_response(JsonResponse(result))

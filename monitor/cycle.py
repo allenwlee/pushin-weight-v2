@@ -2539,6 +2539,7 @@ def _repair_result_matches_manifest(
 
 def plan_calls_for_cycle(
     cfg: Config | None = None, *, scheduled_exclusions: bool = False,
+    validate_query_lengths: bool = True,
 ) -> list[PlannedCall]:
     """Plan harvest calls from settings — shared by CycleRunner and backfill.
 
@@ -2598,6 +2599,7 @@ def plan_calls_for_cycle(
         list_id,
         x_query_specs,
         primary_keywords=primary_keywords,
+        validate_query_lengths=validate_query_lengths,
         excluded_author_handles=(
             active_excluded_author_handles(policy) if scheduled_exclusions else ()
         ),
@@ -2926,6 +2928,8 @@ class CycleRunner:
                 self.cfg, scheduled_exclusions=(self.cycle_kind == "scheduled" or bool(
                     self._backfill_context and self._backfill_context.match_scheduled_policy
                 )),
+                # Report an oversized scheduled request on its own call entry.
+                validate_query_lengths=self.cycle_kind != "scheduled",
             )
         except (TypeError, ValueError) as exc:
             logger.warning("CycleRunner._plan_calls: plan_calls failed: %s", exc)
@@ -3005,7 +3009,7 @@ class CycleRunner:
                                    caller MUST persist them but MUST NOT
                                    advance the cursor past the original window.
           "error"               -- the call failed (auth/rate/server/other).
-          "length_cap_exceeded" -- the query would exceed the 512-char cap
+          "length_cap_exceeded" -- the query would exceed the 512-byte cap
                                    once the time operators are injected.
           "daily_credit_ceiling" -- this discovery lane has no remaining
                                     provider-credit budget for another call.
@@ -3104,17 +3108,14 @@ class CycleRunner:
             max_pages_cap,
         )
 
-        # Guard the post-injection length (R7 / KTD6). plan_calls already ran
-        # assert_under_length_cap, but on the PRE-injection query -- it cannot
-        # see the ~44 chars the two time operators add. An over-cap query is
-        # the worst failure mode here: TwitterAPI.io returns zero results with
-        # NO error, so the call looks like a quiet window and the cursor would
-        # advance straight past a span that was never searched. Reporting it as
-        # a distinct failure keeps the cursor pinned so the window is retried.
+        # Guard each request after injecting its time range (R7 / KTD6).
+        # Scheduled planning leaves length validation to this per-call check.
+        # An over-cap query can look like a quiet window. Reporting a distinct
+        # failure preserves the cursor for the window that was never searched.
         # Length uses the original until_time (widest injection); walking the
         # upper bound shorter only shrinks the operator payload.
-        effective_query = (
-            f"{call.query_string} since_time:{since_time} until_time:{until_time}"
+        effective_query = XClient._effective_search_query(
+            call.query_string, since=None, since_time=since_time, until_time=until_time,
         )
         try:
             assert_under_length_cap(effective_query)

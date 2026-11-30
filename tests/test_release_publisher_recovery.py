@@ -71,7 +71,10 @@ def test_cold_reporter_uses_publisher_post_and_article_then_replays_without_io(
     from tests.test_u18_two_role_foundation import FixedSlotTwoRoleTransport
 
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
-    state, runner, _ = setup_cycle(monkeypatch)
+    state, runner, _ = setup_cycle(monkeypatch, sentinel=True)
+    assert not models.Brand.objects.filter(is_sentinel=False).exists()
+    assert not models.BrandAccount.objects.exists()
+    assert not models.SourceSubjectMapping.objects.exists()
     text = "Amini (@AminiTech) released Soma-1X Lite this week."
     report = state.post
     report.author_handle, report.text = "SouthBrief", text
@@ -159,9 +162,9 @@ def test_cold_reporter_uses_publisher_post_and_article_then_replays_without_io(
     monkeypatch.setattr("core.release_catalog_discovery.CATALOGS", {})
     settings.BENCHMARK_COLLECTION_ENABLED = False
     with httpx.Client(transport=httpx.MockTransport(metadata)) as client:
-        summary = collect_due_release_metrics(
-            client=client, dossier_ids=[dossier.pk], confirm_identities=True
-        )
+        # Let the ordinary recovery selection find the published cold report.
+        summary = collect_due_release_metrics(client=client, confirm_identities=True)
+        assert summary["selected"] == 1
         assert summary["requests"] == 2 and summary["status"] == "identity_only"
     product = models.Product.objects.get(display_name="Soma-1X Lite")
     org = models.BrandAccount.objects.get(

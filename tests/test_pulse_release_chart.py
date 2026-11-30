@@ -151,6 +151,7 @@ def test_release_card_opens_its_chart_and_pending_release_stays_pending(
     ("new_release", None, False, "2026-11-12"),
     ("availability_update", None, False, None),
     ("availability_update", "2026-10-04", False, "2026-10-04"),
+    ("availability_update", "2025-10-04", False, "2025-10-04"),
     ("availability_update", None, True, "2026-09-17"),
 ])
 def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, request, subtype, prior_date, reviewed, expected_day):
@@ -254,6 +255,20 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
             "SELECT has_column_privilege(current_user, 'collection_evidence_archives', 'body', 'SELECT')"
         ).fetchone()[0]
         response = client.get("/general/chart/", {"release": saved["dossier_id"]}, secure=True)
+        if prior_date == "2025-10-04":
+            later = client.get("/general/chart/", {
+                "release": saved["dossier_id"], "history_page": "2",
+            }, secure=True)
+            assert later.status_code == 200, later.content
+            first_page, second_page = response.json(), later.json()
+            assert first_page["history_pages"] == {"page": 1, "total": 2}
+            assert second_page["history_pages"] == {"page": 2, "total": 2}
+            assert (
+                date.fromisoformat(second_page["start_date"])
+                == date.fromisoformat(first_page["end_date"]) + timedelta(days=1)
+            )
+            assert second_page["end_date"] == "2026-11-12"
+            assert first_page["product"] == second_page["product"]
         page = release_page(limit=1)
         row = page["entries"][0]
         assert row["id"] == saved["dossier_id"]
@@ -261,10 +276,39 @@ def test_current_p1_p2_writer_supplies_chart_release(client, monkeypatch, reques
             assert release_page(cursor=page["next_cursor"], limit=1)["entries"][0]["id"] == str(other.pk)
             assert row["product_key"] == result["product_key"] and not row["identity_conflict"]
         assert row["timeline_date"] == (date.fromisoformat(expected_day) if expected_day else None)
-        assert bool(_card(row)["can_open_chart"]) is bool(expected_day)
+        assert _card(row)["can_open_chart"]
+    if prior_date == "2025-10-04":
+        from playwright.sync_api import expect
+
+        server = request.getfixturevalue("pulse_live_server")
+        with sync_playwright() as driver:
+            browser = driver.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.continue_() if (
+                urlsplit(route.request.url).netloc == urlsplit(server.url).netloc
+            ) else route.abort())
+            page.goto(f"{server.url}/pulse?locale=en")
+            card = page.locator(f'[data-pulse-event="{saved["dossier_id"]}"]')
+            with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as opened:
+                card.locator('a[href*="#release-chart"]').click()
+            assert opened.value.json()["product"] == first_page["product"]
+            expect(page.locator("#ce-history-older")).to_be_disabled()
+            with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as advanced:
+                page.get_by_role("button", name="Later chart dates").click()
+            body = advanced.value.json()
+            assert body["product"] == first_page["product"]
+            assert [body["start_date"], body["end_date"]] == [second_page["start_date"], second_page["end_date"]]
+            expect(page.locator("#ce-history-newer")).to_be_disabled()
+            with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as backed:
+                page.get_by_role("button", name="Earlier chart dates").click()
+            assert backed.value.json()["history_pages"] == {"page": 1, "total": 2}
+            expect(page.locator("#ce-history-range")).to_have_text("Sep 20, 2025 – Sep 20, 2026 · UTC")
+            browser.close()
     if expected_day is None:
-        assert response.status_code == 400
-        assert response.json()["code"] == "release_pending"
+        assert response.status_code == 200, response.content
+        body = response.json()
+        assert body["product"]["key"] == result["product_key"]
+        assert body["product"]["release_date"] is None
         return
     assert response.status_code == 200, response.content
     assert response.json()["product"]["key"] == result["product_key"]
@@ -313,3 +357,19 @@ def test_serving_login_reads_product_measurement_from_selected_dossier(client, m
     points = {point["date"]: point["raw"] for point in line["points"]}
     assert Decimal(points["2026-09-09"]) == 110
     assert points["2026-09-19"] is None
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(("age", "novelty"), [(90, None), (91, "historical_release")])
+def test_first_discovery_keeps_its_original_day_and_marks_over_90_days_historical(age, novelty):
+    from django.utils import timezone
+
+    from core.pulse_readers import release_page
+    from tests.test_release_chart_handoff import confirmed
+
+    launch = timezone.now().astimezone(UTC).date() - timedelta(days=age)
+    _, event, _, _ = confirmed(launch)
+    row = next(item for item in release_page()["entries"] if item["id"] == str(event.pk))
+    assert row["novelty"] == novelty
+    assert row["timeline_date"] == launch

@@ -1,12 +1,14 @@
 """Exercise an empty HF crosswalk through the scheduled release collector."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from django.utils import timezone
 
 from core import models
+from core.collection_scheduling import due_job
+from core.collection_state import BusyJob, claim_job
 from core.event_dossiers import add_claim
 from core.release_chart_collection import collect_due_release_metrics
 from tests.product_factory import product_type_fields
@@ -21,6 +23,8 @@ pytestmark = [pytest.mark.requires_postgres, pytest.mark.django_db]
     [
         ("AminiTech", "AminiTech/Soma-1X-lite", "existing"),
         ("AminiTech", "AminiTech/Soma-1X-lite", "before-daily-slot"),
+        ("AminiTech", "AminiTech/Soma-1X-lite", "fresh-before-daily-slot"),
+        ("AminiTech", "AminiTech/Soma-1X-lite", "fresh-before-daily-slot-retry"),
         ("AminiTech", "AminiTech/Soma-1X-lite", "offline-first"),
         ("UnrelatedOrg", None, "existing"),
         ("AminiTech", "OtherOrg/Soma-1X-lite", "existing"),
@@ -32,6 +36,8 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
     setup_spec()  # Install the existing metrics and the fixture's collection grants.
     models.DataSource.objects.filter(pk="hf").update(enabled=True)
     daily = schedule_case != "existing"
+    fresh = schedule_case.startswith("fresh-")
+    transient = schedule_case == "fresh-before-daily-slot-retry"
     if daily:
         # Staging's HF daily slot is 10 UTC. Launch the day after fixtures were
         # recorded so the release is visible at this simulated 08 UTC wake.
@@ -40,6 +46,14 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
         )
         clock = [launch]
         monkeypatch.setattr(timezone, "now", lambda: clock[0])
+        from scripts.benchmark_download_collector import sources
+
+        class CaptureClock(datetime):
+            @classmethod
+            def now(cls, tz=UTC):
+                return clock[0].astimezone(tz)
+
+        monkeypatch.setattr(sources, "datetime", CaptureClock)
         hf = models.DataSource.objects.get(pk="hf")
         hf.metadata["daily_collection_hour_utc"] = 10
         hf.save(update_fields=["metadata"])
@@ -54,6 +68,11 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
         **product_type_fields(models.Product, "model-other"),
     )
     _, announcement = release_for(product)
+    if daily and not fresh:
+        models.Post.objects.filter(pk=announcement.event_dossier_source.post_id).update(
+            fetched_at=launch - timedelta(hours=1)
+        )
+    intake = announcement.event_dossier_source.post.fetched_at
     repo = namespace + "/Soma-1X-lite"
     add_claim(
         announcement.event_dossier_source_id,
@@ -84,6 +103,8 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
         calls.append(str(request.url))
         assert namespace == "AminiTech"
         assert request.url.path == "/api/models/" + repo
+        if transient and len(calls) == 2:
+            raise httpx.ConnectError("fixture transport failure", request=request)
         return httpx.Response(
             200,
             json={
@@ -104,19 +125,29 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
         first = collect_due_release_metrics(
             client=client, cutoff=None if daily else now
         )
-        repeat = collect_due_release_metrics(client=client, cutoff=now)
+        measured = first
         if daily:
-            from core.collection_scheduling import due_job
-
             job = models.CollectionJob.objects.get(
                 job_key__startswith="release-metric:", source_id="hf"
             )
-            assert first["applied"] == 1
+            if transient:
+                assert first["applied"] == 0
+                failed = job.last_attempt
+                assert failed.status == "failed"
+                assert failed.attempts.get().requests.get().transport_outcome == "transport_error"
+                assert "fresh_retry_at" in first
+                assert failed.scheduled_slot_at == intake
+                retry_at = datetime.fromisoformat(first["fresh_retry_at"])
+                assert intake < retry_at < intake + timedelta(minutes=15)
+                assert collect_due_release_metrics(client=client)["requests"] == 0
+                clock[0] = retry_at
+                measured = collect_due_release_metrics(client=client)
+                assert measured["requests"] == 1 and "fresh_retry_at" not in measured
+                job.refresh_from_db()
+            assert measured["applied"] == 1
             slot = launch.replace(hour=10)
-            assert job.last_success.scheduled_slot_at == slot
+            assert job.last_success.scheduled_slot_at == (intake if fresh else slot)
             assert job.next_due_at == slot + timedelta(days=1)
-            from core.collection_state import BusyJob, claim_job
-
             with pytest.raises(BusyJob):
                 claim_job(
                     job.pk,
@@ -124,12 +155,18 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
                     expected_slot=slot.isoformat(),
                     initial_release_reading=True,
                 )
+            repeat = collect_due_release_metrics(client=client)
             clock[0] = slot
             assert not due_job(job, now=clock[0])["due"]
+            assert collect_due_release_metrics(client=client)["requests"] == 0
             clock[0] = launch + timedelta(days=1)
             assert collect_due_release_metrics(client=client)["applied"] == 0
             clock[0] = slot + timedelta(days=1)
             assert collect_due_release_metrics(client=client)["applied"] == 1
+            if fresh:
+                assert job.runs.filter(scheduled_slot_at=intake).count() == 1 + transient
+        else:
+            repeat = collect_due_release_metrics(client=client, cutoff=now)
     product.refresh_from_db()
     mappings = models.SourceSubjectMapping.objects.filter(
         source_id="hf", subject__product=product
@@ -141,7 +178,7 @@ def test_scheduled_discovery_binds_only_verified_product_and_records_zero(
             observation__mapping__subject__product=product
         ).exists()
         return
-    assert first["applied"] == 1 and repeat["applied"] == 0
+    assert measured["applied"] == 1 and repeat["applied"] == 0
     assert repeat["requests"] == 0
     assert product.repo_id == repo
     assert not models.CompanyAccount.objects.filter(

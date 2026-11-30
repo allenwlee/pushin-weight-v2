@@ -523,3 +523,25 @@ def test_scheduled_truncated_search_keeps_saved_post_and_partial_coverage(
         observation__post_id="partial-lineage-post",
     ).exists()
     assert stats["calls"][0]["cursor_advanced"] is False
+
+
+def test_oversized_brand_query_keeps_release_discovery_planned(tmp_path, monkeypatch):
+    from monitor import cycle
+    from tests.test_special_events_search import enabled_config
+    from x_monitor.query_plan import XQuerySpec
+    from x_monitor.special_events_search import CALL_IDS, RELEASE_QUERY
+
+    cfg = enabled_config(tmp_path)
+    monkeypatch.setattr(cycle, "_resolve_x_monitor_list_id", lambda cfg: 123)
+    specs = [
+        XQuerySpec(brands={"qwen": ["界" * 170]}, co_occurrence=[], call_id="OVER"),
+        XQuerySpec(brands={"qwen": ["qwen"]}, co_occurrence=[], call_id="VALID"),
+    ]
+    monkeypatch.setattr(cycle, "_resolve_x_query_specs", lambda *args, **kwargs: specs)
+
+    runner = cycle.CycleRunner(cfg=cfg, cycle_kind="scheduled")
+    calls = {call.call_id: call for call in runner._plan_calls()}
+
+    assert calls[CALL_IDS[1]].query_string == RELEASE_QUERY
+    assert calls["VALID"].query_string.startswith("(qwen)")
+    assert len(calls["OVER"].query_string.encode("utf-8")) > 512

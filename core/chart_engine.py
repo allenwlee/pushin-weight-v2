@@ -30,15 +30,16 @@ from core.models import (
 @dataclass(frozen=True)
 class ReleaseAnchor:
     product_key: UUID | str
-    date: date
+    date: date | None
     source: str
     review_id: UUID | None = None
     claim_id: UUID | None = None
     dossier_id: UUID | None = None
     fingerprint: str | None = None
+    pulse: bool = False
 
     @classmethod
-    def from_qualified(cls, release):
+    def from_qualified(cls, release, *, pulse=False):
         return cls(
             product_key=release.product_key,
             date=release.date,
@@ -47,6 +48,7 @@ class ReleaseAnchor:
             claim_id=release.claim_id,
             review_id=release.review_id,
             fingerprint=release.fingerprint,
+            pulse=pulse,
         )
 
 
@@ -82,7 +84,7 @@ class ChartRequest:
 @dataclass(frozen=True)
 class ResolvedRelease:
     product: Product
-    date: date
+    date: date | None
     anchor_source: str
     reviewed: bool
     claim_id: UUID | None = None
@@ -239,7 +241,9 @@ def _discover_metrics(
 def _resolve_anchor(
     anchor: ReleaseAnchor, *, cutoff: datetime, history_mode: str
 ) -> ResolvedRelease:
-    if not isinstance(anchor.date, date) or isinstance(anchor.date, datetime):
+    if not (anchor.pulse and anchor.dossier_id and anchor.date is None) and (
+        not isinstance(anchor.date, date) or isinstance(anchor.date, datetime)
+    ):
         raise TypeError("release anchor requires a date")
     if not anchor.source or not anchor.source.strip():
         raise ValueError("release anchor requires a source")
@@ -248,9 +252,13 @@ def _resolve_anchor(
     except (Product.DoesNotExist, ValidationError, ValueError) as exc:
         raise ValueError("unknown product") from exc
     if anchor.dossier_id is not None:
-        from core.release_chart_handoff import resolve_release
+        from core.release_chart_handoff import (
+            resolve_pulse_chart_release,
+            resolve_release,
+        )
 
-        qualified = resolve_release(anchor.dossier_id, cutoff=cutoff)
+        resolve = resolve_pulse_chart_release if anchor.pulse else resolve_release
+        qualified = resolve(anchor.dossier_id, cutoff=cutoff)
         if (
             qualified.product_key != product.product_key
             or qualified.date != anchor.date
@@ -590,6 +598,16 @@ def _exact_utc_day(value, day):
         return False
 
 
+def _opencode_chart_dates(packet, start, end, capture_since):
+    if capture_since is None:
+        return [(start.date() - timedelta(days=1)).isoformat(), end.date().isoformat()]
+    return sorted({
+        row["period_label_date"] or row["as_of_date"]
+        for row in packet["values"]
+        if row["period_label_date"] or row["as_of_date"]
+    })
+
+
 def metric_series(
     resolved: ResolvedRequest,
     index: int,
@@ -597,6 +615,7 @@ def metric_series(
     source_use_override=False,
     single_template=False,
     split_arena=False,
+    capture_since=None,
 ) -> dict:
     """Read retained metric evidence with source rights and availability checks."""
     from collections import defaultdict
@@ -631,7 +650,7 @@ def metric_series(
         }
     start = request.comparison_start if release_is_comparison else request.start
     end = request.comparison_end if release_is_comparison else request.end
-    if single_template and start >= min(end, request.cutoff):
+    if single_template and capture_since is None and start >= min(end, request.cutoff):
         return {"status": "unavailable", "reason": "outside_cutoff", "points": []}
     definition = (
         _single_chart_definition(mapping, metric.selection.metric_key)
@@ -659,15 +678,22 @@ def metric_series(
             **(
                 {
                     "chart_metric_key": metric.selection.metric_key,
-                    "chart_window_start": start,
-                    "chart_window_end": min(end, request.cutoff),
+                    "chart_window_start": capture_since or start,
+                    "chart_window_end": request.cutoff if capture_since else min(end, request.cutoff),
+                    "capture_since": capture_since,
                     "direct_hf_snapshot": bool(
                         getattr(getattr(request, "target", None), "dossier_id", None)
                         and mapping.source_id == "hf"
                         and metric.selection.metric_key == "downloads"
                     ),
+                    "captured_hf_snapshot": bool(
+                        getattr(request.target, "pulse", False)
+                        and mapping.source_id == "hf"
+                        and metric.selection.metric_key == "downloads"
+                        and dedicated_product_mapping(mapping)
+                    ),
                 }
-                if single_template and start < min(end, request.cutoff)
+                if single_template and (capture_since is not None or start < min(end, request.cutoff))
                 else {}
             ),
         )
@@ -681,17 +707,28 @@ def metric_series(
             "points": [],
         }
     opencode_rows = None
+    checked_at = {}
     if mapping.source_id == "opencode":
         from core.benchmark_opencode import selected_rows
+        from core.models import CollectionRun
 
+        days = _opencode_chart_dates(packet, start, end, capture_since)
         opencode_rows = selected_rows(
             mapping.contract,
             [mapping.pk],
-            (start.date() - timedelta(days=1)).isoformat(),
-            end.date().isoformat(),
-            cutoff=request.cutoff if request.history_mode == "strict" else None,
+            days[0],
+            days[-1],
+            cutoff=request.cutoff if capture_since or request.history_mode == "strict" else None,
             canonical=True,
-        )
+        ) if days else {}
+        if capture_since is not None:
+            checked_at = {
+                str(run_id): observed for run_id, observed in CollectionRun.objects.filter(
+                    pk__in={row["check_run_id"] for row in opencode_rows.values()},
+                    direct_ingestion=True,
+                    observed_at__range=(capture_since, request.cutoff),
+                ).values_list("pk", "observed_at")
+            }
     direct_runs = set()
     if mapping.source_id == "hf":
         from core.models import CollectionRun
@@ -755,12 +792,16 @@ def metric_series(
             chosen = opencode_rows.get((mapping.external_identifier, day))
             if chosen is None or chosen["observation_id"] != value["observation_id"]:
                 continue
+            if capture_since is not None:
+                capture = checked_at.get(chosen["check_run_id"])
+                if capture is None or chosen["check"].get("revision_anomaly"):
+                    continue
+                value["capture"] = {"checked_at": capture.isoformat(), "check_run_id": chosen["check_run_id"]}
         bucket_start = datetime.fromisoformat(day).replace(tzinfo=UTC)
         bucket_end = bucket_start + timedelta(days=1)
-        if (
-            bucket_end <= start - timedelta(days=1)
-            or bucket_start >= end
-            or bucket_start >= request.cutoff
+        if bucket_start >= request.cutoff or (
+            capture_since is None
+            and (bucket_end <= start - timedelta(days=1) or bucket_start >= end)
         ):
             continue
         by_scope[scope][day].append(value)
@@ -775,6 +816,7 @@ def metric_series(
                     candidates,
                     direct_runs,
                     single_template,
+                    capture_since=capture_since,
                 )
                 for scope, candidates in by_scope.items()
             }
@@ -785,7 +827,8 @@ def metric_series(
         else None
     )
     return _metric_points(
-        metric, request, start, end, by_scope[scope], direct_runs, single_template
+        metric, request, start, end, by_scope[scope], direct_runs, single_template,
+        capture_since=capture_since,
     )
 
 
@@ -804,7 +847,8 @@ def _snapshot_observed_at(value, bucket, cutoff):
 
 
 def _metric_points(
-    metric, request, start, end, candidates, direct_runs, single_template
+    metric, request, start, end, candidates, direct_runs, single_template, *,
+    capture_since=None,
 ):
     import json
     from decimal import Decimal
@@ -833,16 +877,21 @@ def _metric_points(
                 "coverage": "ambiguous_dimensions",
             }
             continue
-        value = max(
-            values,
-            key=lambda row: (
-                mapping.source_id == "hf" and row["run_id"] in direct_runs,
-                row["provider_as_of"] or row["import_completed_at"],
+        def observation_order(row, *, complete=complete):
+            direct = row["run_id"] in direct_runs
+            proved_capture = row.get("hf_release_capture_proven", False)
+            timestamp = row["provider_as_of"] or row["import_completed_at"]
+            if not complete and (direct or proved_capture):
+                timestamp = row["first_local_observed_at"]
+            return (
+                mapping.source_id == "hf" and (direct or proved_capture),
+                timestamp,
                 row["import_completed_at"],
                 row["run_id"],
                 row["value_id"],
-            ),
-        )
+            )
+
+        value = max(values, key=observation_order)
         same_revision = [
             row
             for row in values
@@ -865,16 +914,25 @@ def _metric_points(
             and getattr(getattr(request, "target", None), "dossier_id", None)
             and mapping.source_id == "hf"
             and metric.selection.metric_key == "downloads"
-            and value["run_id"] in direct_runs
+            and (value["run_id"] in direct_runs or value.get("hf_release_capture_proven"))
             and value["window_mode"] == "rolling"
             and not value.get("revision_conflict")
             and not partial_source
         ):
             # This is the provider's rolling counter at retrieval, not a daily total.
-            observed = _snapshot_observed_at(value, bucket_start, min(end, request.cutoff))
+            evidence_cutoff = request.cutoff if capture_since is not None else min(end, request.cutoff)
+            observed = _snapshot_observed_at(value, bucket_start, evidence_cutoff)
             if observed is not None:
                 observed_at = observed.isoformat()
         available = complete or observed_at is not None
+        if capture_since is not None and mapping.source_id == "arena":
+            # A published board is evidence on its publication day as soon as
+            # it is actually acquired, independent of the daily plot bins.
+            available = True
+        if (complete or capture_since is not None) and getattr(request.target, "pulse", False):
+            retained_time = value.get("first_local_observed_at")
+            if retained_time and datetime.fromisoformat(retained_time) <= request.cutoff:
+                observed_at = retained_time
         selected[day] = {
             "date": day,
             "value": value["value"] if available and not partial_source else None,
@@ -887,6 +945,7 @@ def _metric_points(
                 "value_id": value["value_id"],
                 "observation_id": value["observation_id"],
                 **({"observed_at": observed_at} if observed_at else {}),
+                **value.get("capture", {}),
             },
             "unit": value["unit"],
             "window_mode": value["window_mode"],
@@ -894,7 +953,9 @@ def _metric_points(
         }
     points = []
     bucket = datetime.combine(start.date(), datetime.min.time(), tzinfo=UTC)
-    while bucket < min(end, request.cutoff):
+    if capture_since is not None:
+        points = list(selected.values())
+    while capture_since is None and bucket < min(end, request.cutoff):
         day = bucket.date().isoformat()
         point = dict(
             selected.get(day, {"date": day, "value": None, "coverage": "missing"})
@@ -1326,6 +1387,77 @@ def _single_brand_values(mapped, retained, anchor):
     return values, evidence, status
 
 
+def _same_hf_snapshot_coordinate(choices, metric_key):
+    """Two contracts can describe the same repository without a competing identity."""
+    from core.benchmark_metric_identity import SOURCE_STATISTICS_POLICY
+
+    if len(choices) != 2 or metric_key != "downloads":
+        return False
+    left, right = (metric.mapping for _, metric in choices)
+    policies = [
+        row.contract.source_configuration["hf"].get("eligibility_policy")
+        for row in (left, right)
+    ]
+    return bool(
+        policies.count(SOURCE_STATISTICS_POLICY) == 1
+        and all(dedicated_product_mapping(row) for row in (left, right))
+        and left.publisher_account_id is not None
+        and left.publisher_account_id == right.publisher_account_id
+        and left.subject_id == right.subject_id
+        and left.normalized_identifier == right.normalized_identifier
+        and left.source_subject_kind == right.source_subject_kind == "repository"
+        and left.identifier_scope_id == right.identifier_scope_id
+        and _single_chart_definition(left, metric_key) == _single_chart_definition(right, metric_key)
+    )
+
+
+def _combine_hf_snapshot_contracts(partitions, anchor):
+    """Reconcile independent readings by acquisition time on each real date."""
+    values, evidence = {}, {}
+    current_times = {}
+    for mapped, retained, _ in partitions:
+        readings, evidence_by_day, _ = _single_brand_values(mapped, retained, anchor)
+        for day, reading in readings.items():
+            proof = evidence_by_day.get(day) or {}
+            captured_at = proof.get("observed_at")
+            actual = datetime.fromisoformat(captured_at) if captured_at else datetime.min.replace(tzinfo=UTC)
+            previous = current_times.get(day)
+            if previous is None or actual > previous:
+                values[day], evidence[day], current_times[day] = reading, proof, actual
+            elif actual == previous and (
+                day not in values or Decimal(str(values[day])) != Decimal(str(reading))
+            ):
+                values.pop(day, None)
+                evidence[day] = {"coverage": "conflict"}
+        for day, proof in evidence_by_day.items():
+            if day not in values and proof is not None:
+                evidence.setdefault(day, proof)
+    return values, evidence, "available" if values else "no_observations"
+
+
+def _latest_capture(partitions, same_hf, anchor):
+    captures = [(mapped.get("capture", {}), {}, mapping) for mapped, _, mapping in partitions]
+    if same_hf:
+        values, evidence, _ = _combine_hf_snapshot_contracts(captures, anchor)
+    elif len(captures) == 1:
+        values, evidence, _ = _single_brand_values(captures[0][0], {}, anchor)
+    else:
+        return None
+    measured = [
+        (day, proof) for day, proof in evidence.items()
+        if day in values and proof and proof.get("observed_at")
+    ]
+    if not measured:
+        return None
+    day, proof = max(
+        measured, key=lambda item: (
+            datetime.fromisoformat(item[1].get("checked_at") or item[1]["observed_at"]),
+            item[0],
+        ),
+    )
+    return {"value": values[day], "source_date": (anchor + timedelta(days=day)).isoformat(), **proof}
+
+
 def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29, cache_catalog_states=False):
     """Build the public, read-only single-brand-comp result from stored evidence.
 
@@ -1347,8 +1479,13 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
     ):
         raise ValueError("invalid display range")
     resolved = validate_request(request, source_use_override=True, single_template=True)
-    anchor = resolved.target.date
-    discussion = _single_brand_discussion(resolved)
+    release_day = resolved.target.date
+    # Observation-only charts use the start of the reading window for numeric
+    # offsets. This date never becomes a release milestone in the response.
+    anchor = release_day or request.start.date()
+    discussion = _single_brand_discussion(resolved) if release_day else {}
+    capture_since = request.cutoff - timedelta(days=14) if request.target.pulse else None
+    latest_observations = []
     discussion_values = {
         (date.fromisoformat(day) - anchor).days: value
         for day, value in discussion.get("daily", {}).items()
@@ -1408,7 +1545,10 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
 
     for source, key, label, unit in metrics:
         choices = candidates[(source, key)]
-        if not choices or (source != "arena" and len(choices) != 1):
+        same_hf = (
+            request.target.pulse and source == "hf" and _same_hf_snapshot_coordinate(choices, key)
+        )
+        if not choices or (source != "arena" and len(choices) != 1 and not same_hf):
             reason = "mapping_ambiguous" if choices else "mapping_unavailable"
             if source in getattr(resolved, "limited_sources", ()):
                 reason = "source_mapping_limit_exceeded"
@@ -1435,6 +1575,16 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                 single_template=True,
                 split_arena=is_arena,
             )
+            captured = {}
+            if capture_since is not None:
+                captured = metric_series(
+                    resolved,
+                    index,
+                    source_use_override=True,
+                    single_template=True,
+                    split_arena=is_arena,
+                    capture_since=capture_since,
+                )
             retained = {}
             if (
                 request.history_mode == "hindsight"
@@ -1454,15 +1604,16 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                         "reason": "source_evidence_limit_exceeded",
                     }
             if not is_arena:
-                scoped[None].append((mapped, retained, mapping))
+                scoped[None].append(({**mapped, "capture": captured}, retained, mapping))
                 continue
             observed = mapped.get("arena_scopes", {})
+            captures = captured.get("arena_scopes", {})
             settings = mapping.contract.source_configuration["arena"]
             native_board, native_category, reasoning = _arena_mapping_dimensions(
                 mapping
             )
             configured_board = native_board or settings.get("config")
-            for board, category in observed.keys() | retained.keys() or {
+            for board, category in observed.keys() | retained.keys() | captures.keys() or {
                 (configured_board or "text", native_category or "overall")
             }:
                 coordinate = (
@@ -1474,9 +1625,10 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                 )
                 scoped[coordinate].append(
                     (
-                        observed.get(
-                            (board, category), mapped if "status" in mapped else {}
-                        ),
+                        {
+                            **observed.get((board, category), mapped if "status" in mapped else {}),
+                            "capture": captures.get((board, category), {}),
+                        },
                         retained.get((board, category), {}),
                         mapping,
                     )
@@ -1500,6 +1652,8 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                 values, evidence, status = _single_brand_values(
                     mapped, retained, anchor
                 )
+            elif same_hf:
+                values, evidence, status = _combine_hf_snapshot_contracts(partitions, anchor)
             else:
                 values, evidence, status = {}, {}, "mapping_ambiguous"
             output = line(
@@ -1533,8 +1687,13 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                     output["key"] += ":" + ":".join(
                         quote(part, safe="") for part in scope
                     )
+            if capture_since is not None:
+                reading = _latest_capture(partitions, same_hf, anchor)
+                if reading is not None:
+                    latest_observations.append({"key": output["key"], **reading})
             lines.append(output)
     return {
+        **({"latest_observations": latest_observations} if request.target.pulse else {}),
         **(
             {"_release_catalog_states": resolved.release_catalog_states}
             if cache_catalog_states
@@ -1544,13 +1703,16 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
             "key": str(resolved.target.product.product_key),
             "label": resolved.target.product.display_name
             or resolved.target.product.repo_id,
-            "release_date": anchor.isoformat(),
+            "release_date": release_day.isoformat() if release_day else None,
             "anchor_source": resolved.target.anchor_source,
             "anchor_reviewed": resolved.target.reviewed,
             **(
                 {
                     "dossier_id": str(resolved.target.dossier_id),
-                    "brand_label": resolved.target.product.brand.display_name or resolved.target.product.brand_id,
+                    "brand_label": (
+                        resolved.target.product.brand.display_name or resolved.target.product.brand_id
+                        if resolved.target.product.brand_id else None
+                    ),
                     "milestone_kind": resolved.target.milestone_kind,
                     "claim_id": str(resolved.target.claim_id),
                     "review_id": str(request.target.review_id)

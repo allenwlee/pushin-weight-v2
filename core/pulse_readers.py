@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -1052,12 +1052,20 @@ def release_page(*, cursor=None, limit=PAGE_SIZE):
         if len(reported_categories) == 1 and not category_incomplete:
             category, = reported_categories
             category_source = "saved_finding"
+        launch_day = days[row["id"]][0]
+        novelty = novelties.get(row["id"])
+        if (
+            novelty in (None, "new_release")
+            and launch_day
+            and (row["first_seen_at"].astimezone(UTC).date() - launch_day).days > 90
+        ):
+            novelty = "historical_release"
         entries.append(
             {
                 "id": str(row["id"]),
                 "name": name or (product["name"] if product else None),
                 "has_pulse_finding": row["has_pulse_finding"],
-                "novelty": novelties.get(row["id"]),
+                "novelty": novelty,
                 "has_historical_launch": novelties.get(row["id"]) == "availability_update"
                 and bool(days[row["id"]][0]) and product_id is not None,
                 "review_state": row["snapshot_review__review_state"] or "pending",

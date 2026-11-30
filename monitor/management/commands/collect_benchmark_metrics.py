@@ -20,7 +20,7 @@ from scripts.benchmark_download_collector.identity import days
 
 
 class Command(BaseCommand):
-    stealth_options = ("http_client", "initial_release_reading")
+    stealth_options = ("http_client", "initial_release_reading", "require_pulse_scope")
     help = "Collect a reviewed source into shared metric history; requires --apply."
 
     def add_arguments(self, parser):
@@ -141,6 +141,7 @@ class Command(BaseCommand):
                 claim = claim_job(
                     job.pk, typed=True, expected_slot=options["slot"],
                     initial_release_reading=options.get("initial_release_reading", False),
+                    require_pulse_scope=options.get("require_pulse_scope", False),
                 )
                 with fenced_run(claim) as (_, active):
                     require(options["slot"] is None or active.scheduled_slot_at == aware_instant(options["slot"]),
@@ -245,7 +246,11 @@ class Command(BaseCommand):
                                 "config", "text_style_control"
                             ),
                         )
-                    if (options["job"] and job.job_key.startswith(("release-metric:", "release-history:"))
+                    if (options["job"] and (
+                        options.get("require_pulse_scope")
+                        or options.get("initial_release_reading")
+                        or job.job_key.startswith(("release-metric:", "release-history:"))
+                    )
                             and source in {"openrouter", "arena"} and result.get("status") == "ok"):
                         from core.model_history_publications import (
                             select_publication_rows,

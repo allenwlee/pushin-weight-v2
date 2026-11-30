@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -2305,7 +2305,7 @@ def test_fast_classification_is_saved_before_slow_sibling_finishes(monkeypatch):
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_source_named_existing_hf_product_resolves_only_when_unique(monkeypatch, ambiguous):
+def test_repository_namesake_stays_pending_without_publisher_evidence(monkeypatch, ambiguous):
     from core.product_identity import resolve_saved_release_finding
 
     state, runner, _ = setup_cycle(monkeypatch)
@@ -2320,17 +2320,13 @@ def test_source_named_existing_hf_product_resolves_only_when_unique(monkeypatch,
     runner._run_post_fetch([], run_id="hf-exact-identity")
     rows = read_publication_findings(state.pk)
     assert rows and len(rows) == 1
+    assert not rows[0]["finding"].get("issuer_evidence")
     outcome = resolve_saved_release_finding(claim_id=rows[0]["anchor_claim_id"])
-    if ambiguous:
-        assert outcome["status"] == "unresolved"
-    else:
-        assert outcome["status"] == "matched"
-        assert outcome["product_id"] == product.pk
-        from core.pulse_readers import release_page
-
-        entry = next(row for row in release_page()["entries"] if row["id"] == outcome["dossier_id"])
-        assert entry["product_key"] == str(product.product_key)
-        assert entry["brand"]["id"] == "qwen"
+    assert outcome["status"] == "unresolved"
+    assert outcome["product_id"] is None
+    assert not models.EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=state.pk, reported_product_id=product.pk,
+    ).exists()
 
 
 def test_unresolved_release_retry_preserves_previous_selected_release(monkeypatch):
@@ -3561,3 +3557,443 @@ def test_classified_research_model_preserves_reported_lab_and_exact_project_lead
         from core.product_release_acquisition import queue_github_repository
         assert queue_github_repository(links.get().pk).targets.get().native_identifier == repo
     assert not models.PostBrandProduct.objects.filter(post=post).exists()
+
+
+@pytest.fixture
+def pulse_loop3_trial(monkeypatch, tmp_path, settings):
+    from io import StringIO
+    from pathlib import Path
+
+    from tests.test_u18_two_role_foundation import FixedSlotTwoRoleTransport
+
+    class ReleaseTransport(FixedSlotTwoRoleTransport):
+        def messages_create(self, **kwargs):
+            response = super().messages_create(**kwargs)
+            for decision in response["decisions"].values():
+                if "post_types" in decision:
+                    decision["post_types"] = ["releases_updates"]
+            return response
+
+    clock = [timezone.now()]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    # Keep this proof at the evidence writer; the coordinator owns P2.
+    monkeypatch.setattr("monitor.pulse_processing.process_saved_findings", dict)
+    monkeypatch.setattr("core.product_release_acquisition.dispatch_due_recovery", dict)
+    monkeypatch.setattr("core.product_release_acquisition._dispatch_if_enabled", lambda job: None)
+    monkeypatch.setattr(cycle, "_requeue_recent_incomplete_translations", lambda **kwargs: 0)
+    call_command("seed_i18n_labels", verbosity=0, stdout=StringIO())
+    transport = ReleaseTransport()
+    cfg = _cfg()
+    cfg.llm.classifier_pipeline = "two_role"
+    cfg.targeted_extraction.enabled = True
+    runner = cycle.CycleRunner(cfg=cfg, _post_fetch_clients={"translation": None, "classification": transport})
+    data = json.loads(Path(__file__).with_name("golden").joinpath("pulse_loop3_saved_releases.json").read_text())
+
+    def insert(key):
+        row = deepcopy(data[key]["post"])
+        brand_ids = row.pop("brand_ids")
+        row["created_at"] = datetime.fromisoformat(row["created_at"])
+        post = models.Post.objects.create(**row, lang="en", lang_detected="en")
+        for nickname in brand_ids:
+            brand, _ = models.Brand.objects.get_or_create(
+                nickname=nickname, defaults={"display_name": nickname, "is_sentinel": nickname == "_unattributed"},
+            )
+            models.PostBrand.objects.create(post=post, brand=brand)
+        models.PostEnrichmentState.objects.create(post=post, translation_status="succeeded")
+        return post
+
+    return data, insert, runner, transport, clock
+
+
+@pytest.mark.parametrize(("key", "name", "repo"), [
+    ("viggle", "Viggle Remake", "Viggle/Viggle-Remake"),
+    ("chatr", "Qwen Image 2.1 Uncensored", "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized"),
+])
+def test_pulse_loop3_saved_answer_publishes_supported_offering(pulse_loop3_trial, key, name, repo):
+    from core.targeted_extraction import _hash
+
+    data, insert, runner, transport, clock = pulse_loop3_trial
+    post = insert(key)
+    records = data[key]["receipt"]["release_records"]
+    requests = []
+
+    def saved_answer(*_):
+        requests.append(True)
+        return {"records": deepcopy(records)}
+
+    runner._targeted_extraction_calls["model_release_extraction"] = saved_answer
+    runner._run_post_fetch([], run_id=f"{key}-saved-answer")
+    state = models.TargetedExtractionState.objects.get(post=post)
+    assert state.status == "succeeded", state.last_error_code
+    assert state.result_hash == _hash(records)
+    [saved] = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == name
+    assert saved["finding"]["candidate_repo_id"] == repo
+    assert saved["finding"]["assertions"][0]["source_excerpt"] == records[0]["source_excerpt"]
+    assert not models.EventDossierClaim.objects.filter(
+        event_dossier_source__post=post, assertion_text__in=[row["model_name"] for row in records[1:]],
+    ).exists()
+    feed = list(models.PostBrandClassificationState.objects.filter(post=post).values_list("selected_final_judgment_id", flat=True))
+    assert feed and all(feed)
+    claims = models.EventDossierClaim.objects.filter(event_dossier_source__post=post).count()
+
+    clock[0] += timedelta(minutes=6)
+    runner._run_post_fetch([], run_id=f"{key}-repeat")
+    assert len(requests) == 1 and len(transport.calls) == 2
+    assert read_publication_findings(post.pk) == (saved,)
+    assert models.EventDossierClaim.objects.filter(event_dossier_source__post=post).count() == claims
+
+    # Replaying the answer in the same publication generation also exercises the writer.
+    models.TargetedExtractionState.objects.filter(pk=state.pk).update(status="failed", updated_at=clock[0] - timedelta(minutes=5))
+    runner._run_post_fetch([], run_id=f"{key}-saved-answer")
+    assert len(requests) == 2 and len(transport.calls) == 2
+    assert read_publication_findings(post.pk) == (saved,)
+    assert models.EventDossierClaim.objects.filter(event_dossier_source__post=post).count() == claims
+
+
+def test_pulse_loop3_transport_failure_retries_only_due_release(pulse_loop3_trial):
+    from x_monitor.deepinfra import DeepInfraRetryableError
+
+    data, insert, runner, transport, clock = pulse_loop3_trial
+    done = insert("workforge")
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {
+        "records": data["workforge"]["receipt"]["release_records"],
+    }
+    runner._run_post_fetch([], run_id="workforge-before-hy")
+    original = read_publication_findings(done.pk)
+    [workforge] = original
+    assert workforge["finding"]["observed_name"] == "WorkForge"
+    assert workforge["finding"]["category"] == "other"
+    completed = models.TargetedExtractionState.objects.get(post=done)
+    hy = insert("hy_nomas")
+    requests = []
+
+    def hy_answer(*_):
+        requests.append(True)
+        if len(requests) == 1:
+            raise DeepInfraRetryableError("offline transport fixture")
+        return {"records": [{
+            "model_name": "Hy-Nomas", "brand_id": "hunyuan", "categories": ["model-other"],
+            "novelty": "new_release", "publisher_relation": "source_author",
+            "source_excerpt": "Introducing Hy-Nomas: An Open Source Free-Form Interactive Video World Model",
+        }]}
+
+    runner._targeted_extraction_calls["model_release_extraction"] = hy_answer
+    runner._run_post_fetch([], run_id="hy-transport-failure")
+    state = models.TargetedExtractionState.objects.get(post=hy)
+    assert (state.status, state.attempts, state.last_error_code) == ("failed", 1, "DeepInfraRetryableError")
+    assert read_publication_findings(hy.pk) is None
+    assert models.PostEnrichmentState.objects.get(post=hy).classification_status == "succeeded"
+    feed_query = models.PostBrandClassificationState.objects.order_by("post_id", "brand_id")
+    feed = list(feed_query.values_list("post_id", "selected_final_judgment_id"))
+    assert len(feed) >= 2 and all(judgment for _, judgment in feed)
+    feed_calls = len(transport.calls)
+
+    clock[0] += timedelta(minutes=4, seconds=59)
+    runner._run_post_fetch([], run_id="hy-before-due")
+    assert len(requests) == 1
+    clock[0] += timedelta(seconds=1)
+    runner._run_post_fetch([], run_id="hy-due")
+    state.refresh_from_db()
+    assert (state.status, state.attempts, state.last_error_code) == ("succeeded", 2, "")
+    assert list(state.attempt_events.values_list("outcome", "error_code")) == [
+        ("failed", "DeepInfraRetryableError"), ("succeeded", ""),
+    ]
+    [finding] = read_publication_findings(hy.pk)
+    assert finding["finding"]["observed_name"] == "Hy-Nomas"
+    assert finding["finding"]["assertions"][0]["source_excerpt"] in hy.text
+    assert list(feed_query.values_list("post_id", "selected_final_judgment_id")) == feed
+    assert len(transport.calls) == feed_calls
+    assert read_publication_findings(done.pk) == original
+    assert models.TargetedExtractionState.objects.get(pk=completed.pk).updated_at == completed.updated_at
+    clock[0] += timedelta(minutes=5)
+    runner._run_post_fetch([], run_id="hy-after-success")
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("control", [
+    "ambiguous_title", "different_repo", "teacher_link", "literal_teacher_link", "unattached_link",
+])
+def test_pulse_loop3_repository_name_requires_its_own_source_link(pulse_loop3_trial, control):
+    data, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("chatr")
+    [record] = deepcopy(data["chatr"]["receipt"]["release_records"])
+    if control == "ambiguous_title":
+        post.text = "Qwen Image 2.1 (Chatr Labs)\n\n" + post.text
+    elif control == "different_repo":
+        post.entities["urls"][0]["expanded_url"] = "https://huggingface.co/chatrlabs/Another-Model"
+    elif control in {"teacher_link", "literal_teacher_link"}:
+        label = "Teacher model:\n\n"
+        url = post.entities["urls"][0]
+        link = url["expanded_url"] if control == "literal_teacher_link" else url["url"]
+        original_link = "🔗 " + url["url"]
+        teacher_link = label + "🔗 " + link
+        post.text = post.text.replace(original_link, teacher_link)
+        record["source_excerpt"] = record["source_excerpt"].replace(original_link, teacher_link)
+    else:
+        record["source_excerpt"] = record["source_excerpt"].split("\n\n🔗 ")[0]
+    post.save(update_fields=["text", "entities"])
+
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": [record]}
+    runner._run_post_fetch([], run_id=f"chatr-{control}")
+    assert models.PostEnrichmentState.objects.get(post=post).classification_status == "succeeded"
+    assert models.TargetedExtractionState.objects.get(post=post).status == "failed"
+    assert read_publication_findings(post.pk) is None
+
+
+def test_pulse_loop3_held_out_mixed_categories(pulse_loop3_trial):
+    data, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("workforge")
+    [valid] = data["workforge"]["receipt"]["release_records"]
+    extra = "Introducing WorkForge Preview, an agent training framework."
+    post.text += "\n\n" + extra
+    post.save(update_fields=["text"])
+    invalid = {**valid, "model_name": "WorkForge Preview", "source_excerpt": extra, "categories": ["invalid-category"]}
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": [invalid, valid]}
+    runner._run_post_fetch([], run_id="workforge-mixed-category")
+    assert models.TargetedExtractionState.objects.get(post=post).status == "succeeded"
+    [saved] = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == "WorkForge"
+    assert saved["finding"]["category"] == "other"
+    assert saved["finding"]["assertions"][0]["source_excerpt"] == valid["source_excerpt"]
+
+
+def test_pulse_loop3_wave_one_feed_retry_is_upstream(pulse_loop3_trial, monkeypatch):
+    from x_monitor.deepinfra import DeepInfraRetryableError
+
+    _, insert, runner, transport, clock = pulse_loop3_trial
+    wave_one_ids = {insert(key).pk for key in ("gulliver", "ernie_base", "hyra", "qwen_max")}
+    answer = transport.messages_create
+
+    def offline_feed(**_):
+        raise DeepInfraRetryableError("offline feed transport fixture")
+
+    extraction_calls = []
+
+    def empty_release(*_):
+        extraction_calls.append(True)
+        return {"records": []}
+
+    runner._targeted_extraction_calls["model_release_extraction"] = empty_release
+    monkeypatch.setattr(transport, "messages_create", offline_feed)
+    runner._run_post_fetch([], run_id="wave-one-feed-failure")
+    states = list(models.PostEnrichmentState.objects.filter(post_id__in=wave_one_ids))
+    assert all(
+        (state.classification_status, state.classification_error_code, state.classification_attempts)
+        == ("pending", "classification_transport_error", 1) for state in states
+    )
+    assert all(state.classification_next_attempt_at == clock[0] + timedelta(minutes=5) for state in states)
+    assert extraction_calls == []
+    assert not models.TargetedExtractionState.objects.filter(post_id__in=wave_one_ids).exists()
+
+    monkeypatch.setattr(transport, "messages_create", answer)
+    clock[0] += timedelta(minutes=4, seconds=59)
+    runner._run_post_fetch([], run_id="wave-one-before-feed-due")
+    assert transport.calls == [] and extraction_calls == []
+    clock[0] += timedelta(seconds=1)
+    runner._run_post_fetch([], run_id="wave-one-feed-due")
+    assert len(extraction_calls) == 4
+    assert models.PostEnrichmentState.objects.filter(
+        post_id__in=wave_one_ids, classification_status="succeeded", classification_attempts=2,
+    ).count() == 4
+
+
+def test_pulse_loop3_literal_repository_link_uses_prose_name(pulse_loop3_trial):
+    from core.classified_product_releases import targeted_release_findings
+
+    data, insert, _, _, _ = pulse_loop3_trial
+    post = insert("chatr")
+    [record] = deepcopy(data["chatr"]["receipt"]["release_records"])
+    link = post.entities["urls"][0]
+    post.text = post.text.replace(link["url"], link["expanded_url"])
+    record["source_excerpt"] = record["source_excerpt"].replace(link["url"], link["expanded_url"])
+    [finding] = targeted_release_findings(post=post, tweet={"text": post.text}, records=[record])
+    assert finding["observed_name"] == "Qwen Image 2.1 Uncensored"
+    assert finding["candidate_repo_id"] == record["candidate_repo_id"]
+
+
+@pytest.mark.parametrize("duplicate_category", ["model-other", "other"])
+def test_targeted_writer_keeps_supported_siblings_when_a_record_repeats(pulse_loop3_trial, duplicate_category):
+    _, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("viggle")
+    alpha = "Introducing Alpha, an open image model."
+    beta = "Introducing Beta, a second open image model."
+    post.text = f"{alpha}\n{beta}"
+    post.save(update_fields=["text"])
+    record = {"model_name": "Alpha", "source_excerpt": alpha, "novelty": "new_release",
+              "categories": ["model-other"]}
+    records = [
+        record,
+        {**record, "categories": [duplicate_category]},
+        {**record, "model_name": "Beta", "source_excerpt": beta},
+        {**record, "model_name": "Unauthored offering"},
+    ]
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": records}
+    runner._run_post_fetch([], run_id="repeated-offering")
+    state = models.TargetedExtractionState.objects.get(post=post)
+    assert state.status == "succeeded", state.last_error_code
+    saved = read_publication_findings(post.pk)
+    expected = ["Alpha", "Beta"] if duplicate_category == "model-other" else ["Beta"]
+    assert sorted(row["finding"]["observed_name"] for row in saved) == expected
+
+
+@pytest.mark.parametrize("known_company_line", [False, True])
+def test_targeted_writer_attributes_named_lab_launch_to_issuer(pulse_loop3_trial, known_company_line):
+    from core.product_release_detection_queue import drain_posts
+
+    _, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("viggle")
+    statement = "Baidu’s ERNIE team open-sourced HiUni, an image generation model."
+    post.text = statement
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    post.save(update_fields=["text", "tweet_url"])
+    brand = models.Brand.objects.create(nickname="ernie", display_name="Baidu ERNIE")
+    company = models.Company.objects.create(nickname="baidu")
+    if known_company_line:
+        models.BrandCompany.objects.create(brand=brand, company=company)
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": [{
+        "model_name": "HiUni", "source_excerpt": statement, "novelty": "new_release",
+        "organization_name": "ERNIE", "publisher_relation": "source_author",
+        "categories": ["model-other"],
+    }]}
+    runner._run_post_fetch([], run_id="reported-lab-offering")
+    [saved] = read_publication_findings(post.pk)
+    issuer = saved["finding"]["issuer_evidence"]
+    assert issuer["relation"] == "attributed_party"
+    assert issuer["observed_name"] == "Baidu’s ERNIE team"
+    assert issuer["source_excerpt"] == statement
+    assert issuer["source_locator"] == post.tweet_url
+    assert saved["finding"].get("brand_id") == (brand.pk if known_company_line else None)
+    assert drain_posts(post_ids=[post.pk], classified_only=True)["processed"] == 1
+    assert list(models.PostBrandProduct.objects.filter(post=post).values_list("brand_id", flat=True)) == (
+        [brand.pk] if known_company_line else []
+    )
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_p2_reaches_company_via_existing_official_brand(monkeypatch, confirmed):
+    from core.product_release_detection_queue import drain_posts
+
+    state, runner, _ = setup_cycle(monkeypatch, official=True)
+    company = models.Company.objects.create(nickname="release-publisher-company")
+    models.CompanyAccount.objects.create(
+        company=company, account=state.post.author, role_id="official", ownership_confirmed=confirmed,
+    )
+    runner._run_post_fetch([], run_id="existing-official-publisher-company")
+    outcome = drain_posts(post_ids=[state.pk], classified_only=True)
+    assert outcome["processed"] == 1, outcome
+    product = models.PostBrandProduct.objects.get(post_id=state.pk).product
+    assert product.brand_id == "qwen"
+    assert list(product.brand.companies.values_list("company_id", flat=True)) == (
+        [company.pk] if confirmed else []
+    )
+    drain_posts(post_ids=[state.pk], classified_only=True)
+    assert models.BrandCompany.objects.filter(brand_id="qwen", company=company).count() == int(confirmed)
+
+
+@pytest.mark.parametrize("native_first", [False, True])
+def test_paired_release_repo_keeps_the_derivative_product_in_both_orders(
+    pulse_loop3_trial, native_first, tmp_path,
+):
+    import httpx
+
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+    from core.product_release_detection_queue import drain_posts
+    from monitor import pulse_control
+    from tests.publisher_fixtures import hf_publisher
+
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    data, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("chatr")
+    post.author = models.Account.objects.create(author_id="10378056", handle=post.author_handle)
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    post.save(update_fields=["author", "tweet_url"])
+    brand = models.Brand.objects.create(nickname="chatr-labs", display_name="Chatr Labs")
+    company = models.Company.objects.create(nickname="chatr-labs")
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    hf = hf_publisher(namespace="chatrlabs", company=company, confirmed=True)
+    models.PostBrand.objects.create(post=post, brand=brand)
+    [record] = data["chatr"]["receipt"]["release_records"]
+    name = "Qwen Image 2.1 Uncensored"
+    repo = record["candidate_repo_id"]
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": [record]}
+    runner._run_post_fetch([], run_id="source-paired-repo")
+    [saved] = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == name
+    job_links = models.EventDossierClaimCollectionJob.objects.filter(claim_id=saved["anchor_claim_id"])
+    assert list(job_links.values_list("job__targets__native_identifier", flat=True)) == [repo]
+
+    if not native_first:
+        assert drain_posts(post_ids=[post.pk], classified_only=True)["processed"] == 1
+    payload = {
+        "id": repo, "author": "chatrlabs", "private": False,
+        "sha": "ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe", "_id": "6b0400ad0d321c6d6c870687",
+        "createdAt": "2026-11-23T09:00:29.000Z", "likes": 472, "downloads": 4711,
+    }
+
+    def response(request):
+        assert request.url.path == f"/api/models/{repo}"
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        result = drain_due_hf_acquisitions(client=client, execute=True)
+    assert result["selected"] == 1, result
+    [capture] = result["jobs"]
+    assert capture["outcome"] == "found", json.dumps(capture)
+    assert capture["integration"]["status"] == "complete", json.dumps(capture)
+    if native_first:
+        assert drain_posts(post_ids=[post.pk], classified_only=True)["processed"] == 1
+    product = models.PostBrandProduct.objects.get(post=post).product
+    assert product.repo_id == repo, (result, list(models.Product.objects.values("id", "repo_id", "brand_id")),
+        models.PostBrandProduct.objects.get(post=post).source_evidence)
+    assert models.Product.objects.filter(repo_id=repo).count() == 1
+    assert not models.Product.objects.filter(display_name=name).exclude(pk=product.pk).exists()
+    assert models.CollectionObservation.objects.filter(
+        source_identifier=repo, product=product, projection_kind="hf-release-exact-v1",
+    ).exists()
+    mapping = models.SourceSubjectMapping.objects.get(purpose="catalog", external_identifier=repo)
+    assert mapping.subject.product_id == product.product_key
+    assert mapping.publisher_account_id == hf.account_id
+
+
+def test_extractor_candidate_cannot_queue_a_comparator_link(pulse_loop3_trial):
+    data, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("chatr")
+    [record] = deepcopy(data["chatr"]["receipt"]["release_records"])
+    first = "Introducing Image Studio, a new image model based on Qwen 2.1."
+    post.text = first + "\nBase repository: " + post.text.splitlines()[-1].removeprefix("🔗 ")
+    post.save(update_fields=["text"])
+    record.update(model_name="Image Studio", source_excerpt=first)
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": [record]}
+    runner._run_post_fetch([], run_id="unrelated-comparator-repo")
+    [saved] = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == "Image Studio"
+    assert not saved["finding"].get("candidate_repo_id")
+    assert not models.EventDossierClaimCollectionJob.objects.filter(claim_id=saved["anchor_claim_id"]).exists()
+
+
+def test_guide_only_statement_does_not_create_a_second_model(pulse_loop3_trial):
+    _, insert, runner, _, _ = pulse_loop3_trial
+    post = insert("viggle")
+    launch = "Kling 4.0 launched Oct 15"
+    guide = "the official Image 4.0 guide is live"
+    post.text = f'Still seeing “Kling 3.0” or “Image 4.0 coming soon” in AI guides? {launch}; {guide}.'
+    post.save(update_fields=["text"])
+    common = {"novelty": "new_release", "publisher_relation": "source_author", "categories": ["model-other"],
+              "release_precision": "day", "release_value": "2024-10-15"}
+    records = [
+        {**common, "model_name": "Kling 4.0", "source_excerpt": launch},
+        {**common, "model_name": "Image 4.0", "source_excerpt": guide},
+        {**common, "model_name": "Image 4.0 guide", "source_excerpt": guide, "categories": ["other"]},
+    ]
+    runner._targeted_extraction_calls["model_release_extraction"] = lambda *_: {"records": records}
+    runner._run_post_fetch([], run_id="kling-guide-separate-from-model")
+    saved = [row["finding"] for row in read_publication_findings(post.pk)]
+    assert {(row["observed_name"], row["category"]) for row in saved} == {
+        ("Kling 4.0", "model-other"), ("Image 4.0 guide", "other"),
+    }
+    model = next(row for row in saved if row["observed_name"] == "Kling 4.0")
+    assert not model.get("issuer_evidence")
+    assert model["assertions"][0]["effective_date"] is None
