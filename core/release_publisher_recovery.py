@@ -542,6 +542,7 @@ def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profil
     from core.models import SearchQuery
     from monitor.enrichment_budget import config_fingerprint, reserve_charge
     from monitor.staging_acceptance import MAX_RARE_TYPE_SEARCH_CREDITS
+    from x_monitor.attribution import LLMCallBudgetExhausted
     from x_monitor.config import load_config
     from x_monitor.twitterapi_credentials import (
         TwitterApiCredentialPurpose,
@@ -627,6 +628,9 @@ def _metered_publisher_lookup(handle, product, budget, report_id=None, *, profil
         rows, _ = api.run_search(
             query, max_results=20, max_pages=1
         )
+    except LLMCallBudgetExhausted as exc:
+        logging.getLogger(__name__).info("Publisher lookup deferred for report %s: %s", report_id, exc)
+        return []
     except (
         RequestException,
         TimeoutError,

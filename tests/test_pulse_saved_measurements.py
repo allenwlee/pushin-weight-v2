@@ -442,6 +442,7 @@ def test_saved_ernie_posts_reach_chart_without_review(hf_source, chart, client, 
 def test_pending_launch_card_shows_new_zero_after_an_empty_cached_response(
     hf_source, replay_clock, settings, request, monkeypatch,
 ):
+    import json
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlsplit
 
@@ -520,7 +521,9 @@ def test_pending_launch_card_shows_new_zero_after_an_empty_cached_response(
             assert reading["value"] == "0" and reading["observed_at"] == observed_at.isoformat()
             assert page.locator("#ce-pending-launch").inner_text() == pending_text
             assert page.locator("#ce-latest").is_visible()
-            assert "0" in page.locator("#ce-latest-values").inner_text()
+            item = page.locator("#ce-latest-values li")
+            assert "0" in item.inner_text()
+            assert json.loads(item.get_attribute("data-observation")) == reading
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         browser.close()
 

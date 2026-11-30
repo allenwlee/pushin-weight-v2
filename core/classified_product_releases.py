@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from core.models import (
     PostBrandClassificationState,
 )
 from core.product_release_findings import (
+    MODEL_CATEGORIES,
     SCHEMA,
     FindingLimits,
     cited_builder,
@@ -380,12 +382,29 @@ def _source_bound_findings(post, tweet, findings):
     return bound
 
 
+def _bind_multiple_offering_repositories(post, findings):
+    """Carry a uniquely cited native target with the corresponding finding."""
+    if len(findings) < 2:
+        return
+    selected = []
+    for finding in findings:
+        candidate = finding.get("candidate_repo_id")
+        if not candidate and finding["category"] in MODEL_CATEGORIES:
+            candidate = next(iter(own_hf_repository_links(post, finding)), None)
+        selected.append(candidate)
+    counts = Counter(repo.casefold() for repo in selected if repo)
+    for finding, repo in zip(findings, selected, strict=True):
+        if repo and not finding.get("candidate_repo_id") and counts[repo.casefold()] == 1:
+            finding["candidate_repo_id"] = repo
+
+
 def prepare_publication_findings(*, post, tweet, result):
     """Bind the complete answer once, before its final judgment is persisted."""
     if (result.get("release_findings_version") != SCHEMA
             or not isinstance(result.get("release_findings"), (tuple, list))):
         raise ValueError("classification_release_findings_missing")
     findings = _source_bound_findings(post, tweet, result["release_findings"])
+    _bind_multiple_offering_repositories(post, findings)
     return findings, _output_manifest(findings)
 
 
@@ -492,20 +511,32 @@ def replay_saved_publisher(finding, post):
     if not locator:
         return finding
     issuer = finding.get("issuer_evidence") or {}
+    witnesses = {a["source_excerpt"] for a in finding.get("assertions", ())
+                 if a.get("source_locator") == locator and a.get("source_excerpt") in (post.text or "")}
+    issuer_excerpt = issuer.get("source_excerpt")
+    if (issuer.get("relation") == "attributed_party" and issuer.get("source_locator") == locator
+            and issuer_excerpt and issuer_excerpt in (post.text or "")):
+        witnesses.add(issuer_excerpt)
+    subjects = {(publisher, handle, quote) for quote in witnesses
+                for publisher, handle in _named_launch_publishers(name, quote)}
+    named_publishers = {(publisher, handle) for publisher, handle, _ in subjects}
     if issuer.get("relation") == "attributed_party" and issuer.get("observed_name"):
+        if not issuer.get("observed_handle") and len(named_publishers) == 1:
+            publisher, handle, quote = min(subjects)
+            if (handle and handle != (post.author_handle or "").casefold()
+                    and publisher.casefold() == issuer["observed_name"].casefold()
+                    and cited_publisher_handle(publisher, post.text, offering=name) == handle):
+                return {**finding, "issuer_evidence": {
+                    **issuer, "observed_handle": handle, "source_excerpt": quote, "source_locator": locator,
+                }}
         if (finding.get("category") == "other"
                 and not issuer.get("observed_handle") and issuer.get("source_locator") == locator
-                and issuer.get("source_excerpt") and issuer["source_excerpt"] in (post.text or "")):
+                and issuer_excerpt and issuer_excerpt in (post.text or "")):
             handle = cited_publisher_handle(issuer["observed_name"], post.text)
             quote = cited_release_sentence(post.text, name, issuer["observed_name"], handle, finding.get("version"))
             if quote and handle != (post.author_handle or "").casefold():
                 return {**finding, "issuer_evidence": {**issuer, "observed_handle": handle, "source_excerpt": quote}}
         return finding
-    witnesses = [a["source_excerpt"] for a in finding.get("assertions", ())
-                 if a.get("source_locator") == locator and a.get("source_excerpt") in (post.text or "")]
-    subjects = {(publisher, handle, quote) for quote in witnesses
-                for publisher, handle in _named_launch_publishers(name, quote)}
-    named_publishers = {(publisher, handle) for publisher, handle, _ in subjects}
     if len(named_publishers) == 1:
         pub, handle, quote = min(subjects)
         if handle != (post.author_handle or "").casefold():
@@ -706,6 +737,83 @@ def offering_hf_repositories(post, name, excerpts=()):
         ):
             names.add(repo)
     return names
+
+
+def own_hf_repository_links(post, finding):
+    """Find an exact repository URL in the offering’s own source evidence."""
+    from core.product_verification import _repo_from_hf_url
+    from core.release_publisher_recovery import _urls
+
+    locator = _saved_locator(post)
+    if not locator:
+        return set()
+    excerpts = [
+        row["source_excerpt"] for row in finding["assertions"]
+        if row["source_locator"] == locator
+        and row["source_excerpt"] in (post.text or "")
+        and row["claim_kind"] in {"announcement", "availability", "release_report", "source_stated_release"}
+    ]
+    links = {
+        repo.casefold() for excerpt in excerpts
+        for url in _urls({"text": excerpt, "entities": post.entities})
+        if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
+    }
+    matches = offering_hf_repositories(post, finding["observed_name"], excerpts)
+    if len({repo.casefold() for repo in matches}) != 1:
+        return set()
+    repo = min(matches)
+    return {repo} if repo.casefold() in links else set()
+
+
+_PRINTED_HF_WEIGHTS = re.compile(
+    r"^\s*(?:the\s+)?weights\s+are\s+(?:now\s+)?(?:available\s+)?"
+    r"on\s+Hugging\s*Face\s*(?:under\s+[^()\r\n]{1,64})?"
+    r"\((?P<repo>[^()\r\n]{3,161})\)",
+    re.IGNORECASE,
+)
+
+
+def printed_hf_repositories(post, finding):
+    """Read exact native IDs given as this model’s own weights location."""
+    from core.hf_metadata_client import REPO_ID
+    from core.product_identity_locks import hf_offering_key
+
+    name = finding.get("observed_name")
+    locator = _saved_locator(post)
+    if not locator or not name or post.is_retweet or finding.get("category") not in MODEL_CATEGORIES:
+        return set()
+    source = post.text or ""
+    repos = set()
+    for assertion in finding["assertions"]:
+        excerpt = assertion["source_excerpt"]
+        if (assertion["source_locator"] != locator
+                or assertion["claim_kind"] not in {"availability", "release_signal"}
+                or assertion.get("access_channel") != "weights"):
+            continue
+        start = source.find(excerpt)
+        if start < 0 or source.find(excerpt, start + 1) != -1:
+            continue
+        prefix = source[:start].rstrip(" \t")
+        if prefix and prefix[-1] not in "\r\n.!?。！？":
+            continue
+        # Classifier excerpts can end before an alternative, so check the
+        # continuation in the original post while requiring the ID in the excerpt.
+        statement = source[start:]
+        match = _PRINTED_HF_WEIGHTS.match(statement)
+        if match is None or match.end() > len(excerpt):
+            continue
+        if re.match(r"^[,\s]*(?:or|rather than|instead of)\b", statement[match.end():], re.IGNORECASE):
+            continue
+        repo = match["repo"]
+        if not REPO_ID.fullmatch(repo):
+            continue
+        basename = hf_offering_key(repo.split("/", 1)[1])
+        if basename == hf_offering_key(name) and all(
+            not finding.get(field) or hf_offering_key(finding[field]) in basename
+            for field in ("version", "variant")
+        ):
+            repos.add(repo)
+    return repos
 
 
 def _targeted_offering(

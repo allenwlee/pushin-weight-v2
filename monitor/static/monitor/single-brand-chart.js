@@ -245,7 +245,8 @@
             dateStyle: 'medium', timeStyle: 'long', timeZone: 'Asia/Tokyo',
           });
           const value = typeof reading.value === 'string' && /^-?\d+$/.test(reading.value) ? BigInt(reading.value) : reading.value;
-          appendText(values, 'li', `${reading.label}: ${num(value, {maximumFractionDigits: 2})} ${reading.unit} · ${latest.dataset.sourceDate}: ${dateLabel(reading.source_date)} · ${latest.dataset.captured}: ${actual}`);
+          const item = appendText(values, 'li', `${reading.label}: ${num(value, {maximumFractionDigits: 2})} ${reading.unit} · ${latest.dataset.sourceDate}: ${dateLabel(reading.source_date)} · ${latest.dataset.captured}: ${actual}`);
+          if (releaseId) item.dataset.observation = JSON.stringify(reading);
         }
         latest.hidden = !values.childElementCount;
       }

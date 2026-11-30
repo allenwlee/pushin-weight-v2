@@ -56,14 +56,17 @@ def register_hf_product(repo_id, *, defaults):
 
 
 def _cited_model_repos(post, name, finding=None):
-    from core.classified_product_releases import offering_hf_repositories
+    from core.classified_product_releases import offering_hf_repositories, printed_hf_repositories
 
     source_urls = {post.tweet_url, post.tweet_twitter_url} - {None, ""}
     excerpts = (
         row["source_excerpt"] for row in (finding or {}).get("assertions", ())
         if row["source_locator"] in source_urls
     )
-    return {repo.casefold() for repo in offering_hf_repositories(post, name, excerpts)}
+    repos = offering_hf_repositories(post, name, excerpts)
+    if finding:
+        repos.update(printed_hf_repositories(post, finding))
+    return {repo.casefold() for repo in repos}
 
 
 def _locked_catalog_products():
@@ -93,7 +96,46 @@ def _compatible_hf_identity(product, repo, publisher_id):
     )
 
 
-def _cited_catalog_model(post, finding):
+def _verified_cited_model(post, finding, claim):
+    """Reuse an already owned exact mapping when the report omits the issuer."""
+    from core.classified_product_releases import own_hf_repository_links, printed_hf_repositories
+    from core.collection_identity import dedicated_product_mapping, qualified_catalog_ownership
+    from core.models import SourceSubjectMapping
+    from core.product_release_acquisition import _source_bound_hf_repo
+
+    if (finding.get("issuer_evidence") or finding.get("brand_candidate_id")
+            or finding["novelty"] == "unresolved" or post.is_retweet):
+        return None
+    repo = _source_bound_hf_repo(claim)
+    cited = own_hf_repository_links(post, finding) | printed_hf_repositories(post, finding)
+    if not repo or {name.casefold() for name in cited} != {repo.casefold()}:
+        return None
+    mappings = list(SourceSubjectMapping.objects.filter(
+        purpose="catalog", source_id="hf", identifier_scope__code="model",
+        source_subject_kind="repository", normalized_identifier=repo.casefold(),
+    ).select_related("publisher_account", "subject")[:2])
+    if len(mappings) != 1 or not dedicated_product_mapping(mappings[0]):
+        return None
+    mapping = mappings[0]
+    account = mapping.publisher_account
+    if (account is None or account.data_source_id != "hf"
+            or account.normalized_identifier != repo.split("/", 1)[0].casefold()):
+        return None
+    product = _locked_catalog_products().filter(
+        repo_id=repo, product_key=mapping.subject.product_id,
+        product_type__code__in=MODEL_CATEGORIES,
+    ).first()
+    if (product is None or finding.get("brand_id") not in (None, product.brand_id)
+            or not _compatible_hf_identity(product, repo, account.pk)
+            or not qualified_catalog_ownership(account, product=product)
+            or not release_category_supports_product(
+                product, finding.get("category"), post_id=post.pk, name=finding["observed_name"],
+            )):
+        return None
+    return product
+
+
+def _cited_catalog_model(post, finding, *, claim):
     """Identify an existing model from its actual Hub link and independently recorded publisher."""
     from django.db.models import Q
 
@@ -105,14 +147,20 @@ def _cited_catalog_model(post, finding):
     issuer = finding.get("issuer_evidence") or {}
     repo = finding.get("candidate_repo_id")
     name = finding["observed_name"]
-    if (not repo or post.is_retweet or post.is_quote or post.quoted_status_id_id or finding.get("brand_candidate_id")
+    if (post.is_retweet or post.is_quote or post.quoted_status_id_id or finding.get("brand_candidate_id")
             or finding.get("novelty") == "unresolved"
             or issuer.get("source_locator") not in {post.tweet_url, post.tweet_twitter_url}
             or not issuer.get("source_locator") or not issuer.get("source_excerpt")
             or issuer["source_excerpt"] not in (post.text or "") or name not in issuer["source_excerpt"]):
         return None
-    # Check the saved expanded link against the source text, independently of P1's proposed ID.
-    if _cited_model_repos(post, name, finding) != {repo.casefold()}:
+    if not repo:
+        from core.product_release_acquisition import _source_bound_hf_repo
+
+        # Reuse the exact source-bound target the acquisition worker can select
+        # when the selected classifier finding leaves its repository field empty.
+        repo = _source_bound_hf_repo(claim)
+    # Verify the expanded source link before checking the independent publisher.
+    if not repo or _cited_model_repos(post, name, finding) != {repo.casefold()}:
         return None
     namespace, slug = repo.split("/")
     account = Account.objects.filter(data_source_id="hf", normalized_identifier=namespace.casefold()).first()
@@ -547,6 +595,24 @@ def resolve_saved_release_finding(*, claim_id):
     upload_source = None
     catalog_offer = None
     cited_model = None
+    if (product is None and trusted_finding and model_finding and identity_is_specific
+            and not identity_conflict and dossier.current_review_id is None and not issuer):
+        product = _verified_cited_model(post, finding, claim)
+        if product is not None:
+            from core.event_dossiers import add_claim
+
+            linked = dossier.sources.get(post_id=post.pk)
+            identity_claim = add_claim(
+                linked.pk,
+                claim_kind="release_context",
+                scope_key="pulse-self-identity-v1:" + finding["finding_key"],
+                assertion_text="Source cites the exact repository of an independently mapped Product",
+                source_excerpt=claim.source_excerpt,
+                source_locator=claim.source_locator,
+                extraction_version="pulse-product-identity-v1",
+                source_archive_id=claim.source_archive_id,
+                reported_product_id=product.pk,
+            )
     if product is None and trusted_finding and identity_is_specific and not identity_conflict and dossier.current_review_id is None:
         from core.product_availability_identity import (
             reported_existing_offer,
@@ -557,7 +623,7 @@ def resolve_saved_release_finding(*, claim_id):
         if upload_source:
             brand_id, issuer, original_claim_id = upload_source
         else:
-            cited_model = _cited_catalog_model(post, finding) if model_finding else None
+            cited_model = _cited_catalog_model(post, finding, claim=claim) if model_finding else None
             if cited_model:
                 known_product, brand_id = cited_model
                 catalog_offer = (known_product, issuer)
@@ -801,7 +867,7 @@ def resolve_saved_release_finding(*, claim_id):
         if (trusted_finding and post and issuer and issuer["relation"] == "source_author"
                 and model_finding and product.repo_id and finding["novelty"] == "availability_update"
                 and not dossier.current_review_id):
-            cited_model = cited_model or _cited_catalog_model(post, finding)
+            cited_model = cited_model or _cited_catalog_model(post, finding, claim=claim)
             if cited_model and (cited_model[0].pk, cited_model[1]) == (product.pk, product.brand_id):
                 _record_linked_weights_update(linked, claim, finding, product, post)
         from core.product_identity_locks import lock_product_evidence_names

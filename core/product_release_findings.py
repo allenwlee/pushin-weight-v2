@@ -34,6 +34,18 @@ _TEMPORAL_FIELDS = {
 }
 
 
+def explicitly_disclaims_release(finding):
+    """A finding with only explicit negative assertions carries no release evidence."""
+    missing_milestone = re.compile(
+        r"\bno explicit (?:product )?(?:release|launch|availability)"
+        r"(?: or (?:release|launch|availability)){0,2} (?:statement|announcement|claim)"
+        r" (?:is|was) (?:made|given|stated)[.!]?$",
+        re.IGNORECASE,
+    )
+    assertions = finding["assertions"]
+    return bool(assertions) and all(missing_milestone.search(row["assertion_text"].strip()) for row in assertions)
+
+
 def model_guide_only(finding):
     """Check whether every selected model assertion describes its guide."""
     name = finding.get("observed_name")
@@ -334,3 +346,38 @@ def parse_release_findings(value, *, source, passages, allowed_channels, limits)
             "assertions": tuple(facts),
         })
     return tuple(normalized)
+
+
+def select_supported_release_findings(value, *, source, passages, allowed_channels, limits):
+    """Retain independent valid findings from a bounded classifier response."""
+    options = {
+        "source": source, "passages": passages,
+        "allowed_channels": allowed_channels, "limits": limits,
+    }
+    try:
+        return parse_release_findings(value, **options)
+    except (TypeError, ValueError):
+        if (not isinstance(value, dict) or set(value) != {"schema", "findings"}
+                or value["schema"] != SCHEMA or not isinstance(value["findings"], list)
+                or not isinstance(limits, FindingLimits) or len(value["findings"]) > limits.max_findings):
+            raise
+
+        accepted = {}
+        conflicts = set()
+        for raw in value["findings"]:
+            try:
+                finding, = parse_release_findings({"schema": SCHEMA, "findings": [raw]}, **options)
+            except (TypeError, ValueError):
+                continue
+            key = finding["finding_key"]
+            if key in conflicts:
+                continue
+            prior = accepted.get(key)
+            if prior is None:
+                accepted[key] = finding
+            elif prior != finding:
+                del accepted[key]
+                conflicts.add(key)
+        if not accepted:
+            raise
+        return tuple(accepted.values())

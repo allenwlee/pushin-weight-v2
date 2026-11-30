@@ -910,3 +910,240 @@ def test_saved_quote_checks_the_original_post_id_and_publisher(same_owner):
         text="Today, we’re releasing the open weights for Hy4.", created_at=today)
     found = [p.pk for p, _ in _saved_originals(author.handle, "Hy4", report)]
     assert (parent.pk in found) == same_owner
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("mode", ["found", "not_found", "ambiguous", "clipped_ambiguous", "unfunded", "exhausted"])
+def test_compressed_cold_publisher_recovery_uses_handle_cited_in_report(
+    monkeypatch, settings, tmp_path, request, mode,
+):
+    import json
+    from datetime import timedelta
+    from decimal import Decimal
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    import httpx
+    from django.core.cache.backends.locmem import LocMemCache
+    from django.utils import timezone
+    from playwright.sync_api import expect, sync_playwright
+
+    from core import models
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.classified_product_releases import read_publication_findings
+    from core.pulse_readers import release_page
+    from core.staff_assets import public_fetch
+    from monitor import enrichment_budget, pulse_control, single_brand_chart
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+    from tests.test_classified_product_releases import setup_cycle
+    from tests.test_compressed_classifier import answers
+    from x_monitor.config import load_config
+    from x_monitor.x_client import XClient
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = mode == "found"
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+
+    # Test-only authority, debited by the real budget writer.
+    window = None
+    if mode == "unfunded":
+        monkeypatch.delenv("PULSE_STAGING_BUDGET_WINDOW_ID", raising=False)
+    else:
+        cfg = load_config(Path("config.yaml"))
+        now = timezone.now()
+        window = models.EnrichmentBudgetWindow.objects.create(
+            enrichment_window_kind="pilot", starts_at=now - timedelta(minutes=1),
+            ends_at=now + timedelta(minutes=15), request_limit=1, usd_limit=Decimal("0.01"),
+            reserved_requests=int(mode == "exhausted"),
+            reserved_usd=Decimal("0.003") if mode == "exhausted" else Decimal(0),
+            config_fingerprint=enrichment_budget.config_fingerprint(cfg),
+        )
+        monkeypatch.setenv("PULSE_STAGING_BUDGET_WINDOW_ID", str(window.pk))
+    monkeypatch.setenv("X_MONITOR_DEPLOYMENT_ENVIRONMENT", "staging")
+    monkeypatch.setenv("TWITTERAPI_IO_ON_DEMAND_API_KEY", "fixture")
+    searches = []
+
+    article_url = "https://www.amini.ai/blog-post/introducing-soma"
+    article_day = timezone.now().date() - timedelta(days=2)
+    original = {
+        "author_id": "12311223344", "author_handle": "AminiTech", "author_display_name": "Amini",
+        "id": "9998762000000001", "text": f"Introducing Soma-1X Lite. {article_url}",
+        "created_at": (timezone.now() - timedelta(days=1)).isoformat(),
+        "author_url": "https://amini.ai", "tweet_url": "https://x.com/AminiTech/status/9998762000000001",
+    }
+    repository = "AminiTech/Soma-1X-lite"
+    page = ARTICLE.replace("2026-11-25", article_day.isoformat()).replace(
+        "</body>", '<a rel="me" href="https://huggingface.co/AminiTech">Official HF</a></body>',
+    ).encode()
+
+    def fetch_article(url, **kwargs):
+        assert mode == "found" and url == article_url
+        return page, url, "text/html"
+
+    monkeypatch.setattr(public_fetch, "fetch_before_deadline", fetch_article)
+
+    def search(client, query, **kwargs):
+        client.before_request(1)
+        searches.append((query, kwargs))
+        return ([original] if mode == "found" else []), {}
+
+    monkeypatch.setattr(XClient, "run_search", search)
+    wakes = []
+    monkeypatch.setattr(acquire_product_release, "apply_async", lambda **_: pytest.fail("No cited repository"))
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **message: wakes.append(message))
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2125967917942452381")
+    report = state.post
+    reporter = models.Account.objects.create(author_id="87654321", handle="southbrief")
+    sentence = (
+        "Amini (@AminiTech) released Soma-1X Lite this week, a small open model "
+        "that turns scanned documents into structured text and tables."
+    )
+    conflict = " Amini (@AminiNews) released Soma-1X Lite this week."
+    if mode == "ambiguous":
+        sentence += conflict
+    report.text = sentence + (conflict if mode == "clipped_ambiguous" else "")
+    report.author = reporter
+    report.author_handle = reporter.handle
+    report.created_at = timezone.now()
+    report.tweet_url = f"https://x.com/{reporter.handle}/status/{report.pk}"
+    report.save(update_fields=["text", "author", "author_handle", "created_at", "tweet_url"])
+
+    finding = transport.document["release_findings"]["findings"][0]
+    finding.update(observed_name="Soma-1X Lite", category="model-other")
+    finding["assertions"][0].update(
+        claim_kind="announcement", assertion_text=sentence, source_excerpt=sentence, access_channel=None,
+    )
+    finding["issuer_evidence"] = {
+        "relation": "attributed_party", "source_locator": "post",
+        "source_excerpt": sentence, "observed_name": "Amini",
+    }
+    transport.document["entities"] = []
+    original_call = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original_call(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        return answers(request, choices={"release:0:category": "model-other"},
+                       positive_keys={"release:0:issuer_supported"})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="cold-handle-ordinary-enrichment")
+
+    [published] = read_publication_findings(report.pk)
+    assert published["finding"]["issuer_evidence"]["observed_name"] == "Amini"
+    assert published["finding"]["candidate_repo_id"] is None
+    assert len(wakes) == 1
+    assert not models.BrandAccount.objects.exists()
+    assert not models.Product.objects.exists()
+    assert not models.SourceSubjectMapping.objects.exists()
+
+    if mode == "found":
+        register_definitions(sources={"hf"})
+        source = models.DataSource.objects.get(pk="hf")
+        source.enabled = True
+        source.metadata["use_policy"] = {use: decision() for use in USES}
+        source.save(update_fields=["enabled", "metadata"])
+    ready_product = None
+    if mode == "exhausted":
+        from core.collection_scheduling import take_metric_authority
+        from tests.test_collection_scheduling import scheduled
+        from tests.test_release_chart_metric_collection import release_for
+
+        ready_job = scheduled(settings)
+        take_metric_authority(ready_job.pk)
+        ready_product = ready_job.contract.mappings.get().subject.product
+        release_for(ready_product, key="ready-beside-cold-budget")
+    monkeypatch.setattr("core.release_catalog_discovery.CATALOGS", {})
+    requests = []
+
+    def fetch_hf(request):
+        if ready_product is not None:
+            assert request.url.path == "/api/models/" + ready_product.repo_id
+            return httpx.Response(200, json={
+                "id": ready_product.repo_id, "downloads": 0, "downloadsAllTime": 100,
+            })
+        assert mode == "found" and request.url.path == "/api/models/" + repository
+        requests.append(request.url)
+        return httpx.Response(200, json={
+            "id": repository, "author": "AminiTech", "private": False,
+            "_id": "6b067d23d5ae3eca49eb4edc",
+            "createdAt": (timezone.now() - timedelta(days=2)).isoformat(), "downloads": 0,
+        })
+
+    actual_client = httpx.Client
+    with monkeypatch.context() as provider:
+        provider.setattr(httpx, "Client", lambda **kwargs: actual_client(
+            transport=httpx.MockTransport(fetch_hf), **kwargs,
+        ))
+        result = recover_due_product_releases.run(**wakes[0].get("kwargs", {}))
+
+    assert result["chart_metrics"]["selected"] >= 1
+    did_search = mode in {"found", "not_found"}
+    if did_search:
+        assert len(searches) == 1
+        assert searches[0][0].casefold() == 'from:aminitech "soma-1x lite"'
+        assert searches[0][1] == {"max_results": 20, "max_pages": 1}
+    else:
+        assert searches == []
+    assert models.SearchQuery.objects.filter(query_id__startswith="pulse-publisher-search-v1:").count() == int(did_search)
+    if window is not None:
+        window.refresh_from_db()
+        assert window.reserved_requests == int(did_search or mode == "exhausted")
+        assert window.reserved_usd == (Decimal("0.003") if did_search or mode == "exhausted" else Decimal(0))
+    if mode != "found":
+        assert not models.Brand.objects.filter(nickname="amini").exists()
+        assert not models.Product.objects.filter(display_name="Soma-1X Lite").exists()
+        if ready_product is not None:
+            assert result["chart_metrics"]["applied"] == 1, result["chart_metrics"]
+            assert models.MetricValue.objects.filter(
+                observation__mapping__subject__product=ready_product, integer_value=0,
+            ).exists()
+        return
+
+    product = models.Product.objects.get(repo_id=repository)
+    assert product.display_name == "Soma-1X Lite"
+    assert product.publisher_account.normalized_identifier == "aminitech"
+    assert not models.BrandAccount.objects.filter(account=reporter).exists()
+    assert models.EventDossierClaim.objects.filter(
+        source_locator=article_url, effective_date=article_day, reported_product=product,
+    ).exists()
+    assert result["chart_metrics"]["applied"] == 1, result["chart_metrics"]
+    value = models.MetricValue.objects.get(
+        source_metric__metric_key="downloads", observation__mapping__subject__product=product,
+    )
+    assert value.integer_value == 0
+    assert report.fetched_at <= value.observation.observed_at <= report.fetched_at + timedelta(minutes=15)
+    [card] = [row for row in release_page()["entries"] if row["product_key"] == str(product.product_key)]
+    assert card["name"] == "Soma-1X Lite"
+    assert len(requests) == 2
+
+    settings.SECURE_SSL_REDIRECT = False
+    server = request.getfixturevalue("live_server")
+    monkeypatch.setattr(single_brand_chart, "cache", LocMemCache("cold-model-chart", {}))
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.continue_() if (
+            urlsplit(route.request.url).netloc == urlsplit(server.url).netloc
+        ) else route.abort())
+        page.goto(f"{server.url}/pulse?locale=en")
+        card = page.locator(".release-card").filter(has=page.get_by_role("heading", name="Soma-1X Lite", exact=True))
+        with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as received:
+            card.get_by_role("link", name="View chart").click()
+        assert received.value.status == 200, received.value.text()
+        body = received.value.json()
+        assert body["product"]["key"] == str(product.product_key)
+        [reading] = [item for item in body["latest_observations"] if item["value_id"] == value.pk]
+        assert reading["value"] == "0"
+        expect(page.locator("#ce-latest-values").get_by_text(
+            f"{reading['label']}: 0 {reading['unit']}", exact=False,
+        )).to_be_visible()
+        assert timezone.now() <= report.fetched_at + timedelta(minutes=15)
+        browser.close()

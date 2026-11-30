@@ -21,6 +21,12 @@ from tests.test_geolocation_access import (
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.django_db]
 
 
+def next_test_slot(hour, **parts):
+    now = timezone.now()
+    slot = now.replace(hour=hour, **parts)
+    return slot if slot >= now else slot + timedelta(days=1)
+
+
 def release_for(product, *, key="model", days_ago=1, exact_date=True):
     event = dossier(key)
     day = timezone.now().date() - timedelta(days=days_ago)
@@ -357,7 +363,7 @@ def test_ready_metric_keeps_dispatch_budget_when_cold_discovery_exhausts_its_sha
 
     job = scheduled(settings)
     take_metric_authority(job.pk)
-    now = timezone.now().replace(hour=13)
+    now = next_test_slot(13)
     monkeypatch.setattr(timezone, "now", lambda: now)
     product = job.contract.mappings.get().subject.product
     ready, _ = release_for(product)
@@ -400,7 +406,7 @@ def test_fresh_transport_failure_allows_only_one_bounded_next_wake(
 
     job = scheduled(settings)
     take_metric_authority(job.pk)
-    clock = [timezone.now().replace(hour=13)]
+    clock = [next_test_slot(13)]
     monkeypatch.setattr(timezone, "now", lambda: clock[0])
 
     class CaptureClock(datetime):
@@ -752,7 +758,7 @@ def test_stale_dispatch_decision_cannot_collect_an_already_completed_slot(
     )
 
     job = scheduled(settings)
-    current = timezone.now().replace(hour=14)
+    current = next_test_slot(14)
     monkeypatch.setattr(timezone, "now", lambda: current)
     take_metric_authority(job.pk)
     decision = due_job(job)
@@ -958,6 +964,57 @@ def test_publisher_page_rotates_overflow_after_first_half_hour():
     assert seen == pending
 
 
+def test_publisher_page_prioritizes_fresh_model_over_newer_non_model_findings(monkeypatch, settings):
+    from core import release_publisher_recovery
+    from core.models import EventDossierSource, Post
+    from core.product_release_dossiers import persist_classified_release_findings
+    from core.release_chart_collection import (
+        _recent_publisher_findings,
+        collect_due_release_metrics,
+    )
+    from tests.test_pulse_finding_persistence import finding
+
+    categories = ["model-llm", "model-other", *(["other", "agent", None] * 5), "model-llm"]
+    events = []
+    for index, category in enumerate(categories):
+        name = f"Offering {index}"
+        excerpt = f"Released {name}"
+        fetched_at = timezone.now()
+        if index == len(categories) - 1:
+            fetched_at -= timedelta(minutes=16)
+        with monkeypatch.context() as clock:
+            clock.setattr(timezone, "now", lambda: fetched_at)
+            post = Post.objects.create(tweet_id=str(index), text=excerpt)
+        item = finding(name=name, key=f"{index:064x}")
+        item["category"] = category
+        item["assertions"][0].update(source_excerpt=excerpt, assertion_text=excerpt)
+        persist_classified_release_findings(
+            source={"kind": "post", "id": post.pk}, revision_id="b" * 64,
+            content_fingerprint="c" * 64, findings=[item], extraction_version="test",
+        )
+        events.append(EventDossierSource.objects.get(post=post).event_dossier_id)
+
+    page = _recent_publisher_findings(timezone.now())
+
+    assert set(page[:2]) == set(events[:2])
+    assert 9 <= len(page) == len(set(page)) <= 12
+    assert events[-1] in page[2:]
+
+    visited = []
+    recover = release_publisher_recovery.recover_release_publisher
+
+    def track_recovery(event, **kwargs):
+        visited.append(event.pk)
+        return recover(event, **kwargs)
+
+    monkeypatch.setattr(release_publisher_recovery, "recover_release_publisher", track_recovery)
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("Unqualified metric request"))) as client:
+        result = collect_due_release_metrics(client=client, confirm_identities=True)
+    assert set(visited[:2]) == set(events[:2])
+    assert result["applied"] == 0
+
+
 def test_first_reading_uses_launch_evidence_saved_during_this_invocation(settings, monkeypatch):
     from core.collection_jobs import register_job
     from core.collection_scheduling import take_metric_authority
@@ -1021,7 +1078,7 @@ def test_shared_dispatcher_revalidates_model_type_after_release_job_is_linked(se
         mode="recurring",
         definition=example.definition,
     )
-    now = timezone.now().replace(hour=12)
+    now = next_test_slot(12)
     set_job_state(job.pk, "ready", now=now)
     take_metric_authority(job.pk)
     EventDossierClaimCollectionJob.objects.create(claim=evidence, job=job)
@@ -1049,7 +1106,7 @@ def test_pulse_dispatch_revalidates_linked_standard_job_at_claim(settings, monke
     from tests.product_factory import product_type_fields
 
     job = scheduled(settings)
-    now = timezone.now().replace(hour=12)
+    now = next_test_slot(12)
     monkeypatch.setattr(timezone, "now", lambda: now)
     product = job.contract.mappings.get().subject.product
     _, evidence = release_for(product, key="corrected-standard-model")
@@ -1126,7 +1183,7 @@ def test_later_post_opens_one_fresh_slot_after_same_daily_success(settings, monk
     configure_collection(spec)
     DataSource.objects.filter(pk="hf").update(enabled=True)
 
-    clock = [timezone.now().replace(hour=13, minute=0)]
+    clock = [next_test_slot(13, minute=0)]
     monkeypatch.setattr(timezone, "now", lambda: clock[0])
 
     class CaptureClock(datetime):
@@ -1213,7 +1270,7 @@ def test_reviewed_direct_adapter_refreshes_after_normal_slot(
     spec["source_configuration"] = {source: config}
     configure_collection(spec)
     DataSource.objects.filter(pk=source).update(enabled=True)
-    clock = [timezone.now().replace(hour=12, minute=15, second=0, microsecond=0)]
+    clock = [next_test_slot(12, minute=15, second=0, microsecond=0)]
     monkeypatch.setattr(timezone, "now", lambda: clock[0])
 
     class CaptureClock(datetime):

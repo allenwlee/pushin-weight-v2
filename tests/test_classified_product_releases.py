@@ -1116,13 +1116,13 @@ def test_retweeter_affiliation_does_not_identify_original_publisher():
     assert finding.get("issuer_evidence") is None
 
 
-def setup_cycle(monkeypatch, *, empty=False, sentinel=False, official=False):
+def setup_cycle(monkeypatch, *, empty=False, sentinel=False, official=False, post_id="combined-cycle"):
     call_command("seed_i18n_labels", verbosity=0)
     sample = case()
     if official:
         sample["state"]["source_text"] = "We released Qwen4 weights today."
     post = models.Post.objects.create(
-        tweet_id="combined-cycle", text=sample["state"]["source_text"],
+        tweet_id=post_id, text=sample["state"]["source_text"],
         lang="en", lang_detected="en", author_handle="QwenOfficial",
     )
     brand = models.Brand.objects.create(
@@ -2121,7 +2121,7 @@ def test_invalid_release_answer_is_not_published_as_release_only(monkeypatch):
     def broken_release_answer(**kwargs):
         result = call(**kwargs)
         if not kwargs['model'].startswith('deepseek'):
-            result['answers'].pop('release:0:category')
+            result['answers'].pop('release:0:novelty')
         return result
 
     transport.messages_create = broken_release_answer
@@ -2374,7 +2374,7 @@ def test_missing_release_answer_still_publishes_feed(monkeypatch):
     def missing_release_answer(**kwargs):
         result = original(**kwargs)
         if not kwargs['model'].startswith('deepseek'):
-            result['answers'].pop('release:0:category')
+            result['answers'].pop('release:0:novelty')
         return result
 
     transport.messages_create = missing_release_answer
@@ -3300,7 +3300,7 @@ def test_v3_retry_preserves_v2_brand_and_release_while_sibling_improves(monkeypa
     sibling.refresh_from_db()
     assert first.selected_final_judgment_id == selected_id
     assert sibling.outcome == "classified"
-    assert sibling.selected_final_judgment.prompt_version == "compressed8-pulse-merge-v4"
+    assert sibling.selected_final_judgment.prompt_version == classification_contract.COMPRESSED_CLASSIFIER_REVISIONS[2]
     assert read_publication_findings(state.pk)[0]["finding"] == old_release[0]["finding"]
     assert selected_release_revision(state.pk)["content_fingerprint"] == old_fingerprint
 
@@ -3997,3 +3997,668 @@ def test_guide_only_statement_does_not_create_a_second_model(pulse_loop3_trial):
     model = next(row for row in saved if row["observed_name"] == "Kling 4.0")
     assert not model.get("issuer_evidence")
     assert model["assertions"][0]["effective_date"] is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_compressed_enrichment_wakes_recovery_only_for_published_model(monkeypatch, settings, tmp_path, empty):
+    from monitor import pulse_control
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    state, runner, _ = setup_cycle(monkeypatch, empty=empty)
+    runner.cycle_kind = "enrichment"
+    wakes = []
+
+    def dispatch(**options):
+        assert not connection.in_atomic_block
+        assert read_publication_findings(state.pk)
+        wakes.append(options)
+
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", dispatch)
+    result = runner._run_post_fetch([], run_id="compressed-enrichment-wakeup")
+    if empty:
+        assert read_publication_findings(state.pk) == ()
+        assert not wakes
+    else:
+        assert read_publication_findings(state.pk)
+        assert result["product_release_acquisition_dispatch"]["status"] == "scheduled"
+        assert len(wakes) == 1
+        runner._run_post_fetch([], run_id="compressed-enrichment-idle")
+        assert len(wakes) == 1
+
+
+@pytest.mark.parametrize("has_launch", [False, True])
+def test_compressed_worker_preserves_referral_feed_without_promoting_it_to_a_release(
+    monkeypatch, has_launch,
+):
+    from tests.test_compressed_classifier import referral_case
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True)
+    sample, transport.document, choices = referral_case(has_launch)
+    state.post.text = sample["state"]["source_text"]
+    state.post.lang = state.post.lang_detected = "ja"
+    state.post.save(update_fields=["text", "lang", "lang_detected"])
+    runner.cycle_kind = "enrichment"
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]),
+                       positive_keys={"relevant", "target_pitch"}, choices=choices)
+
+    monkeypatch.setattr(transport, "messages_create", respond)
+    runner._run_post_fetch([], run_id="compressed-referral")
+    state.refresh_from_db()
+    assert state.classification_status == "succeeded"
+    assert models.PostBrandSignal.objects.filter(
+        post_id=state.pk, post_type_id="advertising_marketing",
+    ).exists()
+    findings = read_publication_findings(state.pk)
+    assert [row["finding"]["observed_name"] for row in findings] == (["Muse"] if has_launch else [])
+    assert models.EventDossierSource.objects.filter(post_id=state.pk).exists() is has_launch
+    assert not models.Product.objects.exists()
+    assert not models.CollectionJob.objects.filter(operation="release_acquisition").exists()
+
+
+@pytest.mark.parametrize(("novelty", "publisher", "stale_intake", "metadata_failure"), [
+    ("new_release", "Qwen", False, False),
+    ("availability_update", "Qwen", False, False),
+    ("availability_update", "Qwen", False, True),
+    ("availability_update", "Qwen", True, False),
+    ("availability_update", "Another Lab", False, False),
+])
+def test_cited_model_resolves_the_exact_target_used_by_ordinary_acquisition(
+    monkeypatch, settings, tmp_path, novelty, publisher, stale_intake, metadata_failure, request,
+):
+    from urllib.parse import urlsplit
+
+    import httpx
+    from django.core.cache.backends.locmem import LocMemCache
+    from playwright.sync_api import expect, sync_playwright
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import pulse_control, single_brand_chart
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    acquisition, recovery = [], []
+    monkeypatch.setattr(acquire_product_release, "apply_async", lambda **message: acquisition.append(message))
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **message: recovery.append(message))
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    models.DataSource.objects.get_or_create(
+        pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
+    )
+    state, runner, transport = setup_cycle(monkeypatch, post_id="1234567890123456789")
+    account = models.Account.objects.create(data_source_id="hf", external_identifier="Qwen")
+    role, _ = models.Role.objects.get_or_create(key="official")
+    models.BrandAccount.objects.create(brand_id="qwen", account=account, role=role)
+    source = (f"{publisher} released Qwen4." if novelty == "new_release"
+              else f"{publisher} made Qwen4 weights available.")
+    state.post.text = source + " https://huggingface.co/Qwen/Qwen4"
+    reporter = models.Account.objects.create(author_id="123456789", handle="ModelReporter")
+    state.post.author = reporter
+    state.post.author_handle = reporter.handle
+    state.post.tweet_url = f"https://x.com/{reporter.handle}/status/{state.pk}"
+    state.post.save(update_fields=["text", "author", "author_handle", "tweet_url"])
+    transport.document["entities"][0]["evidence"] = source
+    finding = transport.document["release_findings"]["findings"][0]
+    finding["assertions"][0]["source_excerpt"] = source
+    finding["issuer_evidence"] = {
+        "relation": "attributed_party", "source_locator": "post",
+        "source_excerpt": source, "observed_name": publisher,
+    }
+
+    original = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        response = answers(json.loads(kwargs["messages"][0]["content"]), choices={"release:0:novelty": novelty})
+        response["answers"]["release:0:issuer_supported"]["noul"] = 0.9
+        return response
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="source-bound-target")
+    saved, = read_publication_findings(state.pk)
+    assert saved["finding"]["candidate_repo_id"] is None
+    assert not models.Product.objects.filter(repo_id="Qwen/Qwen4").exists()
+    request_urls = []
+
+    def respond(request):
+        request_urls.append(request.url.path)
+        return httpx.Response(200, json={
+            "id": "Qwen/Qwen4", "author": "Qwen", "createdAt": "2026-11-29T10:00:00.000Z",
+            "private": False, "disabled": False, "_id": "0123456789abcdef01234567",
+        })
+
+    [message] = acquisition
+    recovery.clear()  # Measure the new wake from the acquisition task itself.
+    if stale_intake:
+        models.Post.objects.filter(pk=state.pk).update(fetched_at=timezone.now() - timedelta(minutes=16))
+    if metadata_failure:
+        from core import product_release_acquisition
+
+        def fail_metadata_registration(*args, **kwargs):
+            raise ValueError("expanded metadata registration unavailable")
+
+        monkeypatch.setattr(product_release_acquisition, "queue_hf_expanded_capture", fail_metadata_registration)
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    actual_client = httpx.Client
+    with monkeypatch.context() as provider:
+        provider.setattr(httpx, "Client", lambda **kwargs: actual_client(
+            transport=httpx.MockTransport(respond), **kwargs,
+        ))
+        result = acquire_product_release.run(**message["kwargs"])
+
+    assert result["jobs"][0]["integration"]["status"] == ("pending" if metadata_failure else "complete")
+    assert request_urls == ["/api/models/Qwen/Qwen4"]
+    product = models.Product.objects.get(repo_id="Qwen/Qwen4")
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=state.pk, reported_product=product,
+        scope_key__startswith="pulse-event-member-v1:",
+    ).exists() is (publisher == "Qwen")
+    assert models.SourceSubjectMapping.objects.filter(
+        source_id="hf", normalized_identifier="qwen/qwen4",
+        subject__product=product, publisher_account=account,
+    ).exists() is (publisher == "Qwen")
+
+    assert len(recovery) == int(publisher == "Qwen" and not stale_intake)
+    if stale_intake:
+        return
+    register_definitions(sources={"hf"})
+    source = models.DataSource.objects.get(pk="hf")
+    source.enabled = True
+    source.metadata["use_policy"] = {use: decision() for use in USES}
+    source.save(update_fields=["enabled", "metadata"])
+
+    def metric_response(request):
+        assert publisher == "Qwen", "Conflicting issuer must stay pending"
+        if "downloads" in request.url.params.get_list("expand"):
+            assert request.url.path == "/api/models/Qwen/Qwen4"
+            return httpx.Response(200, json={"id": "Qwen/Qwen4", "downloads": 0})
+        return httpx.Response(404)  # Additional optional metadata is unavailable in this replay.
+
+    if recovery:
+        [wake] = recovery
+        with monkeypatch.context() as provider:
+            provider.setattr(httpx, "Client", lambda **kwargs: actual_client(
+                transport=httpx.MockTransport(metric_response), **kwargs,
+            ))
+            measured = recover_due_product_releases.run(**wake.get("kwargs", {}))["chart_metrics"]
+    else:
+        with httpx.Client(transport=httpx.MockTransport(metric_response)) as client:
+            measured = collect_due_release_metrics(client=client)
+
+    assert measured["applied"] == int(publisher == "Qwen"), measured
+    values = models.MetricValue.objects.filter(
+        observation__mapping__subject__product=product, source_metric__metric_key="downloads",
+    )
+    if publisher == "Qwen":
+        value = values.get()
+        assert value.integer_value == 0
+        assert state.post.fetched_at <= value.observation.observed_at <= (
+            state.post.fetched_at + timedelta(minutes=15)
+        )
+        settings.SECURE_SSL_REDIRECT = False
+        server = request.getfixturevalue("live_server")
+        monkeypatch.setattr(single_brand_chart, "cache", LocMemCache("source-bound-model", {}))
+
+        with sync_playwright() as driver:
+            browser = driver.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.continue_() if (
+                urlsplit(route.request.url).netloc == urlsplit(server.url).netloc
+            ) else route.abort())
+            page.goto(f"{server.url}/pulse?locale=en")
+            card = page.locator(".release-card").filter(has=page.get_by_role("heading", name="Qwen4", exact=True))
+            with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as received:
+                card.get_by_role("link", name="View chart").click()
+            assert received.value.status == 200, received.value.text()
+            body = received.value.json()
+            assert body["product"]["key"] == str(product.product_key)
+            [reading] = [item for item in body["latest_observations"] if item["value_id"] == value.pk]
+            assert reading["value"] == "0"
+            expect(page.locator("#ce-latest-values").get_by_text(
+                f"{reading['label']}: 0 {reading['unit']}", exact=False,
+            )).to_be_visible()
+            browser.close()
+    else:
+        assert not values.exists()
+
+
+def test_compressed_worker_saves_independent_valid_siblings(monkeypatch):
+    from tests.test_compressed_classifier import sibling_findings_case
+
+    state, runner, transport = setup_cycle(monkeypatch)
+    sample, transport.document = sibling_findings_case()
+    state.post.text = sample["state"]["source_text"]
+    state.post.save(update_fields=["text"])
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="compressed-release-siblings")
+
+    assert {row["finding"]["observed_name"] for row in read_publication_findings(state.pk)} == {"Qwen4", "Qwen4 Lite"}
+    assert models.EventDossierSource.objects.filter(post_id=state.pk).count() == 2
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=state.pk, scope_key__startswith="pulse-finding-v1:",
+    ).count() == 2
+
+@pytest.mark.parametrize("application_vote,category", [(0.9, "other"), (0.5, None), (None, None)])
+def test_compressed_feed_keeps_application_release_and_separate_audio_model(
+    monkeypatch, application_vote, category,
+):
+    from core import product_release_acquisition
+    from core.pulse_readers import release_page
+
+    application = (
+        "Tencent unveiled Chatterfly, which turns speech into text and can also rewrite, translate, and draft. "
+        "Tencent’s site lists it as a limited beta."
+    )
+    model = "Tencent also released the VoiceMatrix audio model as downloadable weights."
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True)
+    state.post.text = application + "\n" + model
+    state.post.save(update_fields=["text"])
+    application_finding = transport.document["release_findings"]["findings"][0]
+    application_finding.update(observed_name="Chatterfly", category="model-other")
+    application_finding["assertions"][0].update(
+        claim_kind="announcement", access_channel=None, assertion_text=application, source_excerpt=application,
+    )
+    model_finding = deepcopy(application_finding)
+    model_finding.update(observed_name="VoiceMatrix")
+    model_finding["assertions"][0].update(assertion_text=model, source_excerpt=model)
+    transport.document["release_findings"]["findings"].append(model_finding)
+    transport.document["entities"] = [
+        {"name": name, "source": "post", "evidence": excerpt}
+        for name, excerpt in (("Chatterfly", application), ("VoiceMatrix", model))
+    ]
+    original = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        choices = {f"release:{index}:category": "model-other" for index in range(2)}
+        result = answers(request, choices=choices)
+        key = "release:0:application_supported"
+        if key in result["answers"]:
+            if application_vote is None:
+                del result["answers"][key]
+            else:
+                result["answers"][key]["noul"] = application_vote
+        return result
+
+    queued = []
+    queue = product_release_acquisition.queue_after_commit
+
+    def track_model_queue(claim_id, **kwargs):
+        queued.append(models.EventDossierClaim.objects.get(pk=claim_id).assertion_text)
+        return queue(claim_id, **kwargs)
+
+    monkeypatch.setattr(product_release_acquisition, "queue_after_commit", track_model_queue)
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="application-or-model")
+
+    state.refresh_from_db()
+    assert state.classification_status == "succeeded"
+    findings = {row["finding"]["observed_name"]: row["finding"]["category"]
+                for row in read_publication_findings(state.pk)}
+    assert findings == {"Chatterfly": category, "VoiceMatrix": "model-other"}
+    cards = {row["name"]: row["category"] for row in release_page()["entries"]}
+    assert cards == findings
+    assert queued == ["VoiceMatrix"]
+
+@pytest.mark.parametrize("missing", ["category", "issuer_supported"])
+def test_compressed_worker_persists_supported_findings_with_optional_answer_missing(monkeypatch, missing):
+    from core import product_release_acquisition
+    from core.pulse_readers import release_page
+    from tests.test_compressed_classifier import sibling_findings_case
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True)
+    sample, transport.document = sibling_findings_case()
+    announcement = "Qwen released Qwen4 weights today."
+    state.post.text = announcement + " " + sample["state"]["source_text"]
+    state.post.save(update_fields=["text"])
+    findings = transport.document["release_findings"]["findings"]
+    first, lite = findings[0], findings[-1]
+    findings[:] = [first, lite]
+    first["assertions"][0].update(assertion_text=announcement, source_excerpt=announcement)
+    first["issuer_evidence"] = {
+        "relation": "attributed_party", "observed_name": "Qwen",
+        "source_locator": "post", "source_excerpt": announcement,
+    }
+    original = transport.messages_create
+    queued = []
+    queue = product_release_acquisition.queue_after_commit
+
+    def track_model_queue(claim_id, **kwargs):
+        queued.append(models.EventDossierClaim.objects.get(pk=claim_id).assertion_text)
+        return queue(claim_id, **kwargs)
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        result = original(**kwargs)
+        if "release:0:issuer_supported" in result["answers"]:
+            result["answers"]["release:0:issuer_supported"]["noul"] = 0.9
+        result["answers"].pop(f"release:0:{missing}")
+        return result
+
+    monkeypatch.setattr(product_release_acquisition, "queue_after_commit", track_model_queue)
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="optional-release-evidence-missing")
+
+    rows = {row["finding"]["observed_name"]: row["finding"]
+            for row in read_publication_findings(state.pk) or ()}
+    assert set(rows) == {"Qwen4", "Qwen4 Lite"}
+    assert rows["Qwen4 Lite"]["category"] == "model-llm"
+    assert rows["Qwen4"]["category"] == (None if missing == "category" else "model-llm")
+    assert (rows["Qwen4"].get("issuer_evidence") is None) is (missing == "issuer_supported")
+    assert {row["name"] for row in release_page()["entries"]} == set(rows)
+    assert set(queued) == ({"Qwen4 Lite"} if missing == "category" else set(rows))
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_compressed_worker_queues_distinct_links_for_each_supported_model(monkeypatch, shared):
+    import httpx
+
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="1234567890123456789")
+    first = transport.document["release_findings"]["findings"][0]
+    offerings = (("Qwen4", "Qwen/Qwen4"), ("Qwen4 Preview", "Qwen/Qwen4-Preview"))
+    document = []
+    for name, repo in offerings:
+        finding = deepcopy(first)
+        excerpt = f"We released {name} weights at https://huggingface.co/{repo}."
+        finding["observed_name"] = name
+        finding["assertions"][0].update(assertion_text=excerpt, source_excerpt=excerpt)
+        document.append(finding)
+    unrelated = deepcopy(first)
+    unrelated["observed_name"] = "Qwen4 Mini"
+    excerpt = "Qwen4 Mini is out. Compare it to https://huggingface.co/Qwen/Qwen4."
+    unrelated["assertions"][0].update(source_excerpt=excerpt, assertion_text=excerpt)
+    document.append(unrelated)
+    if shared:
+        competing = deepcopy(document[0])
+        excerpt = "Qwen4 weights are available at https://huggingface.co/Qwen/Qwen4."
+        competing["assertions"][0].update(assertion_text=excerpt, source_excerpt=excerpt)
+        document.append(competing)
+    state.post.text = "\n".join(row["assertions"][0]["source_excerpt"] for row in document)
+    state.post.tweet_url = f"https://x.com/QwenOfficial/status/{state.pk}"
+    state.post.save(update_fields=["text", "tweet_url"])
+    transport.document["entities"] = []
+    transport.document["release_findings"]["findings"] = document
+
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="multi-offering-exact-links")
+
+    selected = {row["finding"]["observed_name"]: row for row in read_publication_findings(state.pk)}
+    assert set(selected) == {"Qwen4", "Qwen4 Preview", "Qwen4 Mini"}
+    jobs = models.EventDossierClaimCollectionJob.objects.filter(
+        claim__event_dossier_source__post_id=state.pk, job__operation="release_acquisition",
+    )
+    expected = offerings[1:] if shared else offerings
+    assert set(jobs.values_list("job__targets__native_identifier", flat=True)) == {repo for _, repo in expected}
+    assert jobs.values("job_id").distinct().count() == len(expected)
+    anchors = jobs.filter(claim__scope_key__startswith="pulse-finding-v1:")
+    assert {row.claim.assertion_text for row in anchors} == {name for name, _ in expected}
+    for name, repo in expected:
+        link = anchors.get(claim_id=selected[name]["anchor_claim_id"])
+        assert link.job.targets.get().native_identifier == repo
+
+    requested = []
+
+    def metadata(request):
+        if "blobs" not in request.url.params:
+            return httpx.Response(404)
+        repo = request.url.path.removeprefix("/api/models/")
+        requested.append(repo)
+        return httpx.Response(200, json={"id": repo})
+
+    with httpx.Client(transport=httpx.MockTransport(metadata)) as provider:
+        drain_due_hf_acquisitions(client=provider, limit=3, execute=True)
+    assert sorted(requested) == sorted(repo for _, repo in expected)
+    assert set(models.CollectionObservation.objects.filter(
+        projection_kind="hf-release-exact-v1",
+    ).values_list("source_identifier", flat=True)) == set(requested)
+    assert not models.SourceSubjectMapping.objects.exists()
+
+
+@pytest.mark.parametrize("case_kind", [
+    "weights", "comparison", "parent", "ambiguous", "wrong_repository",
+    "clipped_comparison", "clipped_alternative", "after_sentence",
+])
+def test_sensenova_weights_report_uses_only_its_own_printed_repository(monkeypatch, case_kind):
+    import httpx
+
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+
+    repository = "sensenova/SenseNova-U1.6-8B-MoT"
+    name = repository.split("/", 1)[1]
+    weights = (
+        f"Weights are on Hugging Face under Apache 2.0 ({repository}), with a GGUF build."
+    )
+    lite = "An API version (U1.6 Lite) is already inside SenseTime apps such as Raccoon Work and Seko."
+    parent = models.Post.objects.create(
+        tweet_id="2127387479896461498", text=lite + " " + weights,
+        tweet_url="https://x.com/paperswithcodee/status/2127387479896461498",
+    )
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127387482857587104")
+    if case_kind == "comparison":
+        weights = f"For comparison, the teacher weights are on Hugging Face ({repository})."
+    elif case_kind == "ambiguous":
+        weights = f"Weights are on Hugging Face ({repository}) or (OtherLab/{name})."
+    primary_text = weights
+    if case_kind == "clipped_comparison":
+        primary_text = f"For comparison, the teacher {weights[0].lower() + weights[1:]}"
+        weights = weights[0].lower() + weights[1:]
+    elif case_kind == "clipped_alternative":
+        weights = f"Weights are on Hugging Face ({repository})"
+        primary_text = f"{weights} or (OtherLab/{name})."
+    elif case_kind == "after_sentence":
+        primary_text = f"The release is available. {weights}"
+    post = state.post
+    post.tweet_url = f"https://x.com/paperswithcodee/status/{post.pk}"
+    post.in_reply_to_id = parent.pk
+    post.text = (
+        ("See the original post." if case_kind == "parent" else primary_text)
+        + "\n\nCode: https://t.co/slQ3bQwecY"
+    )
+    post.entities = {"urls": [{
+        "url": "https://t.co/slQ3bQwecY", "expanded_url": "https://github.com/OpenSenseNova/SenseNova-U1",
+    }]}
+    post.save(update_fields=["tweet_url", "in_reply_to_id", "text", "entities"])
+
+    finding = transport.document["release_findings"]["findings"][0]
+    companion = deepcopy(finding)
+    finding.update(observed_name=name, novelty="availability_update", category="model-other")
+    finding["assertions"][0].update(
+        claim_kind="release_signal", assertion_text=weights, source_excerpt=weights,
+        source_locator="context_0" if case_kind == "parent" else "post",
+    )
+    companion.update(observed_name="U1.6 Lite", novelty="availability_update", category="other")
+    companion["assertions"][0].update(
+        assertion_text=lite, source_excerpt=lite, source_locator="context_0", access_channel="api",
+    )
+    transport.document["entities"] = []
+    transport.document["release_findings"]["findings"].append(companion)
+    original = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        return answers(request, choices={
+            "release:0:novelty": "availability_update", "release:0:category": "model-other",
+            "release:1:novelty": "availability_update", "release:1:category": "other",
+        })
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-sensenova-weights")
+
+    findings = {row["finding"]["observed_name"]: row for row in read_publication_findings(post.pk)}
+    assert set(findings) == {name, "U1.6 Lite"}
+    claim = models.EventDossierClaim.objects.get(pk=findings[name]["anchor_claim_id"])
+    assert claim.source_excerpt == weights
+    exact = case_kind in {"weights", "wrong_repository", "after_sentence"}
+    if exact:
+        target = claim.collection_job_links.get().job.targets.get()
+        assert target.native_identifier == repository and target.target_role == "exact_model"
+        assert claim.source_locator == post.tweet_url
+    else:
+        assert not models.EventDossierClaimCollectionJob.objects.exists()
+    assert not models.EventDossierClaim.objects.filter(scope_key__startswith="pulse-hf-source-link-v1:").exists()
+
+    requested = []
+
+    def provider(request):
+        requested.append(request.url.path)
+        identifier = "sensenova/SenseNova-U1.6-Lite" if case_kind == "wrong_repository" else repository
+        return httpx.Response(200, json={"id": identifier, "downloads": 0})
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as client:
+        drain_due_hf_acquisitions(client=client, limit=1, execute=True)
+    assert requested == ([f"/api/models/{repository}"] if exact else [])
+    assert list(models.CollectionObservation.objects.filter(
+        projection_kind="hf-release-exact-v1",
+    ).values_list("source_identifier", flat=True)) == ([repository] if case_kind in {"weights", "after_sentence"} else [])
+    assert not models.SourceSubjectMapping.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+
+@pytest.mark.parametrize("ownership_current", [True, False])
+def test_later_printed_weights_report_reuses_independently_verified_product(
+    monkeypatch, settings, tmp_path, ownership_current,
+):
+    import httpx
+
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+    from core.pulse_readers import release_page
+    from core.release_chart_collection import collect_due_release_metrics
+    from core.release_chart_handoff import resolve_pulse_chart_release
+    from monitor import pulse_control
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    monkeypatch.setattr(acquire_product_release, "apply_async", lambda **kwargs: None)
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+    repository = "Qwen/Qwen4"
+    models.DataSource.objects.get_or_create(
+        pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
+    )
+    state, runner, transport = setup_cycle(monkeypatch, post_id="1234567890123456789")
+    publisher = models.Account.objects.create(data_source_id="hf", external_identifier="Qwen")
+    reporter = models.Account.objects.create(author_id="123456789", handle="ReleaseReporter")
+    role, _ = models.Role.objects.get_or_create(key="official")
+    ownership = models.BrandAccount.objects.create(brand_id="qwen", account=publisher, role=role)
+
+    launch = "Qwen released Qwen4."
+    original = state.post
+    original.author = reporter
+    original.author_handle = reporter.handle
+    original.text = launch + " https://huggingface.co/" + repository
+    original.tweet_url = f"https://x.com/{reporter.handle}/status/{original.pk}"
+    original.save(update_fields=["author", "author_handle", "text", "tweet_url"])
+    launch_finding = transport.document["release_findings"]["findings"][0]
+    launch_finding["assertions"][0].update(source_excerpt=launch, assertion_text=launch)
+    launch_finding["issuer_evidence"] = {
+        "relation": "attributed_party", "observed_name": "Qwen",
+        "source_locator": "post", "source_excerpt": launch,
+    }
+    transport.document["entities"] = []
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-existing-model-launch")
+
+    response = {
+        "id": repository, "author": "Qwen", "createdAt": "2026-11-29T10:00:00.000Z",
+        "private": False, "disabled": False, "_id": "0123456789abcdef01234567",
+    }
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=response))) as client:
+        acquired = drain_due_hf_acquisitions(client=client, execute=True, limit=1)
+    assert acquired["selected"] == 1
+    launch_row, = read_publication_findings(original.pk)
+    launch_claim = models.EventDossierClaim.objects.get(pk=launch_row["anchor_claim_id"])
+    launch_dossier_id = launch_claim.event_dossier_source.event_dossier_id
+    known = models.SourceSubjectMapping.objects.get(source_id="hf", purpose="catalog")
+    product = known.subject.product
+    assert product.repo_id == repository and known.publisher_account == publisher
+    if not ownership_current:
+        ownership.delete()
+
+    weights = f"Weights are available on Hugging Face ({repository})."
+    later = models.Post.objects.create(
+        tweet_id="1234567890123456790", text=weights, author=reporter, author_handle=reporter.handle,
+        tweet_url=f"https://x.com/{reporter.handle}/status/1234567890123456790",
+        created_at=timezone.now(), lang="en", lang_detected="en",
+    )
+    cycle._persist_attribution(later, ["qwen"], [])
+    models.PostBrand.objects.create(post=later, brand_id="qwen")
+    models.PostEnrichmentState.objects.create(post=later, translation_status="succeeded")
+    update_finding = deepcopy(launch_finding)
+    update_finding.pop("issuer_evidence")
+    update_finding["assertions"][0].update(source_excerpt=weights, assertion_text=weights)
+    transport.document["release_findings"]["findings"] = [update_finding]
+    original_response = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original_response(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        return answers(request, choices={"release:0:novelty": "availability_update"})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner._run_post_fetch([], run_id="ordinary-later-printed-weights")
+
+    update, = read_publication_findings(later.pk)
+    assert not update["finding"].get("issuer_evidence")
+    assert models.Product.objects.count() == 1
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__post=later, reported_product=product,
+        scope_key__startswith="pulse-event-member-v1:",
+    ).exists() is ownership_current
+    assert models.EventDossierSource.objects.filter(
+        post=later, event_dossier_id=launch_dossier_id,
+    ).exists() is ownership_current
+    if not ownership_current:
+        return
+    resolved = resolve_pulse_chart_release(launch_dossier_id, cutoff=timezone.now())
+    assert resolved.product_key == product.product_key
+    assert resolved.date is None
+    assert resolved.intake_at == later.fetched_at
+    [card] = [row for row in release_page()["entries"] if row["product_key"] == str(product.product_key)]
+    assert card["id"] == str(launch_dossier_id)
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from tests.test_benchmark_use_policy import decision
+
+    register_definitions(sources={"hf"})
+    source = models.DataSource.objects.get(pk="hf")
+    source.enabled = True
+    source.metadata["use_policy"] = {use: decision() for use in USES}
+    source.save(update_fields=["enabled", "metadata"])
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+
+    def measure(request):
+        assert request.url.path == "/api/models/" + repository
+        return httpx.Response(200, json={"id": repository, "downloads": 0})
+
+    with httpx.Client(transport=httpx.MockTransport(measure)) as provider:
+        result = collect_due_release_metrics(client=provider)
+    assert result["applied"] == 1
+    value = models.MetricValue.objects.get(
+        source_metric__metric_key="downloads", observation__mapping__subject__product=product,
+    )
+    assert value.integer_value == 0
+    assert later.fetched_at <= value.observation.observed_at <= later.fetched_at + timedelta(minutes=15)

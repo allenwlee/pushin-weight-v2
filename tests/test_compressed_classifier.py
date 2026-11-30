@@ -1285,3 +1285,82 @@ def test_conflicting_identity_vote_binds_launch_and_praise_to_target(text, types
     assert brand["outcome"] == "classified"
     assert brand["post_types"] == types
     assert brand["sentiment"] == sentiment
+
+
+def referral_case(has_launch):
+    referral = "パーソナルAIエージェント「Muse」をチェックしてみよう。参加後48時間以内に[設定]で私のコードを利用すると、私たち両方が10億のMuseトークンを獲得できます。"
+    launch = "Museが本日正式にリリースされました。"
+    sample = case()
+    sample["state"]["source_text"] = (launch if has_launch else "") + referral
+    document = extraction()
+    document["entities"] = [{"name": "Muse", "source": "post", "evidence": referral}]
+    finding = document["release_findings"]["findings"][0]
+    finding.update(observed_name="Muse", novelty="unresolved", category="agent")
+    only_referral = finding["assertions"][0]
+    only_referral.update(
+        claim_kind="release_signal", access_channel=None, source_excerpt=referral,
+        assertion_text="The post presents an invitation to try Muse with a referral reward, but no explicit release or availability statement is made.",
+    )
+    if has_launch:
+        finding["assertions"].append({
+            **only_referral, "claim_kind": "announcement", "source_excerpt": launch,
+            "assertion_text": "Muse is officially launched.",
+        })
+
+    choices = {"release:0:novelty": "new_release" if has_launch else "unresolved",
+               "release:0:category": "agent"}
+    return sample, document, choices
+
+
+@pytest.mark.parametrize("has_launch", [False, True])
+def test_referral_invitation_does_not_supply_a_release(has_launch):
+    from x_monitor.compressed_classifier import run_case
+
+    sample, document, choices = referral_case(has_launch)
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return document
+        return answers(request, positive_keys={"relevant", "target_pitch"}, choices=choices)
+
+    result = run_case(sample, call, release_channels=("api", "weights"))
+    publication = result["publication_result"]
+    assert publication["release_independent_valid"]
+    assert bool(publication["release_findings"]) is has_launch
+    assert result["by_brand_fields"]["qwen"]["type:advertising_marketing"] is True
+
+
+def sibling_findings_case(*, conflicting=False):
+    from copy import deepcopy
+
+    sample = case()
+    lite = "Qwen4 Lite is now available through the API."
+    sample["state"]["source_text"] += " " + lite
+    document = extraction()
+    original, = document["release_findings"]["findings"]
+    supported_lite = deepcopy(original)
+    supported_lite["observed_name"] = "Qwen4 Lite"
+    supported_lite["assertions"][0].update(source_excerpt=lite, access_channel="api")
+    invalid = deepcopy(supported_lite)
+    invalid["assertions"][0]["source_excerpt"] = "This omitted model is not in the source."
+    repeated = deepcopy(original)
+    if conflicting:
+        repeated["category"] = "agent"
+    document["release_findings"]["findings"] += [repeated, invalid, supported_lite]
+    return sample, document
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_release_validation_preserves_supported_siblings_in_the_compressed_path(conflicting):
+    from x_monitor.compressed_classifier import run_case
+
+    sample, document = sibling_findings_case(conflicting=conflicting)
+
+    def call(provider, request, stage):
+        return document if provider == "ds" else answers(request)
+
+    result = run_case(sample, call, release_channels=("api", "weights"))["publication_result"]
+    assert result["release_independent_valid"]
+    assert [row["observed_name"] for row in result["release_findings"]] == (
+        ["Qwen4 Lite"] if conflicting else ["Qwen4", "Qwen4 Lite"]
+    )

@@ -11,6 +11,7 @@ from tests.test_compressed_classifier import answers, case, extraction
 
 @pytest.mark.parametrize(("options", "expected_max_tokens"), [({}, 65_536), ({"max_tokens": 6000}, 6000)])
 def test_selected_batch_entry_uses_two_accounted_calls_and_versioned_trace(options, expected_max_tokens):
+    from core.classification_contract import COMPRESSED_CLASSIFIER_REVISIONS
     from monitor.cycle import _BoundedClassifierClient
     from x_monitor.attribution import BrandRow, classify_batch_pragmatics_full
     from x_monitor.compressed_classifier import make_extraction_request
@@ -38,7 +39,7 @@ def test_selected_batch_entry_uses_two_accounted_calls_and_versioned_trace(optio
     assert dispatches[0]["max_tokens"] == expected_max_tokens
     assert make_extraction_request(sample, release_channels=Client.release_channels, **options)["max_tokens"] == expected_max_tokens
     assert all(row["_batch_context"]["post_ids"] == [sample["case_id"]] for row in dispatches)
-    assert result["classification_trace"]["final"]["prompt_version"] == "compressed8-pulse-merge-v4"
+    assert result["classification_trace"]["final"]["prompt_version"] == COMPRESSED_CLASSIFIER_REVISIONS[2]
     assert result["release_findings"][0]["observed_name"] == "Qwen4"
 
 

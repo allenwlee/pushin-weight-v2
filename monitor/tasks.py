@@ -20,6 +20,51 @@ from x_monitor.config import load_config
 logger = logging.getLogger(__name__)
 
 
+def _busy_release_integration(result):
+    return any((job.get("integration") or {}).get("status") == "busy" for job in result.get("jobs", ()))
+
+
+def _fresh_exact_release_capture(result):
+    from django.db.models import F
+    from django.utils import timezone
+
+    from core.models import CollectionObservation, EventDossierClaimCollectionJob
+    from core.product_release_findings import MODEL_CATEGORIES
+    from core.release_chart_collection import FRESH_READING_WINDOW
+
+    captured = next(
+        (job for job in result["jobs"]
+         if (job.get("integration") or {}).get("status") in {"complete", "pending"} and job.get("run_id")),
+        None,
+    )
+    if captured is None:
+        return False
+    products = CollectionObservation.objects.filter(
+        run_id=captured["run_id"], projection_kind="hf-release-exact-v1",
+        product__product_type__code__in=MODEL_CATEGORIES,
+    ).values("product_id")
+    now = timezone.now()
+    return EventDossierClaimCollectionJob.objects.filter(
+        job_id=captured["job_id"],
+        claim__scope_key__startswith="pulse-finding-v1:",
+        claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+        claim__event_dossier_source__claims__scope_key__startswith="pulse-event-member-v1:",
+        claim__event_dossier_source__claims__source_archive_id=F("claim__source_archive_id"),
+        claim__event_dossier_source__claims__reported_product_id__in=products,
+    ).exists()
+
+
+def _schedule_release_identity_retry(attempt):
+    from core.product_release_acquisition import dispatch_due_recovery
+
+    # Keep contention retries finite on the existing shared queue.
+    delays = (5, 15, 30)
+    if not 0 <= attempt < len(delays):
+        return False
+    dispatch_due_recovery(countdown=delays[attempt], identity_retry=attempt + 1)
+    return True
+
+
 @shared_task(
     name="monitor.tasks.acquire_product_release",
     bind=False,
@@ -38,12 +83,16 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return {"status": "disabled", "provider_calls": 0}
-    from core.product_release_acquisition import drain_due_hf_acquisitions
+    from core.product_release_acquisition import dispatch_due_recovery, drain_due_hf_acquisitions
 
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
         result = drain_due_hf_acquisitions(
             client=client, limit=1, execute=True, job_ids=[job_id]
         )
+    if _busy_release_integration(result):
+        _schedule_release_identity_retry(0)
+    elif settings.BENCHMARK_COLLECTION_ENABLED and _fresh_exact_release_capture(result):
+        dispatch_due_recovery()
     return {"status": "processed", **result}
 
 
@@ -58,7 +107,7 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
     soft_time_limit=110,
     time_limit=120,
 )
-def recover_due_product_releases() -> dict[str, object]:
+def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object]:
     """Process up to three due saved jobs; each owns its request budget."""
     from datetime import datetime
     from math import ceil
@@ -144,7 +193,10 @@ def recover_due_product_releases() -> dict[str, object]:
     mapping_progress = mapping_reconciliation.get("due_remaining") and (
         mapping_reconciliation.get("processed") or mapping_reconciliation.get("failed")
     )
-    if detection_progress or source_progress or projection_progress or mapping_progress or chart_metrics.get("fresh_due_remaining"):
+    identity_busy = detection.get("status") == "busy" or _busy_release_integration(result)
+    delayed = identity_busy and _schedule_release_identity_retry(identity_retry)
+    if not delayed and (detection_progress or source_progress or projection_progress
+                        or mapping_progress or chart_metrics.get("fresh_due_remaining")):
         dispatch_due_recovery()
     if retry_at := chart_metrics.get("fresh_retry_at"):
         delay = (datetime.fromisoformat(retry_at) - timezone.now()).total_seconds()

@@ -22,7 +22,13 @@ from core.classification_contract import (
     PRODUCT_LABEL_KEYS,
     UNTRACKED_BRAND_PROMOTION_KEYS,
 )
-from core.product_release_findings import SCHEMA, FindingLimits, parse_release_findings
+from core.product_release_findings import (
+    SCHEMA,
+    FindingLimits,
+    MODEL_CATEGORIES,
+    explicitly_disclaims_release,
+    select_supported_release_findings,
+)
 from monitor.promotion_subject_matcher import PromotionSubjectMatcher
 from x_monitor import attribution as parser
 from x_monitor.compressed_classifier_prompts import (
@@ -291,6 +297,15 @@ def _release_questions(request, findings, targets):
                          "agent": "Agent product", "harness": "Agent/model harness or orchestration tooling",
                          "other": "Other product or feature, including hardware and application features", "unknown": "Insufficient evidence"},
         }
+        request["questions"][prefix + ":application_supported"] = {
+            "type": "noul",
+            "instructions": (
+                f"Does the supplied source identify {finding['observed_name']!r} itself as an "
+                "application or end-user feature, such as a tool for dictation and drafting? "
+                "Use evidence for this named offering. Do not count an application it powers, "
+                "a demo of the model, a model's abilities, or an API serving that model."
+            ),
+        }
         for brand in targets:
             request["questions"][prefix + ":concerns:" + brand] = {
                 "type": "noul", "instructions": (
@@ -367,7 +382,7 @@ def build_jev(case, extraction_document, *, release_channels=None):
     findings, release_error = None, None
     if release_channels is not None:
         try:
-            findings = parse_release_findings(
+            findings = select_supported_release_findings(
                 document.get("release_findings") if isinstance(document, dict) else None,
                 source={"kind": "post", "id": str(case["case_id"])}, passages=source_map,
                 allowed_channels=release_channels, limits=RELEASE_LIMITS,
@@ -678,7 +693,11 @@ def finish(case, prepared, raw_jev_document):
     by_brand = {}
     identity_vetoes = {}
     errors = []
-    invalid = [key for key, answer in decoded.items() if not answer["valid"]]
+    # The milestone can be supported while type and issuer remain pending.
+    optional = {f"release:{index}:{field}"
+                for index in range(len(meta.get("release_findings") or ()))
+                for field in ("category", "application_supported", "issuer_supported")}
+    invalid = [key for key, answer in decoded.items() if not answer["valid"] and key not in optional]
     if invalid:
         errors.append("invalid_jev_answers")
     if extra:
@@ -696,7 +715,7 @@ def finish(case, prepared, raw_jev_document):
     if meta.get("release_error"):
         errors.append(meta["release_error"])
     release_valid = (findings is not None and not meta.get("release_error") and meta["context_valid"]
-                     and all(answer["valid"] for key, answer in decoded.items() if key.startswith("release:")))
+                     and not any(key.startswith("release:") for key in invalid))
     if findings is not None and not release_valid:
         errors.append("release_questions_invalid")
     if release_valid:
@@ -704,12 +723,18 @@ def finish(case, prepared, raw_jev_document):
             prefix = f"release:{index}"
             novelty = decoded[prefix + ":novelty"]["assigned"]
             category = decoded[prefix + ":category"]["assigned"]
-            if novelty == "nonrelease":
+            if novelty == "nonrelease" or explicitly_disclaims_release(finding):
                 continue
+            if category in MODEL_CATEGORIES:
+                application = decoded[prefix + ":application_supported"].get("p_yes")
+                if application is None or application == 0.5:
+                    category = "unknown"
+                elif application > 0.5:
+                    category = "other"
             issuer = finding.get("issuer_evidence")
             # An exact tie supplies no affirmative issuer evidence. Keep the
             # release itself; downstream ownership still needs account evidence.
-            if issuer is not None and decoded[prefix + ":issuer_supported"]["p_yes"] <= 0.5:
+            if issuer is not None and decoded[prefix + ":issuer_supported"].get("p_yes", 0.0) <= 0.5:
                 issuer = None
             family = finding.get("family_evidence")
             if family is not None and decoded[f"{prefix}:family_supported"]["p_yes"] <= 0.5:

@@ -9,8 +9,8 @@ import httpx
 from django.conf import settings
 from django.contrib.postgres.aggregates import BoolOr
 from django.db import connection
-from django.db.models import Exists, F, Max, OuterRef, Q, Window
-from django.db.models.functions import RowNumber
+from django.db.models import Exists, F, Max, OuterRef, Q, Value, Window
+from django.db.models.functions import Replace, RowNumber
 from django.utils import timezone
 
 from core.benchmark_metric_identity import SOURCE_STATISTICS_POLICY
@@ -603,9 +603,26 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
             ~Exists(proof), event_dossier_source__event_dossier__current_review__isnull=True,
         )
     pending = pending.order_by().values(dossier_key).annotate(latest=Max("recorded_at"))
-    # Reserve space for new launches and rotate through overflow from prior cycles.
-    fresh = list(pending.filter(latest__gte=now - timedelta(minutes=30))
-                 .order_by("-latest", dossier_key).values_list(dossier_key, flat=True)[:8])
+    # Prioritize a model still inside its intake window without treating a
+    # category on another finding or revision as evidence for this offering.
+    model_category = EventDossierClaim.objects.filter(
+        event_dossier_source_id=OuterRef("event_dossier_source_id"),
+        source_archive_id=OuterRef("source_archive_id"),
+        extraction_version=OuterRef("extraction_version"),
+        scope_key=Replace(OuterRef("scope_key"), Value("pulse-novelty-v1:"), Value("pulse-category-v1:")),
+        assertion_text__in=MODEL_CATEGORIES,
+    )
+    fresh_model = Q(
+        event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+    ) & Q(Exists(model_category))
+    # Retain the regular recent and rotating overflow turns for older or
+    # unresolved evidence. Category only affects order for the first page.
+    fresh = list(
+        pending.filter(latest__gte=now - timedelta(minutes=30))
+        .annotate(latest_fresh_model=Max("recorded_at", filter=fresh_model))
+        .order_by(F("latest_fresh_model").desc(nulls_last=True), "-latest", dossier_key)
+        .values_list(dossier_key, flat=True)[:8]
+    )
     overflow = pending.exclude(**{dossier_key + "__in": fresh}).order_by(dossier_key)
     slot = int(now.timestamp()) // 900
     fresh.extend(_rotating_dossier_page(overflow.values_list(dossier_key, flat=True), slot))

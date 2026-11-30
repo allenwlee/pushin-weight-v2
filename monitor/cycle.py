@@ -1229,6 +1229,18 @@ def _overflow_ready_fingerprint(rows, brand_ids):
     return fingerprints.pop() if len(fingerprints) == 1 else None
 
 
+def _has_published_model_findings(post_ids, *, since):
+    """Use committed findings to wake recovery once per compressed batch."""
+    from core.models import EventDossierClaim
+    from core.product_release_findings import MODEL_CATEGORIES
+
+    return EventDossierClaim.objects.filter(
+        event_dossier_source__post_id__in=post_ids,
+        scope_key__startswith="pulse-category-v1:",
+        assertion_text__in=MODEL_CATEGORIES,
+        recorded_at__gte=since,
+    ).exists()
+
 def _publish_stage1_classification(
     *,
     post_id: str,
@@ -4227,6 +4239,11 @@ class CycleRunner:
         self, kept_posts: list[dict[str, Any]], **kwargs: Any,
     ) -> dict[str, Any]:
         """Shared boundary for collection, explicit batches and the worker."""
+        compressed_wakeup_since = None
+        if (self.cycle_kind == "enrichment" and self.cfg.llm.classifier_pipeline == "compressed8_pulse_v1"
+                and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED and not self.dry_run
+                and kwargs.get("repair_manifest") is None and kwargs.get("source_collection_job_id") is None):
+            compressed_wakeup_since = django_timezone.now()
         if self.cycle_kind == "backfill" or kwargs.get("source_collection_job_id") is not None:
             result = self._process_enrichment_claim_batch(kept_posts, **kwargs)
         elif self.cycle_kind == "scheduled" and self.cfg.harvest.enrichment.mode == "worker":
@@ -4272,6 +4289,8 @@ class CycleRunner:
         if kwargs.get("repair_manifest") is None and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
             from monitor.pulse_processing import process_saved_findings
 
+            claimed_ids = set(result.get("enrichment_current_cycle_post_ids", ()))
+            claimed_ids.update(result.get("enrichment_carryover_post_ids", ()))
             source_ids = set()
             if self.cfg.llm.classifier_pipeline != "compressed8_pulse_v1":
                 from core.product_release_detection_queue import enqueue_posts
@@ -4282,8 +4301,6 @@ class CycleRunner:
                 }
                 source_ids.update(str(value) for value in (kwargs.get("post_ids") or ()))
                 if not result.get("classification_batch_wait_only"):
-                    claimed_ids = set(result.get("enrichment_current_cycle_post_ids", ()))
-                    claimed_ids.update(result.get("enrichment_carryover_post_ids", ()))
                     source_ids.update(claimed_ids.difference(result.get("classification_batch_waiting_ids", ())))
                 if source_ids:
                     try:
@@ -4299,14 +4316,17 @@ class CycleRunner:
             except Exception:
                 logger.exception("Classified Pulse recovery failed")
                 result["product_release_recovery"] = {"status": "error"}
-            if self.cycle_kind == "scheduled" or source_ids:
-                try:
+            try:
+                if self.cycle_kind == "scheduled" or source_ids or (
+                    compressed_wakeup_since is not None and claimed_ids
+                    and _has_published_model_findings(claimed_ids, since=compressed_wakeup_since)
+                ):
                     from core.product_release_acquisition import dispatch_due_recovery
 
                     result["product_release_acquisition_dispatch"] = dispatch_due_recovery()
-                except Exception:
-                    logger.exception("Post-collection release recovery dispatch failed")
-                    result["product_release_acquisition_dispatch"] = {"status": "error"}
+            except Exception:
+                logger.exception("Post-collection release recovery dispatch failed")
+                result["product_release_acquisition_dispatch"] = {"status": "error"}
         return result
 
     def _process_enrichment_claim_batch(

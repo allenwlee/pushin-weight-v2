@@ -61,7 +61,7 @@ def queue_after_commit(claim_id, *, provider="hf", exact_only=False):
     transaction.on_commit(enqueue)
 
 
-def dispatch_due_recovery(*, countdown=None):
+def dispatch_due_recovery(*, countdown=None, identity_retry=0):
     """Wake one bounded recovery task from an existing harvest, when enabled."""
     import logging
 
@@ -74,8 +74,9 @@ def dispatch_due_recovery(*, countdown=None):
         try:
             from monitor.tasks import recover_due_product_releases
 
+            options = {"kwargs": {"identity_retry": identity_retry}} if identity_retry else {}
             recover_due_product_releases.apply_async(
-                queue="trend-narratives", retry=False, countdown=countdown,
+                queue="trend-narratives", retry=False, countdown=countdown, **options,
             )
         except Exception:
             logging.getLogger(__name__).exception(
@@ -995,12 +996,14 @@ def execute_hf_name_search(job_id, *, client):
     """Execute a finite, manually authorized job and retain each physical response."""
     from datetime import timedelta
 
+    from django.db import transaction
     from django.utils import timezone
 
     from core import models
     from core.collection_capture import RequestCapture, link_request
     from core.collection_cursors import replace_scope_cursor_history
-    from core.collection_state import claim_job, fenced_run, finish_run
+    from core.collection_jobs import set_job_state
+    from core.collection_state import BusyJob, claim_job, fenced_run, finish_run
     from core.hf_metadata_client import HFMetadataClient
     from core.measurement_taxonomy import digest, require
 
@@ -1026,7 +1029,27 @@ def execute_hf_name_search(job_id, *, client):
         scope_kind="release_acquisition", scope_key="execution",
         outcome="found", enumeration_complete=True, cursor__isnull=True,
     ).exists())
-    require(prior_attempts < 3 or checkpointed, "acquisition retry limit exhausted")
+    if prior_attempts >= 3 and not checkpointed:
+        now = timezone.now()
+        with transaction.atomic():
+            current = models.CollectionJob.objects.select_for_update().get(pk=job.pk)
+            if current.last_attempt_id != job.last_attempt_id or current.last_success_id:
+                raise BusyJob("acquisition state changed during retry check")
+            if current.active_run_id:
+                active = models.CollectionRun.objects.select_for_update().get(pk=current.active_run_id)
+                if active.status == "running" and active.lease_expires_at > now:
+                    raise BusyJob("acquisition lease is still active")
+                if active.scopes.filter(
+                    scope_kind="release_acquisition", scope_key="execution", outcome="found",
+                    enumeration_complete=True, cursor__isnull=True,
+                ).exists():
+                    raise BusyJob("acquisition has a completed checkpoint")
+            set_job_state(current.pk, "paused", now=now)
+            if current.last_attempt_id:
+                models.CollectionRun.objects.filter(pk=current.last_attempt_id).update(
+                    error_code="acquisition_retry_limit",
+                )
+        return {"run_id": str(job.last_attempt_id), "outcome": "retry_limit", "physical_requests": 0}
     claim = claim_job(job.pk, typed=True, manual_authorized=True)
     run = models.CollectionRun.objects.get(pk=claim.run_id)
     prior_requests = sum(run.attempts.exclude(pk=claim.attempt_id).values_list("actual_requests", flat=True))
@@ -1212,32 +1235,43 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
         # Identity is deliberately paused, but new source captures may continue.
         ordered_jobs = jobs.filter(integration_pending=False).iterator(chunk_size=100)
     elif limit > 1:
-        # Reserve one position for older saved identity work, then alternate
-        # with fresh capture work so neither backlog can monopolize the batch.
+        from core.release_chart_collection import FRESH_READING_WINDOW
+
         pending_jobs = jobs.filter(integration_pending=True)
-        def cool_excluded(candidate):
-            if execute:
-                models.CollectionScopeRun.objects.filter(
-                    Q(retry_at__isnull=True) | Q(retry_at__lte=now),
-                    run__job=candidate, scope_kind="release_integration", outcome="pending",
-                ).update(retry_at=now + timedelta(hours=6), error_code="source_excluded")
+        recent_links = models.EventDossierClaimCollectionJob.objects.filter(
+            job_id=OuterRef("pk"),
+            claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+        )
+        recent_jobs = pending_jobs.filter(Exists(recent_links))
+
+        def eligible_integrations(candidates):
+            # A bounded page advances past rejected history without retry costs.
+            for candidate in candidates[:25]:
+                if _has_eligible_claim(candidate):
+                    yield candidate
+                elif execute:
+                    models.CollectionScopeRun.objects.filter(
+                        Q(retry_at__isnull=True) | Q(retry_at__lte=now),
+                        run__job=candidate, scope_kind="release_integration", outcome="pending",
+                    ).update(retry_at=now + timedelta(hours=6), error_code="source_excluded")
 
         def fair_jobs():
-            selected = None
-            # A bounded page advances past rejected history without retry costs.
-            for candidate in pending_jobs[:25]:
-                if _has_eligible_claim(candidate):
-                    selected = candidate
-                    yield candidate
-                    break
-                cool_excluded(candidate)
+            selected = set()
+            recent = next(eligible_integrations(recent_jobs), None)
+            if recent is not None:
+                selected.add(recent.pk)
+                yield recent
+            # Retain capacity for a new capture and, in a full recovery batch,
+            # one older saved integration even when recent posts are waiting.
+            if recent is None or limit > 2:
+                older_jobs = pending_jobs.exclude(Exists(recent_links)) if recent is not None else pending_jobs
+                older = next(eligible_integrations(older_jobs), None)
+                if older is not None:
+                    selected.add(older.pk)
+                    yield older
             yield from jobs.filter(integration_pending=False).iterator(chunk_size=100)
-            remaining = pending_jobs.exclude(pk=selected.pk) if selected else pending_jobs
-            for candidate in remaining[:25]:
-                if _has_eligible_claim(candidate):
-                    yield candidate
-                else:
-                    cool_excluded(candidate)
+            yield from eligible_integrations(pending_jobs.exclude(pk__in=selected))
+
         ordered_jobs = fair_jobs()
     else:
         ordered_jobs = jobs.iterator(chunk_size=100)
@@ -1259,6 +1293,7 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
                     ).order_by("pk").first()
                     result = {"outcome": "integration_only", "physical_requests": 0}
                     if pending_scope is not None:
+                        result["run_id"] = str(pending_scope.run_id)
                         result["integration"] = integrate_acquisition_run(pending_scope.run_id)
                 elif (job.projection_pending and job.last_success_id is None
                         and job.last_attempt_id and job.last_attempt.status == "failed"):
@@ -1322,7 +1357,7 @@ def _source_bound_hf_repo(claim):
     candidates = [value for value in candidates if value]
     if (isinstance(packet, dict) and packet.get("schema") == "pulse-release-intake-v1"
             and isinstance(finding := packet.get("finding"), dict)):
-        from core.classified_product_releases import offering_hf_repositories
+        from core.classified_product_releases import offering_hf_repositories, printed_hf_repositories
 
         if finding.get("category") not in {"model-llm", "model-other"}:
             return None
@@ -1331,12 +1366,15 @@ def _source_bound_hf_repo(claim):
             assertion["source_excerpt"] for assertion in finding["assertions"]
             if assertion["source_locator"] in source_urls
         )
-        repos = offering_hf_repositories(post, finding.get("observed_name"), excerpts)
+        printed = printed_hf_repositories(post, finding)
+        repos = offering_hf_repositories(post, finding.get("observed_name"), excerpts) | printed
         if len({repo.casefold() for repo in repos}) != 1:
             return None
         if candidates:
             native = {repo.casefold() for repo in repos}
             return next((repo for repo in candidates if isinstance(repo, str) and repo.casefold() in native), None)
+        if printed:
+            return min(printed)
         # A single finding and singleton source link may imply a target with an exact title.
         from core.models import EventDossierClaim
         anchors = EventDossierClaim.objects.filter(
@@ -1945,6 +1983,13 @@ def _retain_pulse_hf_lead(claim, repo):
     post = claim.event_dossier_source.post
     evidence = source_repo_evidence(post, repo)
     if not evidence["exact_hf_repo_link"]:
+        from core.classified_product_releases import printed_hf_repositories
+        from core.product_release_dossiers import _read_pulse_packet
+
+        printed = printed_hf_repositories(post, _read_pulse_packet(claim)["finding"])
+        if repo.casefold() in {identifier.casefold() for identifier in printed}:
+            # The selected claim already archives this literal reference.
+            return None
         raise ValueError("Exact source-bound repository required")
     packet = {"schema": "pulse-hf-source-link-v1", "post_id": post.pk, "repo_id": repo,
               "matched_urls": evidence["matched_hf_urls"], "post_text": post.text or "", "entities": post.entities or {}}
@@ -2029,7 +2074,8 @@ def queue_hf_name_search(claim_id, *, exact_only=False):
         link_claim_to_job(claim.pk, job.pk)
         if repo and claim.scope_key.startswith("pulse-finding-v1:"):
             lead = _retain_pulse_hf_lead(claim, repo)
-            link_claim_to_job(lead.pk, job.pk)
+            if lead is not None:
+                link_claim_to_job(lead.pk, job.pk)
         if job.state == "paused" and not job.runs.exists():
             job = set_job_state(job.pk, "ready")
     if job.last_success_id:
