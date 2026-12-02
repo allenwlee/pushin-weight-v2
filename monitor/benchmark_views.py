@@ -11,7 +11,6 @@ from core.benchmark_attribution import UseNotPermitted, enforce_use
 from core.benchmark_metric_series import build_comparison
 from core.models import MetricCollectionContract
 
-
 # This preset's Arena history read exhausted web workers. There is no published
 # result for the web views to serve while the on-request build is suspended.
 _UNAVAILABLE_PRESET = "deepseek-response"
