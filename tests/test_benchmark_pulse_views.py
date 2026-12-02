@@ -72,10 +72,10 @@ def test_deepseek_response_never_builds_on_request(client, monkeypatch, route):
         assert response.status_code == 503
         assert "no-store" in response.headers["Cache-Control"]
         if route == "benchmark_pulse":
-            assert b"Comparison temporarily unavailable." in response.content
+            assert b"Historical charts are not available yet." in response.content
             assert b"benchmark-pulse.js" not in response.content
         else:
-            assert response.json() == {"error": "Comparison temporarily unavailable."}
+            assert response.json() == {"error": "Historical charts are not available yet."}
     with override_settings(BENCHMARK_METRICS_ENABLED=False):
         assert client.get(url).status_code == 404
 
