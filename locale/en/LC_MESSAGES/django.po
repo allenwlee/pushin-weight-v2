@@ -691,3 +691,6 @@ msgstr "General is temporarily unavailable. Please retry."
 #: monitor/general_views.py
 msgid "Retry"
 msgstr "Retry"
+
+msgid "Comparison temporarily unavailable."
+msgstr "Comparison temporarily unavailable."

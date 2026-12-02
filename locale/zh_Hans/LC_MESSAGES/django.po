@@ -1447,3 +1447,6 @@ msgstr "综合页面暂时不可用，请重试。"
 #: monitor/general_views.py
 msgid "Retry"
 msgstr "重试"
+
+msgid "Comparison temporarily unavailable."
+msgstr "此对比暂时无法显示。"

@@ -1520,3 +1520,6 @@ msgstr "General を一時的に利用できません。もう一度お試しく�
 #: monitor/general_views.py
 msgid "Retry"
 msgstr "再試行"
+
+msgid "Comparison temporarily unavailable."
+msgstr "現在、この比較を表示できません。"
