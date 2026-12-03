@@ -13,6 +13,7 @@ def test_headline_blueprint_is_queue_isolated_with_owner_override_activation():
 
     assert set(services) == {
         "pushinweight-headlines-broker",
+        "pushinweight-prepared-readers",
         "pushinweight-web",
         "pushinweight-headlines",
         "pushinweight-graphics-a",
