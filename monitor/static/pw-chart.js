@@ -1844,6 +1844,8 @@
             ((payload.granularity || 'day') === 'day' && payload.bucket_timezone !== BROWSER_TIMEZONE)) {
           requestChart();
         }
+      } else if (region.querySelector('[data-pw-chart-retry]')) {
+        requestChart();
       }
       startChartRefresh();
     }

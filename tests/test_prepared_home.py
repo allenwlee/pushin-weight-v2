@@ -104,6 +104,32 @@ def test_chart_miss_reuses_bounded_fallback_until_a_source_change(chart_context,
         assert build.call_count == 2
 
 
+
+def test_live_chart_completes_when_source_changes_during_a_miss(chart_context, prepared):
+    client, brand = chart_context
+    _post(brand, "live-race-first", NOW - timedelta(minutes=13))
+    original = views._build_home_chart_payload
+    builds = 0
+
+    def build(*args, **options):
+        nonlocal builds
+        builds += 1
+        result = original(*args, **options)
+        if builds == 1:
+            _post(brand, "live-race-second", NOW - timedelta(minutes=12))
+        return result
+
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+        patch.object(views, "_build_home_chart_payload", side_effect=build),
+    ):
+        first = client.get("/chart/", _query(brand), secure=True)
+        assert _payload(first)["totals"][brand.pk] == 1
+        second = client.get("/chart/", _query(brand), secure=True)
+        assert _payload(second)["totals"][brand.pk] == 2
+    assert builds == 2
+
+
 def test_malformed_prepared_chart_falls_back_to_live(chart_context, prepared):
     client, brand = chart_context
     _post(brand, "prepare-invalid-chart", NOW - timedelta(minutes=15))
@@ -275,14 +301,22 @@ def test_browser_default_poll_preserves_legacy_policy(chart_context, prepared, l
         assert all(filters.get("unsanctioned") == "any" for filters in browser_polls(page))
 
         unavailable = views.EachChartUnavailable("simulated component deadline")
+        original_chart = views._home_chart_component
+
+        def delay_first_render(*args, **options):
+            if "fallback_seconds" not in options:
+                raise unavailable
+            assert options["fallback_seconds"] == views._HOME_CHART_LIVE_MISS_SECONDS
+            return original_chart(*args, **options)
+
         with (
-            patch.object(views, "_home_chart_component", side_effect=unavailable),
+            patch.object(views, "_home_chart_component", side_effect=delay_first_render),
             patch.object(views, "_home_feed_component", side_effect=unavailable),
+            page.expect_response(lambda response: urlsplit(response.url).path == "/chart.html") as recovery,
         ):
             assert page.goto(origin + "/?locale=en").ok
-            assert page.locator("[data-pw-chart-retry]").is_visible()
             assert page.locator("[data-pw-feed-retry]").is_visible()
-        page.locator("[data-pw-chart-retry]").click()
+        assert recovery.value.ok
         page.wait_for_function("() => !!window.Chart?.getChart(document.querySelector('canvas.home-chart'))")
         page.locator("[data-pw-feed-retry]").click()
         actual.wait_for(state="visible")

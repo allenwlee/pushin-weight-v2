@@ -4204,6 +4204,7 @@ def _home_canonical_url(
 
 
 _HOME_MISS_SECONDS = 1.0
+_HOME_CHART_LIVE_MISS_SECONDS = 7.0
 _HOME_CHART_MISS_SLOT = BoundedSemaphore()
 _HOME_FEED_MISS_SLOT = BoundedSemaphore()
 
@@ -4253,15 +4254,13 @@ def _home_chart_generation():
 
 
 
-def _prepare_home_chart_data(filters, locale, brands, now, generation):
+def _build_home_chart_data(filters, locale, brands, now, generation):
     if generation is None:
         raise EachChartUnavailable("Homepage chart source generation is unavailable")
     chart = _build_home_chart_payload(
         HOME_WINDOW_DEFAULT, filters, now=now, locale=locale,
         brand_projection=brands, tracked_only=True, prepare=True,
     )
-    if _home_chart_generation() != generation:
-        raise EachChartUnavailable("Homepage chart sources changed during preparation")
     return {
         "chart": chart,
         "generation": generation,
@@ -4277,7 +4276,10 @@ def build_prepared_home(kind, locale, now):
     filters = {"brands": open_keys, "window": HOME_WINDOW_DEFAULT}
     key = ComponentKey(kind, locale, tuple(open_keys))
     if kind == "home-chart":
-        data = _prepare_home_chart_data(filters, locale, brands, now, _home_chart_generation())
+        generation = _home_chart_generation()
+        data = _build_home_chart_data(filters, locale, brands, now, generation)
+        if _home_chart_generation() != generation:
+            raise EachChartUnavailable("Homepage chart sources changed during preparation")
     elif kind == "home-feed":
         rows, _, has_more, _ = _feed_page_wire(
             locale=locale, window_days=HOME_WINDOW_DEFAULT, filters=filters,
@@ -4342,7 +4344,8 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now, genera
 
 
 def _home_chart_component(window_days, filters, locale, *, scope=None, record=None,
-                          now=None, brands=None, bucket_timezone="UTC"):
+                          now=None, brands=None, bucket_timezone="UTC",
+                          fallback_seconds=_HOME_MISS_SECONDS):
     if scope is None:
         return _build_home_chart_payload(
             window_days, filters, locale=locale, brand_projection=brands,
@@ -4352,7 +4355,7 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
     cache_locale = ComponentKey("home-chart", locale, scope_brands).locale
     fallback_key = f"home:prepared-fallback:{cache_locale}"
     cooldown_key = f"{fallback_key}:cooldown"
-    with transaction.atomic(), EachRequestBudget(seconds=_HOME_MISS_SECONDS) as budget, budget.query_scope():
+    with transaction.atomic(), EachRequestBudget(seconds=fallback_seconds) as budget, budget.query_scope():
         generation = _home_chart_generation()
         cached = _restore_prepared_home_chart(record, brands, normalized, locale, now, generation)
         if cached is not None:
@@ -4371,7 +4374,7 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
                 )
             from monitor.harvest_coverage import closed_five_minute_boundary
 
-            data = _prepare_home_chart_data(filters, locale, brands, now, generation)
+            data = _build_home_chart_data(filters, locale, brands, now, generation)
             expires = min(
                 now + timedelta(seconds=_HOME_PULSE_CACHE_TTL_SECONDS),
                 closed_five_minute_boundary(now) + timedelta(minutes=5),
@@ -4380,10 +4383,14 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
             payload = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
             if payload is None:
                 raise EachChartUnavailable("Homepage chart fallback is unavailable")
-            cache.set(fallback_key, fallback, timeout=_HOME_PULSE_CACHE_TTL_SECONDS)
+            # The result is a live read. Reuse it only while the source
+            # generation still matches the one observed before the build.
+            if _home_chart_generation() == generation:
+                cache.set(fallback_key, fallback, timeout=_HOME_PULSE_CACHE_TTL_SECONDS)
             return payload
         except EachChartUnavailable:
-            cache.set(cooldown_key, True, timeout=3)
+            if fallback_seconds > _HOME_MISS_SECONDS:
+                cache.set(cooldown_key, True, timeout=3)
             raise
         finally:
             _HOME_CHART_MISS_SLOT.release()
@@ -4397,7 +4404,10 @@ def _home_chart_endpoint(window_days, filters, requested_filters, locale, *, buc
     now = _dashboard_now()
     key = ComponentKey("home-chart", locale, scope[0])
     record = store.read_many([key], now).get(key)
-    return _home_chart_component(window_days, filters, locale, scope=scope, record=record, now=now)
+    return _home_chart_component(
+        window_days, filters, locale, scope=scope, record=record, now=now,
+        fallback_seconds=_HOME_CHART_LIVE_MISS_SECONDS,
+    )
 
 
 @ensure_csrf_cookie
