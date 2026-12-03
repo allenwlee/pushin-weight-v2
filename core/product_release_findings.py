@@ -93,6 +93,36 @@ def speculative_use_only(finding, passages):
     )
 
 
+# Personal inference can carry an access-channel label without reporting a release.
+_PERSONAL_WEIGHT_USE = re.compile(
+    r"(?:我(?:已[经經]|已)?(?:[记記]住|背下)了?[^，。！？\n]{1,140}[权權]重[，,]\s*"
+    r"(?:并且|并)?正在[^，。！？\n]{0,80}推理"
+    r"|I (?:have )?memorized (?:every|all(?: the)?) weights?(?: of)? [^,!?\n]{1,140}"
+    r"(?:,? and (?:I am |am |I'm )?(?:actively )?running inference[^!?\n]{0,80}))"
+    r"[.!。！]?",
+    re.IGNORECASE,
+)
+_DISTRIBUTION_LANGUAGE = re.compile(
+    r"[发發]布|放出|[开開]放|上[线線]|推出|[释釋]出|提供下[载載]|可下[载載]|[现現]已|"
+    r"\b(?:releas(?:e|ed|es|ing)|launch(?:ed|es|ing)?|publish(?:ed|es|ing)?|"
+    r"introduc(?:e|ed|es|ing)|deliver(?:ed|s|ing)?|distribut(?:e|ed|es|ing)|"
+    r"rolling out|rollout|shipped|is here|is out|are out|now live|available|availability|"
+    r"download(?:able|ed|s)?|open[- ]sourc(?:e|ed|ing))\b",
+    re.IGNORECASE,
+)
+
+
+def personal_model_use_only(finding, passages):
+    """Reject clear first-person inference claims while preserving separate release evidence."""
+    name = (finding.get("observed_name") or "").casefold()
+    assertions = finding["assertions"]
+    return bool(name and assertions) and all(
+        name in row["source_excerpt"].casefold()
+        and _PERSONAL_WEIGHT_USE.fullmatch(row["source_excerpt"].strip())
+        for row in assertions
+    ) and not any(_DISTRIBUTION_LANGUAGE.search(text) for text in passages.values())
+
+
 def model_guide_only(finding):
     """Check whether every selected model assertion describes its guide."""
     name = finding.get("observed_name")
@@ -234,7 +264,10 @@ def visible_version_text(text):
 
 def finding_identity(source, *, observed_name, version, variant, assertions):
     """Identity of validated source passages, before mapping keys to URLs."""
-    anchors = sorted({(fact["source_locator"], fact["source_excerpt"], fact["claim_kind"]) for fact in assertions})
+    anchors = sorted(
+        {(fact["source_locator"], fact["source_excerpt"], fact["claim_kind"]) for fact in assertions},
+        key=lambda anchor: (anchor[0] or "", anchor[1], anchor[2]),
+    )
     packet = {"schema": SCHEMA, "source": _source(source), "observed_name": observed_name,
               "version": version, "variant": variant, "anchors": anchors}
     return hashlib.sha256(_encoded(packet).encode()).hexdigest()
@@ -306,6 +339,19 @@ def _lineage(value, *, observed_name, passages, limits):
     return records
 
 
+def _family(value, *, observed_name, passages, limits):
+    if value is None:
+        return None
+    _shape(value, {"name", "source_locator", "source_excerpt"})
+    family_name = _text(value["name"], limits.max_text_chars)
+    locator = _text(value["source_locator"], limits.max_text_chars)
+    excerpt = _text(value["source_excerpt"], limits.max_text_chars)
+    if (locator not in passages or excerpt not in passages[locator] or family_name not in excerpt
+            or not observed_name or observed_name not in excerpt):
+        raise ValueError("family_evidence_not_supplied")
+    return {"name": family_name, "source_locator": locator, "source_excerpt": excerpt}
+
+
 def parse_release_findings(value, *, source, passages, allowed_channels, limits):
     """Return strict, JSON-compatible records for the shared evidence writer.
 
@@ -341,16 +387,8 @@ def parse_release_findings(value, *, source, passages, allowed_channels, limits)
                  for key in ("observed_name", "version", "variant")}
         lineage = _lineage(finding.get("lineage_evidence", []), observed_name=names["observed_name"],
                            passages=passages, limits=limits)
-        family = finding.get("family_evidence")
-        if family is not None:
-            _shape(family, {"name", "source_locator", "source_excerpt"})
-            family_name = _text(family["name"], limits.max_text_chars)
-            locator = _text(family["source_locator"], limits.max_text_chars)
-            excerpt = _text(family["source_excerpt"], limits.max_text_chars)
-            if (locator not in passages or excerpt not in passages[locator] or family_name not in excerpt
-                    or not names["observed_name"] or names["observed_name"] not in excerpt):
-                raise ValueError("family_evidence_not_supplied")
-            family = {"name": family_name, "source_locator": locator, "source_excerpt": excerpt}
+        family = _family(finding.get("family_evidence"), observed_name=names["observed_name"],
+                         passages=passages, limits=limits)
         novelty = _choice(finding["novelty"], NOVELTIES)
         category = _choice(finding["category"], CATEGORIES, nullable=True)
         assertions = finding["assertions"]
@@ -363,8 +401,10 @@ def parse_release_findings(value, *, source, passages, allowed_channels, limits)
             _shape(assertion, _ASSERTION_FIELDS)
             locator = _text(assertion["source_locator"], limits.max_text_chars)
             excerpt = _text(assertion["source_excerpt"], limits.max_text_chars)
-            if locator not in passages or excerpt not in passages[locator]:
-                raise ValueError("finding_evidence_not_supplied")
+            if locator not in passages:
+                raise ValueError("finding_passage_not_supplied")
+            if excerpt not in passages[locator]:
+                raise ValueError("finding_excerpt_mismatch")
             cited_passages.append(passages[locator])
             fact = {
                 "claim_kind": _choice(assertion["claim_kind"], CLAIM_KINDS),
@@ -395,36 +435,118 @@ def parse_release_findings(value, *, source, passages, allowed_channels, limits)
     return tuple(normalized)
 
 
-def select_supported_release_findings(value, *, source, passages, allowed_channels, limits):
-    """Retain independent valid findings from a bounded classifier response."""
+_VALIDATION_REASON_CODES = frozenset({
+    "duplicate_finding_assertion",
+    "duplicate_finding_key",
+    "duplicate_lineage_evidence",
+    "empty_finding_date_range",
+    "family_evidence_not_supplied",
+    "finding_assertion_limit",
+    "finding_count_limit",
+    "finding_datetime_needs_offset",
+    "finding_excerpt_mismatch",
+    "finding_passage_not_supplied",
+    "finding_lineage_limit",
+    "finding_name_not_supplied",
+    "invalid_channel_vocabulary",
+    "invalid_finding_day",
+    "invalid_finding_observation",
+    "invalid_finding_passages",
+    "invalid_finding_period",
+    "invalid_finding_shape",
+    "invalid_finding_text",
+    "issuer_author_is_not_primary_source",
+    "issuer_evidence_not_supplied",
+    "issuer_name_not_supplied",
+    "issuer_party_needs_source_name",
+    "lineage_evidence_not_supplied",
+    "lineage_names_not_supplied",
+    "missing_finding_limits",
+    "reversed_finding_date_range",
+    "unknown_finding_contract",
+    "unknown_finding_date_has_value",
+    "unknown_finding_timezone",
+    "unsupported_finding_value",
+})
+
+
+def _validation_reason(error):
+    # Only emit known codes. A library error may include provider values.
+    reason = str(error)
+    return reason if reason in _VALIDATION_REASON_CODES else "invalid_finding"
+
+
+def _without_invalid_optional_claims(raw, *, passages, limits):
+    """Validate ancillary claims separately from the release assertion."""
+    if not isinstance(raw, dict):
+        return raw, {}
+    name = raw.get("observed_name")
+    discarded = {}
+    for field, validate, options in (
+        ("issuer_evidence", _issuer, {}),
+        ("family_evidence", _family, {"observed_name": name}),
+        ("lineage_evidence", _lineage, {"observed_name": name}),
+    ):
+        if field not in raw:
+            continue
+        try:
+            validate(raw[field], passages=passages, limits=limits, **options)
+        except (TypeError, ValueError) as error:
+            discarded[field] = _validation_reason(error)
+    if discarded:
+        raw = {key: value for key, value in raw.items() if key not in discarded}
+    return raw, discarded
+
+
+def select_supported_release_findings(value, *, source, passages, allowed_channels, limits, validation_issues=None):
+    """Keep independently valid release assertions and their supported details."""
     options = {
         "source": source, "passages": passages,
         "allowed_channels": allowed_channels, "limits": limits,
     }
     try:
         return parse_release_findings(value, **options)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as batch_error:
         if (not isinstance(value, dict) or set(value) != {"schema", "findings"}
                 or value["schema"] != SCHEMA or not isinstance(value["findings"], list)
                 or not isinstance(limits, FindingLimits) or len(value["findings"]) > limits.max_findings):
+            if validation_issues is not None:
+                validation_issues.append({"rejected": _validation_reason(batch_error)})
             raise
 
         accepted = {}
         conflicts = set()
-        for raw in value["findings"]:
+        for index, raw in enumerate(value["findings"]):
+            raw, discarded = _without_invalid_optional_claims(raw, passages=passages, limits=limits)
             try:
                 finding, = parse_release_findings({"schema": SCHEMA, "findings": [raw]}, **options)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as error:
+                if validation_issues is not None:
+                    validation_issues.append({"index": index, "rejected": _validation_reason(error)})
                 continue
+
+            if discarded and validation_issues is not None:
+                validation_issues.append({"index": index, "discarded_optional": discarded})
             key = finding["finding_key"]
             if key in conflicts:
                 continue
             prior = accepted.get(key)
             if prior is None:
-                accepted[key] = finding
-            elif prior != finding:
-                del accepted[key]
-                conflicts.add(key)
+                accepted[key] = finding, discarded
+                continue
+
+            prior_finding, prior_discards = prior
+            differences = {field for field in finding if finding[field] != prior_finding[field]}
+            if differences <= discarded.keys():
+                continue  # The other row supplies independently validated details.
+            if differences <= prior_discards.keys():
+                accepted[key] = finding, discarded
+                continue
+
+            del accepted[key]
+            conflicts.add(key)
+            if validation_issues is not None:
+                validation_issues.append({"index": index, "rejected": "conflicting_finding_key"})
         if not accepted:
             raise
-        return tuple(accepted.values())
+        return tuple(finding for finding, _ in accepted.values())

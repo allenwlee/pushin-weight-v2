@@ -890,7 +890,7 @@ def enqueue_projection(claim, *, contract, evidence_ids):
 
 def _authorized_release_contracts(evidence):
     """Find currently active reviewed contracts which admit an exact capture."""
-    from core.benchmark_attribution import enforce_source_collection
+    from core.benchmark_attribution import UseNotPermitted, enforce_source_collection
     from core.models import MetricCollectionContract
 
     source = evidence.run.job.source_id
@@ -950,7 +950,7 @@ def _authorized_release_contracts(evidence):
                 require(settings.get("native_resources", True)
                         and resource_id not in settings.get("native_exclusions", []),
                         "repository outside native partition")
-        except (ValueError, KeyError, TypeError):
+        except (UseNotPermitted, ValueError, KeyError, TypeError):
             continue
         accepted.append(contract)
     return accepted
@@ -1105,8 +1105,20 @@ def recover_release_projection_followups(*, limit=25, observation_ids=None):
                     continue
                 contracts = _authorized_release_contracts(evidence)
                 if not contracts:
+                    datasource = evidence.run.job.source
+                    policy = datasource.metadata.get("use_policy", {})
+                    required_uses = {"collection", "retention"}
+                    if not datasource.enabled:
+                        followup.error_code = "source_disabled"
+                    elif not isinstance(policy, dict) or not required_uses <= policy.keys():
+                        followup.error_code = "source_use_policy_missing"
+                    elif any(not isinstance(policy[use], dict) or policy[use].get("status") != "allowed"
+                             for use in required_uses):
+                        followup.error_code = "source_use_policy_denied"
+                    else:
+                        followup.error_code = "awaiting_reviewed_contract"
                     followup.retry_at = now + timedelta(hours=6)
-                    followup.save(update_fields=["retry_at"])
+                    followup.save(update_fields=["retry_at", "error_code"])
                     result["waiting"] += 1
                     continue
                 for contract in contracts:

@@ -1576,3 +1576,7 @@ msgstr "取得時刻"
 
 msgid "Source date"
 msgstr "ソースの日付"
+
+#: monitor/templates/monitor/_single_brand_chart.html
+msgid "Data through"
+msgstr "集計時点"

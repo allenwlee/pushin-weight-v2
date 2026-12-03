@@ -404,9 +404,13 @@ def _fresh_transport_retry(job, run, now):
         return None
     receipts = CollectionRequest.objects.filter(attempt__run=run)
     delays = list(receipts.values_list("retry_after_at", flat=True))
-    if not delays or receipts.exclude(
+    missing_hf_count = (
+        job.source_id == "hf" and run.observations.filter(error_code="hf_downloads_missing").exists()
+        and not run.observations.exclude(error_code="hf_downloads_missing").exists()
+    )
+    if not delays or (not missing_hf_count and receipts.exclude(
         transport_outcome="transport_error", error_code="request_error",
-    ).exists():
+    ).exists()):
         return None
     retry_at = max(
         (when for when in (now + timedelta(seconds=30), job.next_retry_at, *delays) if when),

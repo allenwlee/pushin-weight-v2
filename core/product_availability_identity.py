@@ -16,10 +16,11 @@ _LIST_ITEM = re.compile(r"(?:[-*•]\s+)?([\w][\w.-]*)")
 
 def reported_existing_offer(post, finding):
     """Reuse an exact model when its catalogued owner is the subject of the release statement."""
-    from django.db.models import Q
-
     from core.models import Product
+    from core.product_identity import source_alias_products
+    from core.product_identity_locks import hf_offering_key
     from core.product_release_findings import visible_version_text
+    from core.smart_identifier import brand_label_candidates, lookup_identifier
 
     name = finding.get("observed_name")
     issuer = finding.get("issuer_evidence") or {}
@@ -61,18 +62,23 @@ def reported_existing_offer(post, finding):
     if len(evidence) != 1:
         return None
     [(publisher, (locator, excerpt))] = evidence.items()
-    products = list(Product.objects.filter(display_name__iexact=name, brand__is_sentinel=False)
-                    .select_related("brand")[:2])
-    if len(products) != 1:
+    identity = lookup_identifier("product", name)
+    if identity.status != "matched":
         return None
-    product = products[0]
-    if finding.get("brand_id") and finding["brand_id"] != product.brand_id:
+    product = Product.objects.filter(pk=identity.record_id, brand__is_sentinel=False).first()
+    if product is None or (finding.get("brand_id") and finding["brand_id"] != product.brand_id):
         return None
-    if (publisher.casefold() not in {str(label or "").casefold() for label in
-            (product.brand_id, product.brand.display_name, product.brand.display_name_en, product.brand.display_name_zh_cn)}
-            and not product.brand.companies.filter(Q(company__nickname__iexact=publisher)
-                    | Q(company__labels__label__iexact=publisher)).exists()):
+    if (hf_offering_key(product.display_name or "") != hf_offering_key(name)
+            and product.pk not in source_alias_products(name, owner=product.brand_id, finding=finding)):
         return None
+    labels = set(brand_label_candidates(publisher).values_list("pk", flat=True)[:2])
+    if labels:
+        if labels != {product.brand_id}:
+            return None
+    else:
+        company = lookup_identifier("company", publisher)
+        if company.status != "matched" or not product.brand.companies.filter(company_id=company.record_id).exists():
+            return None
     return product, {"relation": "attributed_party", "observed_name": publisher,
                      "source_excerpt": excerpt, "source_locator": locator}
 
@@ -226,13 +232,16 @@ def saved_upload_source(post, finding, claim_id, dossier):
 WEIGHTS_DELIVERY_VERSION = "pulse-official-weights-v1"
 
 
-def _weights_delivery_excerpt(post, name, *, repo_id=None):
+def linked_weights_delivery(post, name):
     """A present-tense publisher delivery must link the exact named weights."""
     from core.product_verification import _repo_from_hf_url
     from core.release_publisher_recovery import _offering_key, _urls
 
     line = (post.text or "").strip().partition("\n")[0].strip()
     heading = re.fullmatch(
+        r"download\s+" + re.escape(name) + r"\s+(?:on|from) Hugging Face\s*:\s*(https://[^\s]+)",
+        line, re.IGNORECASE,
+    ) or re.fullmatch(
         r"(?:today,?\s+)?(?:(?:we are|we['’]re|I am|I['’]m) )?releasing (?:the |our )?(?:model |open )?"
         r"weights (?:of|for) " + re.escape(name) + r"(?:\s*[:—-]?\s+(https://[^\s]+)|[.!]?)",
         line, re.IGNORECASE,
@@ -251,15 +260,23 @@ def _weights_delivery_excerpt(post, name, *, repo_id=None):
         link = links[0]
     urls = _urls({"text": link, "entities": post.entities})
     repos = {
-        repo.casefold()
+        repo.casefold(): repo
         for url in urls
         if (repo := _repo_from_hf_url(url.removesuffix("/tree/main")))
     }
-    if len(repos) != 1 or (repo_id and repo_id.casefold() not in repos):
+    if len(repos) != 1:
         return None
-    if _offering_key(repos.pop().split("/")[1]) != _offering_key(name):
+    repo, = repos.values()
+    if _offering_key(repo.split("/")[1]) != _offering_key(name):
         return None
-    return line
+    return line, repo
+
+
+def _weights_delivery_excerpt(post, name, *, repo_id=None):
+    delivery = linked_weights_delivery(post, name)
+    if delivery and (not repo_id or delivery[1].casefold() == repo_id.casefold()):
+        return delivery[0]
+    return None
 
 
 def record_saved_weights_availability(release, now):

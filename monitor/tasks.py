@@ -52,6 +52,22 @@ def _fresh_exact_release_capture(result):
     return False
 
 
+def _wake_release_acquisition_retry(result):
+    from datetime import datetime
+    from math import ceil
+
+    from django.utils import timezone
+
+    from core.product_release_acquisition import dispatch_due_recovery
+
+    retries = [
+        datetime.fromisoformat(job["fresh_acquisition_retry_at"]) for job in result.get("jobs", ())
+        if job.get("fresh_acquisition_retry_at")
+    ]
+    if retries:
+        dispatch_due_recovery(countdown=max(0, ceil((min(retries) - timezone.now()).total_seconds())))
+
+
 def _schedule_release_identity_retry(attempt):
     from core.product_release_acquisition import dispatch_due_recovery
 
@@ -87,6 +103,7 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
         result = drain_due_hf_acquisitions(
             client=client, limit=1, execute=True, job_ids=[job_id]
         )
+    _wake_release_acquisition_retry(result)
     if _busy_release_integration(result):
         _schedule_release_identity_retry(0)
     elif settings.BENCHMARK_COLLECTION_ENABLED and _fresh_exact_release_capture(result):
@@ -182,6 +199,7 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
                 logger.exception("Release chart metric recovery failed; next harvest can retry")
                 chart_metrics = {"status": "error", "requests": None}
 
+    _wake_release_acquisition_retry(result)
     detection_progress = detection.get("due_remaining") and (detection.get("processed") or detection.get("failed"))
     projection_progress = projections.get("due_remaining") and (
         projections.get("queued") or projections.get("waiting") or projections.get("excluded")
@@ -194,7 +212,8 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
         mapping_reconciliation.get("processed") or mapping_reconciliation.get("failed")
     )
     identity_busy = detection.get("status") == "busy" or _busy_release_integration(result)
-    delayed = identity_busy and _schedule_release_identity_retry(identity_retry)
+    identity_deferred = identity_busy or chart_metrics.get("fresh_publisher_deferred")
+    delayed = identity_deferred and _schedule_release_identity_retry(identity_retry)
     # An exact capture can make the first chart measurement due after this
     # invocation has run out of time to collect it.
     retry_at = chart_metrics.get("fresh_retry_at")
@@ -204,6 +223,7 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
     )
     if not delayed and (detection_progress or source_progress or projection_progress
                         or mapping_progress or chart_metrics.get("fresh_due_remaining")
+                        or chart_metrics.get("fresh_publisher_progress")
                         or (chart_deferred and _fresh_exact_release_capture(result))):
         dispatch_due_recovery()
     if retry_at:

@@ -221,6 +221,7 @@ _PULSE_FINDING_FIELDS = frozenset(
 )
 _PULSE_OPTIONAL_FINDING_FIELDS = frozenset({
     "issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence", "alias_evidence",
+    "repository_stop_reason",
 })
 _PULSE_ASSERTION_FIELDS = frozenset(
     {
@@ -530,6 +531,12 @@ def persist_classified_release_findings(
             raise ValueError("Invalid finding category")
         if finding["novelty"] not in NOVELTIES:
             raise ValueError("Invalid finding novelty")
+        if "repository_stop_reason" in finding and (
+            finding["candidate_repo_id"] is not None or finding["repository_stop_reason"] not in (
+                "no_exact_hf_model_link_in_post", "no_unique_repository_for_finding", "repository_search_ineligible",
+            )
+        ):
+            raise ValueError("Invalid repository stop reason")
         for field in (
             "observed_name",
             "version",
@@ -559,7 +566,9 @@ def persist_classified_release_findings(
             if (
                 not isinstance(alias, dict)
                 or set(alias) != {"observed_name", "source_locator", "source_excerpt"}
-                or not all(isinstance(value, str) and value for value in alias.values())
+                or not all(isinstance(alias[key], str) and alias[key] for key in ("observed_name", "source_excerpt"))
+                or (alias["source_locator"] is not None
+                    and (not isinstance(alias["source_locator"], str) or not alias["source_locator"]))
                 or not same_release_names(finding["observed_name"], alias["observed_name"], alias["source_excerpt"])
                 or not any(
                     row["source_locator"] == alias["source_locator"]

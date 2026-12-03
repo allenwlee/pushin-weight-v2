@@ -24,7 +24,8 @@ pytestmark = [pytest.mark.requires_postgres, pytest.mark.django_db]
 def next_test_slot(hour, **parts):
     now = timezone.now()
     slot = now.replace(hour=hour, **parts)
-    return slot if slot >= now else slot + timedelta(days=1)
+    # The frozen review clock must follow evidence timestamps assigned by model defaults.
+    return slot if slot > now else slot + timedelta(days=1)
 
 
 def release_for(product, *, key="model", days_ago=1, exact_date=True):
@@ -1014,6 +1015,14 @@ def test_publisher_page_prioritizes_fresh_model_over_newer_non_model_findings(mo
     assert set(visited[:2]) == set(events[:2])
     assert result["applied"] == 0
 
+    # One remaining request is reserved for measurement. Only a fresh model
+    # skipped by publisher discovery should wake the worker again.
+    monkeypatch.setattr("core.release_chart_collection.RELEASE_REQUEST_LIMIT", 1)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected request"))) as client:
+        for candidate, should_retry in ((events[0], True), (events[2], False), (events[-1], False)):
+            result = collect_due_release_metrics(client=client, dossier_ids=[candidate])
+            assert result.get("fresh_publisher_deferred", False) is should_retry
+
 
 def test_first_reading_uses_launch_evidence_saved_during_this_invocation(settings, monkeypatch):
     from core.collection_jobs import register_job
@@ -1294,8 +1303,10 @@ def test_reviewed_direct_adapter_refreshes_after_normal_slot(
         arena_payload = output.getvalue().to_pybytes()
     elif source == "opencode":
         opencode_payload = endpoint(tokens=0, updated=clock[0].isoformat())
-        opencode_payload["usage"]["daily"][0]["date"] = day.isoformat()
-        opencode_payload["usage"]["daily"][1]["date"] = clock[0].date().isoformat()
+        # This preserves the completed-day reuse check. The separate Pulse
+        # browser regression covers a newer, still-open provider period.
+        completed = opencode_payload["usage"]["daily"][0]
+        opencode_payload["usage"]["daily"] = [{**completed, "date": day.isoformat()}]
 
     def respond(request):
         if source == "arena":

@@ -1366,6 +1366,7 @@ def _publish_stage1_classification(
         trace = result.get("classification_trace")
         final_trace = trace.get("final", {}) if isinstance(trace, dict) else {}
         selector = final_trace.get("selector_version", "") if isinstance(final_trace, dict) else ""
+        repeated_release_manifest = None
         if selector:
             repeated_brands = {
                 row.brand_id for row in prior_states
@@ -1379,6 +1380,7 @@ def _publish_stage1_classification(
             for row in prior_states:
                 if row.brand_id not in repeated_brands or not isinstance(row.selected_final_judgment.changes_json, dict):
                     continue
+                repeated_release_manifest = row.selected_final_judgment.changes_json.get("release_output")
                 reason = row.selected_final_judgment.changes_json.get("feed_replacement_reason")
                 if reason:
                     feed_replacement_reasons[row.brand_id] = reason
@@ -1438,7 +1440,9 @@ def _publish_stage1_classification(
         if is_combined and not result.get("release_unresolved"):
             from core.classified_product_releases import prepare_publication_findings
 
-            release_findings, release_manifest = prepare_publication_findings(post=post, tweet=tweet, result=result)
+            release_findings, release_manifest = prepare_publication_findings(
+                post=post, tweet=tweet, result=result, previous_manifest=repeated_release_manifest,
+            )
 
         if preserved_brands != expected and (promotion_retry or not is_combined):
             from core.classified_product_releases import (
@@ -2695,6 +2699,7 @@ class CycleRunner:
         # Per-cycle accumulators for the run summary
         self._posts_seen: int = 0
         self._posts_inserted: int = 0
+        self._scheduled_inserted_post_ids: set[str] = set()
         self._posts_updated: int = 0
         self._posts_persist_failed: int = 0
         self._posts_attributed: int = 0
@@ -4179,6 +4184,8 @@ class CycleRunner:
                                 )
                     if created:
                         n_inserted += 1
+                        if self.cycle_kind == "scheduled":
+                            self._scheduled_inserted_post_ids.add(str(post.pk))
                     else:
                         n_updated += 1
                     n_attributed += n_attr
@@ -4517,6 +4524,7 @@ class CycleRunner:
                         {
                             "provenance": "stored_quote",
                             "text": post.quoted_text,
+                            **({"author_handle": post.quoted_author_handle} if post.quoted_author_handle else {}),
                         }
                     )
                 parent_text = local_parents.get(str(post.in_reply_to_id or ""))
@@ -6879,6 +6887,9 @@ class CycleRunner:
             )
 
         # ---- Finalize ----
+        if self.cycle_kind == "scheduled" and "post_fetch" in summary:
+            # Backlog replay can insert after the post-fetch snapshot.
+            summary["post_fetch"]["inserted_post_ids"] = sorted(self._scheduled_inserted_post_ids)
         summary["totals"]["n_results"] = self._posts_seen
         summary["totals"]["n_backlog_capacity_refused"] = self._backlog_capacity_refused
         summary["totals"]["n_clamped_spans_queued"] = self._clamped_spans_queued

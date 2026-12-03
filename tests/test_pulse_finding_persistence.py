@@ -139,7 +139,8 @@ def test_lineage_evidence_requires_both_names_in_excerpt():
     assert not models.EventDossier.objects.exists()
 
 
-def test_invalid_second_finding_rolls_back_first_and_empty_creates_no_dossier():
+@pytest.mark.parametrize("invalid_field", ["access_channel", "unknown_repo_stop", "target_and_stop"])
+def test_invalid_second_finding_rolls_back_first_and_empty_creates_no_dossier(invalid_field):
     from core.product_release_dossiers import persist_classified_release_findings
 
     post = models.Post.objects.create(tweet_id="pulse-p2-2", text="Released Model A")
@@ -150,7 +151,13 @@ def test_invalid_second_finding_rolls_back_first_and_empty_creates_no_dossier():
         "extraction_version": "classifier-v1",
     }
     invalid = finding(key="d" * 64)
-    invalid["assertions"][0]["access_channel"] = "not-a-channel"
+    if invalid_field == "access_channel":
+        invalid["assertions"][0]["access_channel"] = "not-a-channel"
+    elif invalid_field == "unknown_repo_stop":
+        invalid["repository_stop_reason"] = "unrecognized"
+    else:
+        invalid["candidate_repo_id"] = "acme/Model-A"
+        invalid["repository_stop_reason"] = "no_exact_hf_model_link_in_post"
     with pytest.raises(ValueError), transaction.atomic():
         persist_classified_release_findings(**args, findings=[finding(), invalid])
     assert not models.EventDossier.objects.exists()

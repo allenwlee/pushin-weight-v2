@@ -392,6 +392,7 @@ def test_reporter_release_repositories_checked_before_date(
     from core import models
     from core.account_identity import upsert_account
     from core.release_chart_collection import collect_due_release_metrics
+    from core.release_chart_handoff import resolve_pulse_chart_release
     from tests.product_factory import product_type_fields
     from tests.test_release_chart_metric_collection import release_for
 
@@ -414,7 +415,7 @@ def test_reporter_release_repositories_checked_before_date(
         )
     else:
         upsert_account(source="hf", external_identifier="sensenova", handle="sensenova")
-    _, claim = release_for(product, key="2119429592985563277", exact_date=False)
+    dossier, claim = release_for(product, key="2119429592985563277", exact_date=False)
     post = claim.event_dossier_source.post
     model = "SenseNova-6.8-Code2Video"
     hf = f"https://huggingface.co/sensenova/{model}"
@@ -489,7 +490,9 @@ def test_reporter_release_repositories_checked_before_date(
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         first = collect_due_release_metrics(client=client, confirm_identities=True)
-        assert first["selected"] == 1 and first["qualified"] == 0
+        assert first["selected"] == 1 and first["applied"] == 0
+        release = resolve_pulse_chart_release(dossier.pk)
+        assert release.product_key == product.product_key and release.date is None
         mappings = models.SourceSubjectMapping.objects.filter(
             subject__product=product, purpose="catalog"
         )

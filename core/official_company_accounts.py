@@ -967,6 +967,7 @@ def register_account(
             if expected_role_creation is not None and role_created != expected_role_creation:
                 raise RegistrationIdentityConflict("official_role_changed")
             new_organization = brand is None and company is None
+            identified = []
             if brand is None:
                 if preserve_list_intents:
                     from core.publisher_accounts import brand_name_candidates
@@ -974,8 +975,10 @@ def register_account(
                     if brand_name_candidates(name, nickname=slug).exists():
                         raise RegistrationIdentityConflict("existing_brand_identity_collision")
                 brand = Brand.objects.create(nickname=slug, display_name=name)
+                identified.append(brand)
             if company is None:
                 company = Company.objects.create(nickname=slug)
+                identified.append(company)
                 set_company_label(company, "und", name)
             _, brand_link_created = BrandAccount.objects.get_or_create(
                 brand=brand, account=account, defaults={"role": role}
@@ -1000,6 +1003,11 @@ def register_account(
             state.registered_company = company
             state.status = "registered"
             state.save()
+            if identified:
+                from core.smart_connector import schedule_identified_entity
+
+                for entity in identified:
+                    schedule_identified_entity(entity)
             if preserve_list_intents:
                 return state.pk
             intent = OfficialCompanyListIntent.objects.select_for_update().filter(

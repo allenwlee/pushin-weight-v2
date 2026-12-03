@@ -56,12 +56,13 @@ def historical_product(**values):
     from django.db.migrations.executor import MigrationExecutor
 
     executor = MigrationExecutor(connection)
+    current_schema = executor.loader.graph.leaf_nodes()
     executor.migrate([("core", "0226_chart_native_lookup_index")])
     try:
         category, _ = ProductType.objects.get_or_create(code="model")
         product = Product.objects.create(product_type=category, **values)
     finally:
-        MigrationExecutor(connection).migrate([("core", "0234_pulse_category_evidence_guard")])
+        MigrationExecutor(connection).migrate(current_schema)
     return product
 
 
@@ -162,24 +163,10 @@ def pulse_identity_release(
     return event, product, claim
 
 
-def saved_category_claim(
-    event,
-    *,
-    category="model-llm",
-    observed_name="Qwen4",
-    finding_key="a" * 64,
-    packet_updates=None,
-    finding_updates=None,
-    claim_updates=None,
-    body=None,
-):
-    source = event.sources.get()
-    packet = {
+def category_packet(source, *, category="model-llm", observed_name="Qwen4", finding_key="a" * 64):
+    return {
         "schema": "pulse-release-intake-v1",
-        "source": {
-            "kind": "post" if source.post_id is not None else "observation",
-            "id": source.post_id if source.post_id is not None else source.collection_observation_id,
-        },
+        "source": source,
         "revision_id": "b" * 64,
         "content_fingerprint": "c" * 64,
         "extraction_version": "compressed8-pulse-content-v1",
@@ -210,6 +197,23 @@ def saved_category_claim(
             }],
         },
     }
+
+
+def saved_category_claim(
+    event,
+    *,
+    category="model-llm",
+    observed_name="Qwen4",
+    finding_key="a" * 64,
+    packet_updates=None,
+    finding_updates=None,
+    claim_updates=None,
+    body=None,
+):
+    source = event.sources.get()
+    reference = ({"kind": "post", "id": source.post_id} if source.post_id is not None
+                 else {"kind": "observation", "id": source.collection_observation_id})
+    packet = category_packet(reference, category=category, observed_name=observed_name, finding_key=finding_key)
     packet["finding"].update(finding_updates or {})
     packet.update(packet_updates or {})
     if body is None:
@@ -1130,12 +1134,10 @@ def test_meta_brand_uses_the_existing_stored_display_name():
 
 
 def test_finding_novelty_survives_publication_replay_and_later_update():
-    from core.collection_capture import read_document
     from core.product_release_dossiers import persist_classified_release_findings
 
-    initial = category_release("novelty-fixture")
-    source = initial.sources.get()
-    fixture = read_document(source.claims.get().source_archive)
+    post = Post.objects.create(tweet_id="novelty-fixture", text="Weights are available today")
+    fixture = category_packet({"kind": "post", "id": post.pk})
     values = {
         "source": fixture["source"], "content_fingerprint": fixture["content_fingerprint"],
         "revision_id": fixture["revision_id"], "extraction_version": fixture["extraction_version"],
@@ -1219,11 +1221,8 @@ def test_release_resolver_keeps_original_evidence_for_rankings_and_training_base
         persist_classified_release_findings,
         resolve_saved_release_finding,
     )
-    initial = category_release("production-quote", observed_name=name)
-    source = initial.sources.get()
-    packet = read_document(source.claims.get().source_archive)
-    source.post.text = excerpt
-    source.post.save(update_fields=["text"])
+    post = Post.objects.create(tweet_id="production-quote", text=excerpt)
+    packet = category_packet({"kind": "post", "id": post.pk}, observed_name=name)
     finding = packet["finding"]
     finding["novelty"] = novelty
     finding["assertions"][0].update(assertion_text=excerpt, source_excerpt=excerpt)

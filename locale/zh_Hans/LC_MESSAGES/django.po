@@ -1503,3 +1503,7 @@ msgstr "采集时间"
 
 msgid "Source date"
 msgstr "来源日期"
+
+#: monitor/templates/monitor/_single_brand_chart.html
+msgid "Data through"
+msgstr "数据截至"

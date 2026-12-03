@@ -45,6 +45,7 @@ from core.models import (
     EventDossierReviewClaim,
     EventDossierSource,
     PostBrandClassificationJudgment,
+    PostBrandClassificationState,
     Product,
     ProductGroupMembership,
     SourceSubjectMapping,
@@ -287,11 +288,21 @@ def _events(cutoff):
 
 
 def _latest_release_manifest(post_id, *, cutoff=None):
+    # A promotion retry records a new final judgment even when the publisher
+    # keeps the previous selection. Its release keys have no published claims.
+    # Keep older generations available for cutoffs before a genuine replacement.
+    older_selection = PostBrandClassificationState.objects.filter(
+        post_id=OuterRef("post_id"), brand_id=OuterRef("brand_id"),
+    ).filter(
+        Q(selected_final_judgment__created_at__lt=OuterRef("created_at"))
+        | Q(selected_final_judgment__created_at=OuterRef("created_at"),
+            selected_final_judgment_id__lt=OuterRef("pk"))
+    )
     judgments = PostBrandClassificationJudgment.objects.filter(
         post_id=post_id,
         changes_json__release_output__schema="pulse-classified-release-output-v1",
         validation_state__in=("validated", "release_only"),
-    )
+    ).filter(Q(validation_state="release_only") | ~Exists(older_selection))
     if cutoff is not None:
         judgments = judgments.filter(created_at__lte=cutoff)
     return judgments.order_by("-created_at", "-pk").values("changes_json__release_output__finding_keys")[:1]
@@ -887,6 +898,13 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
                             SELECT j.changes_json->'release_output'->'finding_keys' AS keys
                             FROM posts_brands_classification_judgments j
                             WHERE j.post_id = a.post_id AND j.validation_state IN ('validated','release_only')
+                              AND (j.validation_state='release_only' OR NOT EXISTS (
+                                  SELECT 1 FROM posts_brands_classification_states cs
+                                  JOIN posts_brands_classification_judgments selected
+                                    ON selected.id=cs.selected_final_judgment_id
+                                  WHERE cs.post_id=j.post_id AND cs.brand_id=j.brand_id
+                                    AND (selected.created_at, selected.id) < (j.created_at, j.id)
+                              ))
                               AND j.changes_json->'release_output'->>'schema' = 'pulse-classified-release-output-v1'
                               AND j.created_at <= %(ceiling)s
                             ORDER BY j.created_at DESC, j.id DESC LIMIT 1

@@ -50,6 +50,49 @@ def test_valueless_html_attributes_do_not_break_a_verified_launch_article():
     assert publisher_article((links + ARTICLE).encode(), "Soma-1X Lite", "AminiTech") == expected
 
 
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_weights_reply_requires_one_exact_target_from_the_original_author_before_cutoff():
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from core.release_publisher_recovery import _cited_weights_reply
+    from monitor.cycle import persist_x_post
+
+    start = timezone.now() - timedelta(days=2)
+    original = {
+        "id": "9801000000000001", "author_id": "98010001", "author_handle": "AminiTech",
+        "author_display_name": "Amini", "created_at": start.isoformat(),
+        "text": "Introducing Soma-1X Lite. Weights and blog below.",
+    }
+    parent, _ = persist_x_post(original)
+    cutoff = start + timedelta(hours=1)
+
+    def reply(index, repo, **changes):
+        short_url = "https://t.co/weights"
+        row, _ = persist_x_post({
+            **original, "id": str(int(parent.pk) + index), "in_reply_to_id": parent.pk,
+            "created_at": (start + timedelta(seconds=index)).isoformat(),
+            "text": "Download Soma-1X Lite on Hugging Face: " + short_url,
+            "entities": {"urls": [{"url": short_url, "expanded_url": "https://huggingface.co/" + repo}]},
+            **changes,
+        })
+        return row
+
+    repo = "AminiTech/Soma-1X-lite"
+    reply(1, repo, author_id="98010002", author_handle="AminiNews")
+    reply(2, repo + "-instruct")
+    reply(3, repo, created_at=(cutoff + timedelta(seconds=1)).isoformat())
+    reply(4, repo, in_reply_to_id="9801999999999999")
+    assert _cited_weights_reply(parent, "Soma-1X Lite", cutoff) is None
+
+    evidence = reply(5, repo)
+    assert _cited_weights_reply(parent, "Soma-1X Lite", cutoff) == (evidence, repo)
+    reply(6, "OtherLab/Soma-1X-lite")
+    assert _cited_weights_reply(parent, "Soma-1X Lite", cutoff) is None
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.requires_postgres
 @pytest.mark.parametrize(
@@ -72,7 +115,7 @@ def test_cold_reporter_uses_publisher_post_and_article_then_replays_without_io(
 
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
     state, runner, _ = setup_cycle(monkeypatch, sentinel=True)
-    assert not models.Brand.objects.filter(is_sentinel=False).exists()
+    assert not models.Brand.objects.filter(nickname="amini").exists()
     assert not models.BrandAccount.objects.exists()
     assert not models.SourceSubjectMapping.objects.exists()
     text = "Amini (@AminiTech) released Soma-1X Lite this week."
@@ -869,6 +912,8 @@ def test_source_linked_model_card_and_dedicated_x_account_resolve_only_the_exact
 
 
 @pytest.mark.parametrize("opening, expected", [
+    ("🎙️ Meet Hy4, a full-duplex speech model.", True),
+    ("Meet Hy4, coming soon.", False),
     ("👋Hy4 is here, new with vision.", True),
     ("Hy4 Flash is here, new with vision.", False),
     ("Hy4 is here to help.", False),
@@ -881,6 +926,22 @@ def test_first_party_model_introduction(opening, expected):
     raw = {"author_id": "1810933558703493120", "author_handle": "TencentHunyuan", "text": opening}
     assert _original_announcement_line(raw, "TencentHunyuan", "Hy4") == (opening if expected else None)
     assert _original_announcement_line({**raw, "is_quote": True}, "TencentHunyuan", "Hy4") is None
+
+
+@pytest.mark.parametrize("subject,tail,accepted", [
+    ("Bel-0", "a research preview of the first end-to-end encrypted LLM.", True),
+    ("Bel-0 Preview", "a different preview.", False),
+    ("Bel-0", "if the final setup is ready tomorrow.", False),
+])
+def test_belfort_original_recognizes_the_present_tense_launch_after_a_preamble(subject, tail, accepted):
+    from core.release_publisher_recovery import _original_announcement_line
+
+    line = f"Today we’re releasing {subject}, {tail}"
+    raw = {
+        "author_id": "123456789", "author_handle": "laurensdp",
+        "text": f"Four years ago today, ChatGPT launched, and AI started reading everything we type.\n\n{line}",
+    }
+    assert _original_announcement_line(raw, "laurensdp", "Bel-0") == (line if accepted else None)
 
 
 @pytest.mark.django_db
@@ -998,6 +1059,7 @@ def test_archived_clipstral_status_uses_the_stable_reviewed_issuer(
     ("unfunded", False), ("exhausted", False), ("found", True), ("wrong_actor", True),
     ("unfunded", True), ("exhausted", True), ("wrong_publisher", True), ("known_label", True),
     ("archived_first", True), ("deferred_article", True), ("rolled_back_product", True),
+    ("decorated_label", True), ("decorated_wrong_actor", True), ("weights_reply", True),
 ])
 def test_compressed_cold_publisher_recovery_uses_citation_in_report(
     monkeypatch, settings, tmp_path, request, mode, status_link,
@@ -1028,7 +1090,7 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
     from x_monitor.x_client import XClient
 
     replay = mode in {"deferred_article", "rolled_back_product"}
-    succeeds = mode in {"found", "known_label", "archived_first"} or replay
+    succeeds = mode in {"found", "known_label", "archived_first", "decorated_label", "weights_reply"} or replay
     known_publisher = mode == "known_label"
     settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
@@ -1063,7 +1125,24 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
         "created_at": (timezone.now() - timedelta(days=1)).isoformat(),
         "author_url": "https://amini.ai", "tweet_url": "https://x.com/AminiTech/status/9998762000000001",
     }
+    if mode.startswith("decorated_"):
+        original["author_display_name"] = "Amini 🦙"
     repository = "AminiTech/Soma-1X-lite"
+    if mode == "weights_reply":
+        repository = "AminiModels/Soma-1X-lite"
+        from monitor.cycle import persist_x_post
+
+        original["text"] = "Introducing Soma-1X Lite. Weights and blog below."
+        weights_reply, _ = persist_x_post({
+            **original, "id": "9998762000000002", "in_reply_to_id": original["id"],
+            "created_at": (timezone.now() - timedelta(hours=23)).isoformat(),
+            "tweet_url": "https://x.com/AminiTech/status/9998762000000002",
+            "text": "Download Soma-1X Lite on Hugging Face: https://t.co/weights\nDownload the parser: https://t.co/tool",
+            "entities": {"urls": [
+                {"url": "https://t.co/weights", "expanded_url": f"https://huggingface.co/{repository}"},
+                {"url": "https://t.co/tool", "expanded_url": "https://github.com/Example/parser"},
+            ]},
+        })
     page = ARTICLE.replace("2026-11-25", article_day.isoformat()).replace(
         "</body>", '<a rel="me" href="https://huggingface.co/AminiTech">Official HF</a></body>',
     ).encode()
@@ -1099,7 +1178,7 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
             "createdAt": (timezone.now() - timedelta(days=1)).strftime("%a %b %d %H:%M:%S %z %Y"),
             "author": {
                 "id": original["author_id"],
-                "userName": original["author_handle"] if mode != "wrong_actor" else "otheraccount",
+                "userName": original["author_handle"] if mode not in {"wrong_actor", "decorated_wrong_actor"} else "otheraccount",
                 "name": original["author_display_name"] if mode != "wrong_publisher" else "Unrelated",
                 "url": original["author_url"],
             },
@@ -1239,7 +1318,7 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
         assert succeeds and request.url.path == "/api/models/" + repository
         requests.append(request.url)
         return httpx.Response(200, json={
-            "id": repository, "author": "AminiTech", "private": False,
+            "id": repository, "author": repository.split("/")[0], "private": False,
             "_id": "6b067d23d5ae3eca49eb4edc",
             "createdAt": (timezone.now() - timedelta(days=2)).isoformat(), "downloads": 0,
         })
@@ -1261,6 +1340,15 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
         provider.setattr(httpx, "Client", lambda **kwargs: actual_client(
             transport=httpx.MockTransport(fetch_hf), **kwargs,
         ))
+        if mode == "weights_reply":
+            # The first worker can save the publisher's link after exhausting its HF quota.
+            with monkeypatch.context() as first_worker:
+                first_worker.setattr("core.release_provider_identity.lookup_release_hf_model", lambda *args: None)
+                wake_count = len(wakes)
+                first = recover_due_product_releases.run(**wakes[-1].get("kwargs", {}))
+            assert first["chart_metrics"]["fresh_publisher_progress"]
+            assert len(wakes) > wake_count
+            assert not models.MetricValue.objects.exists()
         result = recover_due_product_releases.run(**wakes[-1].get("kwargs", {}))
         if replay:
             assert result["chart_metrics"]["selected"] >= 1
@@ -1280,7 +1368,7 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
 
     assert result["chart_metrics"]["selected"] >= 1
     did_search = not status_link and mode in {"found", "not_found"}
-    did_lookup = status_link and (succeeds or mode in {"wrong_actor", "wrong_publisher"})
+    did_lookup = status_link and (succeeds or mode in {"wrong_actor", "wrong_publisher", "decorated_wrong_actor"})
     if did_search:
         assert len(searches) == 1
         assert searches[0][0].casefold() == 'from:aminitech "soma-1x lite"'
@@ -1309,11 +1397,21 @@ def test_compressed_cold_publisher_recovery_uses_citation_in_report(
     assert product.display_name == "Soma-1X Lite"
     if known_publisher:
         assert product.pk == known_product.pk
-    assert product.publisher_account.normalized_identifier == "aminitech"
+    assert product.publisher_account.normalized_identifier == repository.split("/")[0].casefold()
     assert not models.BrandAccount.objects.filter(account=reporter).exists()
-    assert models.EventDossierClaim.objects.filter(
-        source_locator=article_url, effective_date=article_day, reported_product=product,
-    ).exists()
+    if mode == "weights_reply":
+        assert models.EventDossierClaim.objects.filter(
+            scope_key=f"official-hf-model:{repository}", reported_product=product,
+            event_dossier_source__post=weights_reply, source_locator=weights_reply.tweet_url,
+        ).exists()
+        assert models.EventDossierClaim.objects.filter(
+            extraction_version="pulse-historical-announcement-v1", reported_product=product,
+            event_dossier_source__post_id=original["id"], source_locator=original["tweet_url"],
+        ).exists()
+    else:
+        assert models.EventDossierClaim.objects.filter(
+            source_locator=article_url, effective_date=article_day, reported_product=product,
+        ).exists()
     assert result["chart_metrics"]["applied"] == 1, result["chart_metrics"]
     value = models.MetricValue.objects.get(
         source_metric__metric_key="downloads", observation__mapping__subject__product=product,

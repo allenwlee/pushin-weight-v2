@@ -260,6 +260,8 @@ class HFMetadataClient:
                 envelope["outcome"] = "request_error"
                 transient = True
             envelope["observed_at"] = utc_now()
+            if transient:
+                envelope["retry_delay_seconds"] = delay
             if receipt:
                 if envelope["http_status"] is not None:
                     self.capture.received(receipt, body=captured_body, status=envelope["http_status"], response_bytes=self.bytes_received - bytes_before)

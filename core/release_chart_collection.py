@@ -23,6 +23,7 @@ from core.collection_identity import (
     RELEASE_IDENTIFIER_SCOPES,
     dedicated_product_mapping,
     release_metric_mapping_is_current,
+    unapproved_release_metric_draft,
 )
 from core.collection_jobs import register_job, set_job_state
 from core.collection_scheduling import (
@@ -289,6 +290,21 @@ def _release_page(now, *, discovery_enabled=False):
         return [row[0] for row in cursor.fetchall()]
 
 
+def _source_can_retry_contract(mapping):
+    if not unapproved_release_metric_draft(mapping):
+        return False
+    from core.benchmark_attribution import validate_use_policy
+
+    policy = mapping.source.metadata.get("use_policy", {})
+    try:
+        validate_use_policy(policy)
+    except (TypeError, ValueError):
+        return False
+    return all(policy.get(use, {}).get("status") == "allowed" for use in ("collection", "retention")) and (
+        not CollectionJob.objects.filter(contract_id=mapping.contract_id, source_id=mapping.source_id).exists()
+    )
+
+
 def _metric_mappings(release):
     """Reuse independently reviewed contracts before deriving one from a reviewed catalog link."""
     maps = SourceSubjectMapping.objects.filter(
@@ -338,9 +354,9 @@ def _metric_mappings(release):
     # current model counter when the last saved capture predates this intake.
     existing_sources = {
         m.source_id for m in metric
-        if m.source_id != "hf" or m.contract.source_configuration["hf"].get(
+        if (m.source_id != "hf" or m.contract.source_configuration["hf"].get(
             "eligibility_policy"
-        ) != SOURCE_STATISTICS_POLICY
+        ) != SOURCE_STATISTICS_POLICY) and not _source_can_retry_contract(m)
     }
     for m in catalog:
         if m.source_id in existing_sources:
@@ -727,25 +743,31 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
     job_ids = set()
     fresh_jobs = False
     reserve = min(3, max(1, (budget.deadline - budget.clock()) / 2)) if measure else 0
-    for identifier in dict.fromkeys(dossier_ids):
+    candidates = list(dict.fromkeys(dossier_ids))
+    skipped_publishers = []
+    for position, identifier in enumerate(candidates):
         if budget.deadline - budget.clock() < 1:
             result["status"] = "deferred"
+            skipped_publishers.extend(candidates[position:])
             break
         result["selected"] += 1
         from core.release_provider_identity import discover_verified_hf_model
-        from core.release_publisher_recovery import recover_release_publisher
+        from core.release_publisher_recovery import PublisherEvidenceProgress, recover_release_publisher
 
         dossier = EventDossier.objects.filter(pk=identifier).first()
         if dossier is None:
             continue
         evidence_cutoff = now
         recovered = False
+        discovery = None
         try:
             with _discovery_budget(budget, reserve) as discovery:
                 if discovery is not None:
                     recovered = recover_release_publisher(dossier, client=budget.client, now=now, budget=discovery)
             if recovered and live:
                 evidence_cutoff = timezone.now()
+                if isinstance(recovered, PublisherEvidenceProgress) and _fresh_intake(recovered, evidence_cutoff):
+                    result["fresh_publisher_progress"] = True
         except (ValueError, httpx.HTTPError) as exc:
             logging.getLogger(__name__).warning("Publisher recovery pending for %s: %s", identifier, type(exc).__name__)
         try:
@@ -753,6 +775,8 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
                 release = resolve_pulse_chart_release(identifier, cutoff=evidence_cutoff)
         except ValueError:
             # Catalog identity can be confirmed before its launch date is known.
+            if discovery is None:
+                skipped_publishers.append(identifier)
             if catalog_budget is not None:
                 try:
                     with bounded_planning(budget):
@@ -826,6 +850,12 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
     if not measure:
         result["status"] = "identity_only"
         return
+    if live and skipped_publishers and EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id__in=skipped_publishers,
+        event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+        scope_key__startswith="pulse-category-v1:", assertion_text__in=MODEL_CATEGORIES,
+    ).exists():
+        result["fresh_publisher_deferred"] = True
     result["linked_jobs"] = len(job_ids)
     # Alternate priority when both lanes have due work; a continuously busy
     # live stream must not keep closed release windows waiting indefinitely.

@@ -247,7 +247,15 @@ class Budget:
             self.total_bytes_read += client.bytes_received
         if result.outcome != "ok":
             raise SourceError(result.outcome)
-        count(result.payload.get("numFollowers" if account_kind else "downloads"))
+        if account_kind:
+            count(result.payload.get("numFollowers"))
+        elif "downloads" not in result.payload or result.payload["downloads"] is None:
+            raise SourceError("hf_downloads_missing")
+        else:
+            try:
+                count(result.payload["downloads"])
+            except ValueError as exc:
+                raise SourceError("hf_downloads_invalid") from exc
         all_time = result.payload.get("downloadsAllTime")
         if all_time is not None:
             count(all_time)

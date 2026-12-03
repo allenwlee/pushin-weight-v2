@@ -1419,3 +1419,33 @@ def test_release_validation_preserves_supported_siblings_in_the_compressed_path(
     assert [row["observed_name"] for row in result["release_findings"]] == (
         ["Qwen4 Lite"] if conflicting else ["Qwen4", "Qwen4 Lite"]
     )
+
+
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_invalid_optional_issuer_does_not_supersede_a_supported_duplicate(invalid_first):
+    from copy import deepcopy
+
+    from x_monitor.compressed_classifier import run_case
+
+    sample, document = case(), extraction()
+    text = "Qwen released Qwen4 weights today."
+    sample["state"]["source_text"] = text
+    document["entities"] = []
+    [supported] = document["release_findings"]["findings"]
+    supported["assertions"][0].update(source_excerpt=text, assertion_text=text)
+    supported["issuer_evidence"] = {
+        "relation": "attributed_party", "source_locator": "post",
+        "source_excerpt": text, "observed_name": "Qwen",
+    }
+    damaged = deepcopy(supported)
+    damaged["issuer_evidence"]["observed_name"] = "Unknown publisher"
+    document["release_findings"]["findings"] = [damaged, supported] if invalid_first else [supported, damaged]
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return document
+        return answers(request, positive_keys={"relevant", "type:releases_updates", "release:0:issuer_supported"})
+
+    result = run_case(sample, call, release_channels=("weights",))["publication_result"]
+    [finding] = result["release_findings"]
+    assert finding["issuer_evidence"] == supported["issuer_evidence"]

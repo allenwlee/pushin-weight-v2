@@ -602,6 +602,393 @@ def test_reviewed_ernie_original_absorbs_only_proved_update_group(catalog, scena
     assert release.update_date.isoformat() == "2026-11-25"
 
 
+def _launch_member(dossier, post, product):
+    from core.event_dossiers import add_claim, attach_source
+
+    source = attach_source(dossier.pk, post_id=post.pk)
+    add_claim(
+        source.pk,
+        claim_kind="release_context",
+        scope_key="pulse-event-member-v1:" + "a" * 64 + ":" + "b" * 64,
+        assertion_text=product.display_name,
+        source_excerpt=post.text[:120],
+        extraction_version="pulse-event-identity-v1",
+        source_locator=post.tweet_url,
+        reported_product_id=product.pk,
+    )
+
+
+def test_launch_absorbs_one_update_when_merge_limit_is_one(catalog):
+    from copy import deepcopy
+    from datetime import datetime
+
+    from core.product_identity import reconcile_product_release_events, resolve_saved_release_finding
+    from core.product_release_pipeline import canonical_dossier
+
+    def weight_copy(tweet_id, day):
+        source = deepcopy(DATA["sources"][WEIGHTS])
+        created = datetime.fromisoformat(source["post"]["created_at"])
+        source["post"].update(
+            tweet_id=tweet_id,
+            tweet_url=source["post"]["tweet_url"].replace(WEIGHTS, tweet_id),
+            created_at=(created + timedelta(days=day)).isoformat(),
+        )
+        return publish(source)
+
+    announcement = publish(DATA["sources"][ANNOUNCEMENT])
+    preview = next(
+        row for row in read_publication_findings(announcement.pk)
+        if row["finding"]["observed_name"] == "ERNIE 5.5 Flash Preview"
+    )
+    resolved = resolve_saved_release_finding(claim_id=preview["anchor_claim_id"])
+    assert resolved["status"] != "unresolved", resolved
+    product = models.Product.objects.get(display_name="ERNIE 5.5 Flash Preview")
+    for tweet_id, day in (("2125095837063958901", 1), ("2125095837063958902", 2)):
+        post = weight_copy(tweet_id, day)
+        row = next(
+            item for item in read_publication_findings(post.pk)
+            if item["finding"]["observed_name"] == "ERNIE 5.5 Flash Preview"
+        )
+        dossier = canonical_dossier(row["dossier_id"])
+        _launch_member(dossier, post, product)
+    result = reconcile_product_release_events(
+        claim_id=preview["anchor_claim_id"], candidate_limit=5, claim_limit=50,
+        max_merges=1, max_seconds=5,
+    )
+    assert result["more_remaining"] is True, result
+    assert len(result["merged_ids"]) == 1, result
+    launch = canonical_dossier(result["dossier_id"])
+    assert models.EventDossier.objects.filter(merged_into_id=launch.pk).count() == 1
+
+
+def test_later_ernie_preview_reuses_original_product_and_dossier(catalog):
+    from core.product_release_pipeline import canonical_dossier
+
+    publish(DATA["sources"][ANNOUNCEMENT])
+    resolve_post(ANNOUNCEMENT)
+    publish(DATA["sources"][WEIGHTS])
+    resolve_post(WEIGHTS)
+
+    def selected(post_id, name):
+        row = next(
+            item for item in read_publication_findings(post_id)
+            if item["finding"]["observed_name"] == name
+        )
+        claim = models.EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+        dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
+        product_ids = set(models.EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier=dossier,
+            reported_product_id__isnull=False,
+        ).values_list("reported_product_id", flat=True))
+        return dossier, product_ids
+
+    preview, preview_products = selected(ANNOUNCEMENT, "ERNIE 5.5 Flash Preview")
+    later, later_products = selected(WEIGHTS, "ERNIE 5.5 Flash Preview")
+    base, base_products = selected(ANNOUNCEMENT, "ERNIE 5.5 Flash Base")
+    assert later.pk == preview.pk
+    assert later_products == preview_products
+    assert preview_products
+    assert base.pk != preview.pk
+    assert base_products
+    assert not base_products & preview_products
+    names = {
+        str(pk): {"repo": repo, "name": display}
+        for pk, repo, display in models.Product.objects.filter(
+            pk__in=preview_products | base_products,
+        ).values_list("pk", "repo_id", "display_name")
+    }
+    print("GOAL2_IDENTITY " + json.dumps({
+        "case": "ernie",
+        "preview_dossier": str(preview.pk),
+        "later_dossier": str(later.pk),
+        "base_dossier": str(base.pk),
+        "preview_product_ids": sorted(preview_products),
+        "later_product_ids": sorted(later_products),
+        "base_product_ids": sorted(base_products),
+        "products": names,
+        "same_preview_product": later_products == preview_products,
+        "base_is_different_product": not bool(base_products & preview_products),
+    }))
+
+
+def test_kimi_later_report_reuses_original_launch_dossier(catalog):
+    from core.event_dossiers import identity_key
+    from core.product_release_pipeline import canonical_dossier
+
+    pk, name, repo, brand, key = DATA["kimi_before"]
+    publisher = models.Account.objects.get(data_source_id="hf", normalized_identifier="moonshotai")
+    product = models.Product.objects.create(
+        pk=pk, product_key=key, display_name=name, repo_id=repo, brand_id=brand,
+        publisher_account=publisher, **product_type_fields(models.Product, "model-llm"),
+    )
+    original_post = models.Post.objects.create(
+        tweet_id="2110000000000000001",
+        text="Moonshot announces Kimi K3.1 Pro.",
+        author=models.Account.objects.create(author_id="9001", handle="moonshotai_x"),
+        lang="en",
+        created_at=timezone.now() - timedelta(days=30),
+        tweet_url="https://x.com/moonshotai_x/status/2110000000000000001",
+    )
+    original = models.EventDossier.objects.create(
+        id=DATA["kimi_original_dossier"],
+        event_kind_reference=models.EventKind.objects.get(code="product_release"),
+        identity_key=identity_key("kimi-original", DATA["kimi_original_dossier"]),
+        first_seen_at=original_post.created_at,
+        last_seen_at=original_post.created_at,
+    )
+    _launch_member(original, original_post, product)
+    publish(DATA["sources"][REPORTER])
+    resolve_post(REPORTER)
+    finding = read_publication_findings(REPORTER)[0]
+    claim = models.EventDossierClaim.objects.get(pk=finding["anchor_claim_id"])
+    stored_dossier = str(canonical_dossier(claim.event_dossier_source.event_dossier_id).pk)
+    assert stored_dossier == DATA["kimi_original_dossier"]
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=DATA["kimi_original_dossier"],
+        event_dossier_source__post_id=REPORTER,
+    ).exists()
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=DATA["kimi_original_dossier"],
+        reported_product_id=2425,
+    ).exists()
+    print("GOAL2_IDENTITY " + json.dumps({
+        "case": "kimi",
+        "product_id": 2425,
+        "launch_dossier": stored_dossier,
+        "later_post": REPORTER,
+    }))
+
+
+def test_second_launch_dossier_is_a_stop(catalog):
+    from core.event_dossiers import create_dossier
+
+    pk, name, repo, brand, key = DATA["kimi_before"]
+    publisher = models.Account.objects.get(data_source_id="hf", normalized_identifier="moonshotai")
+    product = models.Product.objects.create(
+        pk=pk, product_key=key, display_name=name, repo_id=repo, brand_id=brand,
+        publisher_account=publisher, **product_type_fields(models.Product, "model-llm"),
+    )
+    author = models.Account.objects.create(author_id="9002", handle="moonshot_archive")
+    first = models.Post.objects.create(
+        tweet_id="2110000000000000002", text="First Kimi K3.1 Pro launch.", author=author,
+        lang="en", created_at=timezone.now() - timedelta(days=40),
+        tweet_url="https://x.com/moonshot_archive/status/2110000000000000002",
+    )
+    second = models.Post.objects.create(
+        tweet_id="2110000000000000003", text="Second Kimi K3.1 Pro launch.", author=author,
+        lang="en", created_at=timezone.now() - timedelta(days=20),
+        tweet_url="https://x.com/moonshot_archive/status/2110000000000000003",
+    )
+    launch_ids = set()
+    for index, post in enumerate((first, second)):
+        from core.event_dossiers import identity_key
+        dossier = create_dossier(
+            event_kind="product_release",
+            identity_key=identity_key("kimi-split-launch", str(index)),
+        )
+        _launch_member(dossier, post, product)
+        launch_ids.add(dossier.pk)
+    publish(DATA["sources"][REPORTER])
+    resolve_post(REPORTER)
+    finding = read_publication_findings(REPORTER)[0]
+    claim = models.EventDossierClaim.objects.get(pk=finding["anchor_claim_id"])
+    from core.product_release_pipeline import canonical_dossier
+    current = canonical_dossier(claim.event_dossier_source.event_dossier_id)
+    assert current.pk not in launch_ids
+    assert current.merged_into_id is None
+    assert models.EventDossier.objects.filter(merged_into__isnull=False).count() == 0
+
+
+def test_chatr_derivative_stays_distinct_from_upstream_qwen(catalog):
+    from core.event_dossiers import create_dossier, identity_key
+    from core.product_release_pipeline import canonical_dossier
+
+    saved = json.loads((FIXTURES.parent / "golden" / "pulse_loop3_saved_releases.json").read_text())["chatr"]
+    models.Brand.objects.get_or_create(pk="qwen", defaults={"display_name": "Qwen"})
+    qwen = models.Product.objects.create(
+        display_name="Qwen Image", repo_id="Qwen/Qwen-Image", brand_id="qwen",
+        **product_type_fields(models.Product, "model-llm"),
+    )
+    author = models.Account.objects.create(author_id="9003", handle="qwen_archive")
+    launch = models.Post.objects.create(
+        tweet_id="2110000000000000004", text="Qwen Image is available.", author=author,
+        lang="en", created_at=timezone.now() - timedelta(days=10),
+        tweet_url="https://x.com/qwen_archive/status/2110000000000000004",
+    )
+    dossier = create_dossier(
+        event_kind="product_release", identity_key=identity_key("qwen-image", "launch"),
+    )
+    _launch_member(dossier, launch, qwen)
+    post = {key: value for key, value in saved["post"].items() if key != "brand_ids"}
+    source = {
+        "post": {
+            **post,
+            "author_id": "10378056",
+            "author_name": "itsawful911",
+            "author_description": "",
+            "lang": "en",
+            "tweet_url": "https://x.com/itsawful911/status/2122649361264132361",
+        },
+        "brand_ids": ["qwen"],
+        "official_links": [],
+        "release_receipt": saved["receipt"],
+    }
+    publish(source)
+    resolve_post(post["tweet_id"])
+    finding = read_publication_findings(post["tweet_id"])[0]
+    repo = finding["finding"]["candidate_repo_id"]
+    job = queue_hf_name_search(finding["anchor_claim_id"], exact_only=True)
+
+    def respond(request):
+        assert request.url.host == "huggingface.co"
+        assert repo in request.url.path
+        return httpx.Response(200, json={
+            "id": repo, "author": "chatrlabs", "private": False,
+            "sha": "ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe",
+            "_id": "6b0400ad0d321c6d6c870687",
+            "createdAt": "2026-11-23T09:00:29.000Z", "likes": 1, "downloads": 1,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        found = execute_hf_name_search(job.pk, client=client)
+    assert found["outcome"] == "found", found
+    resolve_post(post["tweet_id"])
+    finding = read_publication_findings(post["tweet_id"])[0]
+    claim = models.EventDossierClaim.objects.get(pk=finding["anchor_claim_id"])
+    chatr_dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
+    assert chatr_dossier.pk != dossier.pk
+    linked = set(models.EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=post["tweet_id"], reported_product_id__isnull=False,
+    ).values_list("reported_product_id", flat=True))
+    assert qwen.pk not in linked
+    chatr_products = list(models.Product.objects.filter(
+        repo_id="chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+    ).values_list("pk", "repo_id"))
+    assert chatr_products
+    assert all(pk != qwen.pk for pk, _repo in chatr_products)
+    print("GOAL2_IDENTITY " + json.dumps({
+        "case": "chatr",
+        "upstream_qwen_product_id": qwen.pk,
+        "upstream_qwen_repo": qwen.repo_id,
+        "upstream_qwen_dossier": str(dossier.pk),
+        "chatr_dossier": str(chatr_dossier.pk),
+        "chatr_products": [{"id": pk, "repo": repo} for pk, repo in chatr_products],
+    }))
+
+
+def _column_snapshot(post_id):
+    claims = list(models.EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=post_id,
+    ).values(
+        "id", "reported_product_id", "claim_kind_reference_id",
+        "event_dossier_source__event_dossier_id",
+        "event_dossier_source__event_dossier__event_kind_reference_id",
+    ))
+    return {
+        "event_dossiers.id": sorted(str(row["event_dossier_source__event_dossier_id"]) for row in claims),
+        "event_dossiers.event_kind_id": sorted(
+            row["event_dossier_source__event_dossier__event_kind_reference_id"] for row in claims
+        ),
+        "event_dossier_claims.id": sorted(str(row["id"]) for row in claims),
+        "event_dossier_claims.claim_kind_id": [row["claim_kind_reference_id"] for row in claims],
+        "event_dossier_claims.reported_product_id": [row["reported_product_id"] for row in claims],
+        "posts_brands_products.product_id": list(models.PostBrandProduct.objects.filter(
+            post_id=post_id,
+        ).values_list("product_id", flat=True)),
+    }
+
+
+def test_goal2_three_posts_record_stored_columns(catalog):
+    from core.product_identity import reconcile_product_release_events, resolve_saved_release_finding
+
+    owned = {
+        "event_dossiers.id",
+        "event_dossier_claims.reported_product_id",
+        "posts_brands_products.product_id",
+    }
+    saved = json.loads((FIXTURES / "goal2-three-posts.json").read_text())
+    sheet = {}
+    for index, (tweet_id, packet) in enumerate(saved["posts"].items()):
+        raw = packet["post"]
+        account = models.Account.objects.create(
+            author_id=str(8800 + index), handle=raw["author_handle"],
+        )
+        models.Post.objects.create(
+            tweet_id=raw["id"], text=raw["text"], author=account,
+            author_handle=raw["author_handle"], lang="en",
+            created_at=raw["created_at"], entities=raw.get("entities") or {},
+            tweet_url=raw["tweet_url"],
+        )
+        from core.product_release_dossiers import persist_classified_release_findings
+        from core.product_release_findings import finding_identity
+
+        findings = []
+        for finding in packet["findings"]:
+            prepared = {
+                "observed_name": finding["observed_name"],
+                "version": finding.get("version"),
+                "variant": finding.get("variant"),
+                "novelty": finding["novelty"],
+                "category": finding.get("category"),
+                "brand_id": None,
+                "brand_candidate_id": None,
+                "candidate_repo_id": finding.get("candidate_repo_id"),
+                "assertions": finding["assertions"],
+            }
+            if finding.get("issuer_evidence"):
+                prepared["issuer_evidence"] = finding["issuer_evidence"]
+            prepared["finding_key"] = finding_identity(
+                {"kind": "post", "id": tweet_id}, **{
+                    key: prepared.get(key) for key in (
+                        "observed_name", "version", "variant", "assertions",
+                    )
+                },
+            )
+            findings.append(prepared)
+        revision = sha256(tweet_id.encode()).hexdigest()
+        persist_classified_release_findings(
+            source={"kind": "post", "id": tweet_id},
+            revision_id=revision,
+            content_fingerprint=revision,
+            findings=findings,
+            extraction_version="goal2-three-posts",
+        )
+        before = _column_snapshot(tweet_id)
+        stops = []
+        anchors = models.EventDossierClaim.objects.filter(
+            event_dossier_source__post_id=tweet_id,
+            scope_key__startswith="pulse-finding-v1:",
+        )
+        for anchor in anchors:
+            from core.product_release_dossiers import _read_pulse_packet
+            found = _read_pulse_packet(anchor)["finding"]
+            resolve_saved_release_finding(claim_id=anchor.pk)
+            outcome = reconcile_product_release_events(
+                claim_id=anchor.pk, candidate_limit=5, claim_limit=50,
+                max_merges=1, max_seconds=5,
+            )
+            if outcome.get("stop"):
+                stops.append(outcome["stop"])
+        after = _column_snapshot(tweet_id)
+        unowned = sorted(set(before) - owned)
+        sheet[tweet_id] = {
+            "before": before,
+            "after": after,
+            "unowned_changed": [column for column in unowned if before[column] != after[column]],
+            "stops": stops,
+        }
+    minimind = sheet["2127468215970271595"]
+    assert "multiple_launch_dossiers" in minimind["stops"]
+    assert set(minimind["before"]["event_dossiers.id"]) == set(minimind["after"]["event_dossiers.id"])
+    stored_products = [value for value in minimind["after"]["event_dossier_claims.reported_product_id"] if value is not None]
+    assert stored_products == []
+    payload = json.dumps(sheet, default=str)
+    print("\nGOAL2_SHEET " + payload)
+    sheet_path = os.environ.get("GOAL2_SHEET_PATH")
+    if sheet_path:
+        Path(sheet_path).write_text(payload + "\n")
+
+
 def test_kimi_reporter_reuses_pretrial_product(catalog, record_property):
     pk, name, repo, brand, key = DATA["kimi_before"]
     publisher = models.Account.objects.get(

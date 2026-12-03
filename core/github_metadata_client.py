@@ -85,7 +85,7 @@ class GitHubMetadataClient:
                 )
         return url
 
-    def get(self, url, *, params=None, etag=None, pagination_paths=None):
+    def get(self, url, *, params=None, etag=None, pagination_paths=None, read_pagination=True):
         self.checked_url(url)
         headers = {
             "Accept": "application/vnd.github+json",
@@ -165,7 +165,7 @@ class GitHubMetadataClient:
                     payload = None
                     if receipt:
                         self.capture.received(receipt, body=None, status=status)
-                next_url = response.links.get("next", {}).get("url")
+                next_url = response.links.get("next", {}).get("url") if read_pagination else None
                 if next_url:
                     require(
                         urlsplit(next_url).path
@@ -287,6 +287,19 @@ class GitHubMetadataClient:
             pagination_paths=paths,
         )
 
+    def latest_commit(self, full_name):
+        """Read one commit from the named repository without a continuation."""
+        response = self.get(
+            self.repo_url(full_name) + "/commits", params={"per_page": 1}, read_pagination=False,
+        )
+        if response.status != 200 or not isinstance(response.payload, list) or len(response.payload) != 1:
+            return None
+        if not isinstance(response.payload[0], dict):
+            return None
+        revision = response.payload[0].get("sha")
+        self.revision(revision)
+        return revision
+
     def tree(self, full_name, revision):
         self.revision(revision)
         return self.get(self.repo_url(full_name) + "/git/trees/" + revision)
@@ -332,18 +345,19 @@ class GitHubMetadataClient:
         )
         if result.status == 200:
             data = result.payload
+            byte_limit = (256 if filename == "README.md" else 128) * 1024
             require(
                 isinstance(data, dict)
                 and data.get("type") == "file"
                 and data.get("encoding") == "base64"
                 and type(data.get("size")) is int
-                and 0 <= data["size"] <= 128 * 1024,
+                and 0 <= data["size"] <= byte_limit,
                 "small metadata response required",
             )
             try:
                 text = base64.b64decode(data["content"], validate=False)
                 require(
-                    len(text) == data["size"] and len(text) <= 128 * 1024,
+                    len(text) == data["size"] and len(text) <= byte_limit,
                     "metadata byte size mismatch",
                 )
                 text.decode("utf-8")

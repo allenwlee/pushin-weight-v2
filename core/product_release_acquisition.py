@@ -137,7 +137,12 @@ def hf_search_observation_documents(observation):
 
 
 def hf_exact_observation_documents(observation):
-    """Validate exact-repository evidence against its captured public response."""
+    row, _ = read_exact_hf_capture(observation)
+    return row, {}, {}
+
+
+def read_exact_hf_capture(observation):
+    """Return the checked model data and its original response archive."""
     from urllib.parse import parse_qs, urlsplit
 
     from core.collection_capture import read_document
@@ -175,7 +180,7 @@ def hf_exact_observation_documents(observation):
             and (row.get("id") or row.get("modelId")) == observation.source_identifier
             and observation.source_identifier.casefold() == target.native_identifier.casefold()
             and digest(row) == observation.payload_sha256, "exact response identity or content changed")
-    return row, {}, {}
+    return row, request.archive
 
 
 def hf_socials_observation_documents(observation):
@@ -611,7 +616,15 @@ def _revisit_acquired_pulse_finding(claim, product):
     if len(anchors) != 1:
         return 0
     result = resolve_saved_release_finding(claim_id=anchors[0])
-    return int(result["product_id"] == product.pk)
+    matched = result["product_id"] == product.pk
+    if matched:
+        parent_id = claim.event_dossier_source.post.in_reply_to_id
+        if parent_id:
+            from core.product_release_detection_queue import enqueue_posts
+            from django.db import transaction
+
+            transaction.on_commit(lambda: enqueue_posts([parent_id]))
+    return int(matched)
 
 
 def _integrate_acquisition_run(run_id):
@@ -772,6 +785,25 @@ def _integrate_acquisition_run(run_id):
                                     logging.getLogger(__name__).exception(
                                         "Parent metadata registration failed for claim %s", parent_claim.pk,
                                     )
+                if expanded and eligible and payload.get("author"):
+                    # The exact response can omit the owner. A later expanded
+                    # receipt makes its original release finding actionable.
+                    prior_capture = dossier.sources.filter(
+                        collection_observation__projection_kind="hf-release-exact-v1",
+                        collection_observation__source_identifier__iexact=repo,
+                        collection_observation__product__isnull=False,
+                    ).select_related(
+                        "collection_observation__run__job", "collection_observation__product",
+                    ).order_by("-collection_observation__observed_at").first()
+                    if prior_capture is not None:
+                        original = prior_capture.collection_observation
+                        for original_link in _acquisition_claim_links(original.run.job).filter(
+                            claim__scope_key__startswith="pulse-finding-v1:",
+                        ):
+                            if canonical_dossier(original_link.claim.event_dossier_source.event_dossier_id).pk == dossier.pk:
+                                totals["products_resolved"] += _revisit_acquired_pulse_finding(
+                                    original_link.claim, original.product,
+                                )
                 seen_dossiers.add(dossier.pk)
                 totals["dossiers"] += 1
                 if exact and eligible:
@@ -1020,6 +1052,15 @@ def _has_eligible_claim(job):
     from core.product_release_pipeline import canonical_dossier
 
     for link in _acquisition_claim_links(job):
+        if job.source_id == "hf" and link.claim.scope_key.startswith("pulse-finding-v1:"):
+            from core.product_release_dossiers import _read_pulse_packet
+
+            try:
+                packet = _read_pulse_packet(link.claim)
+            except ValueError:
+                continue
+            if not _pulse_finding_allows_repository_search(packet["finding"]):
+                continue
         if link.claim.scope_key.startswith("hf_name_lead:") and not _source_bound_raw_name(link.claim):
             continue
         dossier = canonical_dossier(link.claim.event_dossier_source.event_dossier_id)
@@ -1027,6 +1068,44 @@ def _has_eligible_claim(job):
         if not latest or latest.outcome not in {"non_release", "scam"}:
             return True
     return False
+
+
+def _provider_retry_at(response):
+    import math
+    from datetime import UTC, datetime, timedelta
+
+    if not response.attempts:
+        return None
+    last = response.attempts[-1]
+    delay = last.get("retry_delay_seconds")
+    if delay is None:
+        return None
+    if not math.isfinite(delay):
+        return datetime.max.replace(tzinfo=UTC)
+    try:
+        return datetime.fromisoformat(last["observed_at"]) + timedelta(seconds=delay)
+    except OverflowError:
+        return datetime.max.replace(tzinfo=UTC)
+
+
+def _fresh_exact_retry(job, provider_ready, now):
+    """Keep an exact model lookup within its original intake window."""
+    from datetime import timedelta
+
+    from django.db.models import Max
+
+    from core.release_chart_collection import FRESH_READING_WINDOW
+
+    if provider_ready is None:
+        return None
+    intake = _acquisition_claim_links(job).filter(
+        claim__scope_key__startswith="pulse-finding-v1:",
+        claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+    ).aggregate(intake=Max("claim__event_dossier_source__post__fetched_at"))["intake"]
+    if intake is None:
+        return None
+    retry_at = max(now + timedelta(seconds=30), provider_ready)
+    return retry_at if retry_at < intake + FRESH_READING_WINDOW else None
 
 
 def execute_hf_name_search(job_id, *, client):
@@ -1204,9 +1283,13 @@ def execute_hf_name_search(job_id, *, client):
                                            "raw_count", "enumeration_complete", "error_code"])
     success = outcome == "found"
     exhausted = prior_attempts + 1 >= 3 or cursor_cycle
+    now = timezone.now()
+    provider_ready = _provider_retry_at(response) if not success and not exhausted else None
+    fresh_retry = _fresh_exact_retry(job, provider_ready, now) if target.target_role == "exact_model" else None
+    fallback_retry = max(now + timedelta(hours=6), provider_ready or now)
     finish_run(
         claim, typed=True, status="success" if success else "failed" if exhausted else "partial",
-        retry_at=None if success or exhausted else timezone.now() + timedelta(hours=6),
+        retry_at=None if success or exhausted else fresh_retry or fallback_retry,
         request_count=prior_requests + hf.requests,
         selected_count=total_observations, success_count=total_observations,
         error_code=None if success else outcome,
@@ -1214,6 +1297,8 @@ def execute_hf_name_search(job_id, *, client):
     )
     result = {"run_id": str(run.pk), "outcome": outcome, "request_count": prior_requests + hf.requests,
               "physical_requests": hf.requests}
+    if fresh_retry:
+        result["fresh_acquisition_retry_at"] = fresh_retry.isoformat()
     if expanded and accepted:
         result["metadata_coverage"] = response.outcome
     if accepted and total_observations:
@@ -1397,6 +1482,26 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
             "skipped_excluded": skipped_excluded, "jobs": rows}
 
 
+def _pulse_finding_allows_repository_search(finding):
+    """Use explicit release evidence to stop closed model repository recovery."""
+    import re
+
+    from core.product_release_findings import MODEL_CATEGORIES
+
+    name = finding.get("observed_name")
+    if finding.get("category") not in MODEL_CATEGORIES or not name:
+        return False
+    # A missing weights link or an API announcement alone leaves openness
+    # unknown. Require a statement that names this offering as closed.
+    closed = re.compile(
+        rf"(?<![\w.-]){re.escape(name)}(?![\w.-])\s+"
+        r"(?:is|remains|will remain)\s+(?:a\s+)?(?:closed[- ]source|closed[- ]weight|proprietary)"
+        r"\b",
+        re.IGNORECASE,
+    )
+    return not any(closed.search(row["source_excerpt"]) for row in finding.get("assertions", ()))
+
+
 def _source_bound_hf_repo(claim):
     """Return only a repo explicitly selected by the report and present in its Post."""
     from core.collection_capture import read_document
@@ -1425,7 +1530,7 @@ def _source_bound_hf_repo(claim):
             printed_hf_repositories,
         )
 
-        if finding.get("category") not in {"model-llm", "model-other"}:
+        if not _pulse_finding_allows_repository_search(finding):
             return None
         printed = printed_hf_repositories(post, finding)
         repos = finding_hf_repository_links(post, finding) | printed

@@ -18,7 +18,7 @@ from core.classification_contract import (
     SENTIMENT_KEYS,
     TAXONOMY_KEY_CROSSWALK,
 )
-from core.collection_identity import dedicated_product_mapping
+from core.collection_identity import dedicated_product_mapping, unapproved_release_metric_draft
 from core.models import (
     EventDossierClaim,
     Product,
@@ -576,8 +576,8 @@ def _single_chart_definition(mapping, key):
     return frozen
 
 
-def _exact_utc_day(value, day):
-    """Check a provider row's actual half-open UTC day, not its date label."""
+def _exact_utc_day(value, day, *, partial_through=None):
+    """Check the actual UTC period, with a separately verified open-day cutoff."""
     try:
         midnight = datetime.combine(
             date.fromisoformat(day), datetime.min.time(), tzinfo=UTC
@@ -588,6 +588,14 @@ def _exact_utc_day(value, day):
             start = datetime.fromisoformat(start)
         if isinstance(end, str):
             end = datetime.fromisoformat(end)
+        if partial_through is not None:
+            return (
+                value.get("temporal_status") == "date_only"
+                and value.get("source_timezone") == "UTC"
+                and start == midnight
+                and end == datetime.fromisoformat(partial_through)
+                and midnight < end < midnight + timedelta(days=1)
+            )
         return (
             value.get("temporal_status") == "exact"
             and value.get("source_timezone") == "UTC"
@@ -782,9 +790,14 @@ def metric_series(
             )
         if not day:
             continue
+        partial_capture = (
+            capture_since is not None and single_template and mapping.source_id == "opencode"
+            and metadata.get("period_status") == "partial"
+        )
         if (
             single_template
             and mapping.source_id in {"openrouter", "opencode"}
+            and not partial_capture
             and not _exact_utc_day(value, day)
         ):
             continue
@@ -797,6 +810,11 @@ def metric_series(
                 if capture is None or chosen["check"].get("revision_anomaly"):
                     continue
                 value["capture"] = {"checked_at": capture.isoformat(), "check_run_id": chosen["check_run_id"]}
+                if partial_capture:
+                    through = chosen["check"]["updated_at"]
+                    if not _exact_utc_day(value, day, partial_through=through) or datetime.fromisoformat(through) > capture:
+                        continue
+                    value["capture"].update(period_status="partial", source_period_end=through)
         bucket_start = datetime.fromisoformat(day).replace(tzinfo=UTC)
         bucket_end = bucket_start + timedelta(days=1)
         if bucket_start >= request.cutoff or (
@@ -907,6 +925,7 @@ def _metric_points(
             }
             continue
         partial_source = value["source_metadata"].get("period_status") == "partial"
+        captured_partial = capture_since is not None and bool(value.get("capture", {}).get("source_period_end"))
         observed_at = None
         if (
             not complete
@@ -935,7 +954,7 @@ def _metric_points(
                 observed_at = retained_time
         selected[day] = {
             "date": day,
-            "value": value["value"] if available and not partial_source else None,
+            "value": value["value"] if captured_partial or (available and not partial_source) else None,
             "coverage": "partial_source"
             if partial_source
             else "observed"
@@ -1525,8 +1544,14 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
         lines.append(line("discussion", "product_posts", "Verified product mentions", "posts", product_mentions, {},
                           status="available", identifier=str(resolved.target.product.product_key)))
     candidates = defaultdict(list)
+    drafts = {}
     for index, metric in enumerate(resolved.metrics):
         if metric.mapping is not None:
+            if request.target.pulse:
+                if metric.mapping.pk not in drafts:
+                    drafts[metric.mapping.pk] = unapproved_release_metric_draft(metric.mapping)
+                if drafts[metric.mapping.pk]:
+                    continue
             if metric.mapping.source_id == "github" and not dedicated_product_mapping(
                 metric.mapping
             ):

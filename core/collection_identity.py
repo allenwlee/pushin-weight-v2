@@ -9,6 +9,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from django.db import OperationalError, connection, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 
 from core.benchmark_metric_identity import validate_evidence_url
@@ -19,6 +20,7 @@ from core.models import (
     Account,
     BrandAccount,
     BrandCompany,
+    CollectionObservation,
     CompanyAccount,
     DataSource,
     MeasurementSubject,
@@ -39,6 +41,7 @@ RELATION_ROLES = {
     "agent_harness",
 }
 DEDICATED_ROLES = frozenset({"dedicated_model", "dedicated_product"})
+HF_REPOSITORY_OWNERSHIP = "pulse-hf-repository-owner-v1"
 
 
 def dedicated_product_mapping(mapping):
@@ -52,6 +55,34 @@ class MappingBusy(ValueError):
 
 class MappingConflict(ValueError):
     """The dedicated native identity is already linked to another product."""
+
+
+def current_claim_support(unreviewed):
+    """Before review use the writer's qualified evidence; thereafter use its current decision."""
+    return (
+        Q(event_dossier_source__event_dossier__current_review_id__isnull=True) & unreviewed
+        | Q(review_decisions__disposition="accepted",
+            review_decisions__review_id=F("event_dossier_source__event_dossier__current_review_id"),
+            event_dossier_source__event_dossier__current_review__review_state="confirmed")
+    )
+
+
+def exact_hf_publisher_claims(account, product):
+    """Source-backed repository ownership retained by the exact capture writer."""
+    from core.models import EventDossierClaim
+
+    return EventDossierClaim.objects.filter(
+        current_claim_support(Q()), reported_product=product,
+        claim_kind_reference__code="release_context",
+        source_archive_id__isnull=False,
+        extraction_version=HF_REPOSITORY_OWNERSHIP,
+        scope_key=f"{HF_REPOSITORY_OWNERSHIP}:{account.pk}",
+        source_locator=f"https://huggingface.co/{product.repo_id}",
+        event_dossier_source__collection_observation__product=product,
+        event_dossier_source__collection_observation__projection_kind="hf-release-exact-v1",
+        event_dossier_source__collection_observation__status="ok",
+        event_dossier_source__collection_observation__source_identifier__iexact=product.repo_id,
+    )
 
 
 def qualified_catalog_ownership(account, subject=None, *, product=None):
@@ -93,6 +124,15 @@ def qualified_catalog_ownership(account, subject=None, *, product=None):
         return len(owners) == 1 and owners <= companies
     if not product.publisher_account_id:
         return False
+    if (
+        account.data_source_id == "hf"
+        and product.publisher_account_id == account.pk
+        and product.hf_type == "model"
+        and product.repo_id
+        and product.repo_id.partition("/")[0].casefold() == account.normalized_identifier
+        and exact_hf_publisher_claims(account, product).exists()
+    ):
+        return True
     owner_links = list(
         CompanyAccount.objects.filter(account=product.publisher_account).values(
             "company_id", "role_id", "ownership_confirmed"
@@ -237,6 +277,24 @@ def release_metric_mapping_is_current(mapping):
     return release_metric_catalog_state(mapping) != ""
 
 
+def unapproved_release_metric_draft(mapping):
+    """Recognize an unused automatic contract with no collection decision."""
+    contract = mapping.contract
+    if not (
+        mapping.identifier_metadata.get("release_catalog")
+        and mapping.reviewed_by.startswith("pulse release ")
+        and mapping.reviewed_by == contract.reviewed_by
+    ):
+        return False
+    policy = contract.source_configuration[mapping.source_id].get("use_policy") or (
+        contract.methodology.get("source_use_policy", {}).get(mapping.source_id, {})
+    )
+    return (
+        isinstance(policy, dict) and "collection" not in policy and "retention" not in policy
+        and not CollectionObservation.objects.filter(mapping_id=mapping.pk).exists()
+    )
+
+
 def qualified_ownership(account, subject):
     if subject.subject_kind == "account":
         return subject.account_id == account.pk
@@ -376,6 +434,7 @@ def review_catalog_mapping(
         "subject": subject,
     }
     mapping = SourceSubjectMapping.objects.select_for_update().filter(**key).first()
+    previous_identity = mapping.mapping_hash if mapping else None
     if mapping is None:
         mapping = SourceSubjectMapping(
             **key,
@@ -423,6 +482,11 @@ def review_catalog_mapping(
             "aliases": sorted(aliases),
         }
     mapping.save()
+    if (source.pk == "hf" and subject.subject_kind == "product" and dedicated_product_mapping(mapping)
+            and previous_identity != mapping.mapping_hash):
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(subject.product)
     return mapping
 
 

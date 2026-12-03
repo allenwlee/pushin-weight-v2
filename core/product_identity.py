@@ -27,6 +27,7 @@ def release_category_supports_product(product, category, *, post_id, name):
     ).exists()
 
 
+@transaction.atomic
 def find_or_create_product(
     *, defaults, repo_id=None, product_key=None, allow_new=False
 ):
@@ -42,12 +43,18 @@ def find_or_create_product(
     if repo_id is not None:
         if not isinstance(repo_id, str) or not repo_id.strip():
             raise ValueError("Exact HF repository identity required")
-        return Product.objects.get_or_create(repo_id=repo_id, defaults=defaults)
-    if product_key is not None:
-        return Product.objects.get_or_create(product_key=product_key, defaults=defaults)
-    if allow_new is not True:
+        product, created = Product.objects.get_or_create(repo_id=repo_id, defaults=defaults)
+    elif product_key is not None:
+        product, created = Product.objects.get_or_create(product_key=product_key, defaults=defaults)
+    elif allow_new is not True:
         raise ValueError("Qualified Product identity required")
-    return Product.objects.create(**defaults), True
+    else:
+        product, created = Product.objects.create(**defaults), True
+    if created:
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(product)
+    return product, created
 
 
 def register_hf_product(repo_id, *, defaults):
@@ -378,8 +385,10 @@ def _ensure_model_family(product, finding, claim):
 _RELEASE_ALIAS_POLICY = "pulse-release-alias-v1"
 
 
-def _source_alias_products(owner, name, finding):
-    """Read aliases supported by a currently selected, Product-bearing source."""
+def source_alias_products(name, *, owner=None, finding=None):
+    """Map Product IDs to a currently selected claim proving this literal alias."""
+    from django.db import models
+
     from core.classified_product_releases import (
         read_publication_findings,
         source_release_names,
@@ -388,25 +397,27 @@ def _source_alias_products(owner, name, finding):
 
     aliases = EventDossierClaim.objects.filter(
         extraction_version=_RELEASE_ALIAS_POLICY,
-        assertion_text__iexact=name,
-        reported_brand_id=owner,
-        reported_product__brand_id=owner,
+        reported_brand_id=models.F("reported_product__brand_id"),
         event_dossier_source__post__isnull=False,
         event_dossier_source__event_dossier__merged_into__isnull=True,
     ).select_related("event_dossier_source__post", "event_dossier_source__event_dossier")
-    products = set()
+    if owner is not None:
+        aliases = aliases.filter(reported_brand_id=owner, assertion_text__iexact=name)
+    else:
+        from core.product_identity_locks import hf_offering_name_pattern
+
+        aliases = aliases.filter(assertion_text__iregex=hf_offering_name_pattern(name))
+    products = {}
     selected_by_post = {}
     for alias in aliases:
         source = alias.event_dossier_source
-        if alias.source_excerpt not in (source.post.text or ""):
-            continue
         if source.post_id not in selected_by_post:
             selected_by_post[source.post_id] = read_publication_findings(source.post_id) or ()
         for row in selected_by_post[source.post_id]:
             if row["archive_id"] != str(alias.source_archive_id) or row["dossier_id"] != str(source.event_dossier_id):
                 continue
             previous = row["finding"]
-            if any((previous.get(field) or "").casefold() != (finding.get(field) or "").casefold()
+            if finding is not None and any((previous.get(field) or "").casefold() != (finding.get(field) or "").casefold()
                    for field in ("version", "variant")):
                 continue
             if len(source_release_names(source.post, previous)) != 2:
@@ -417,7 +428,7 @@ def _source_alias_products(owner, name, finding):
                 continue
             anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
             if _resolved_anchor_product(anchor, source.event_dossier, packet=row) == alias.reported_product_id:
-                products.add(alias.reported_product_id)
+                products[alias.reported_product_id] = alias.pk
         if len(products) > 1:
             break
     return products
@@ -487,6 +498,103 @@ def _save_source_alias(linked, claim, finding, product):
         reported_product_id=product.pk,
         reported_brand_id=product.brand_id,
     )
+
+
+def _resolve_hosted_publisher_product(anchor, finding):
+    from core.event_dossiers import add_claim
+    from core.models import EventDossierClaim, ProductType
+    from core.release_publisher_recovery import _HOSTED_ANNOUNCEMENT_VERSION, _hosted_evidence_scope
+
+    # The recovery writer pins the exact publisher article to the selected anchor.
+    scope = _hosted_evidence_scope(anchor)
+    sources = EventDossierClaim.objects.filter(
+        event_dossier_source_id=anchor.event_dossier_source_id, scope_key=scope,
+        extraction_version=_HOSTED_ANNOUNCEMENT_VERSION,
+        effective_precision="day", effective_date__isnull=False,
+    )
+    articles = list(sources[:2])
+    if len(articles) != 1:
+        return None, False, None
+    article = articles[0]
+    name = finding["observed_name"]
+    category = ProductType.objects.filter(code=finding["category"]).first()
+    if category is None:
+        return None, False, None
+
+    qualification = "Publisher article identifies the exact hosted offering"
+    proven_ids = set(EventDossierClaim.objects.filter(
+        source_locator=article.source_locator,
+        assertion_text=qualification,
+        extraction_version="pulse-product-identity-v1",
+        reported_product__display_name__iexact=name,
+    ).values_list("reported_product_id", flat=True).distinct()[:2])
+    named = Product.objects.filter(display_name__iexact=name)
+    if len(proven_ids) == 1:
+        product = named.select_for_update().filter(pk=next(iter(proven_ids))).first()
+        if not product or not release_category_supports_product(
+            product, category.code, post_id=anchor.event_dossier_source.post_id, name=name,
+        ):
+            return None, False, None
+        created = False
+    elif proven_ids or named.exists():
+        # An existing name is a lead until evidence connects it to this offering.
+        return None, False, None
+    else:
+        product, created = find_or_create_product(
+            allow_new=True, defaults={"display_name": name, "product_type": category, "hf_type": ""},
+        )
+
+    common = {
+        "source_excerpt": article.source_excerpt,
+        "source_locator": article.source_locator,
+        "reported_product_id": product.pk,
+        "reported_brand_id": product.brand_id,
+    }
+    identity = add_claim(
+        anchor.event_dossier_source_id,
+        claim_kind="release_context",
+        scope_key="pulse-self-identity-v1:" + finding["finding_key"],
+        assertion_text=qualification,
+        extraction_version="pulse-product-identity-v1",
+        source_archive_id=anchor.source_archive_id,
+        **common,
+    )
+    add_claim(
+        anchor.event_dossier_source_id,
+        claim_kind="announcement",
+        scope_key=f"pulse-history-v1:{product.product_key}",
+        assertion_text=article.assertion_text,
+        extraction_version="pulse-historical-announcement-v1",
+        effective_precision="day",
+        effective_date=article.effective_date,
+        **common,
+    )
+    return product, created, identity
+
+
+def _product_from_repository_followup(post, finding):
+    """Allow an explicit same-author reply to supply the original release's repo."""
+    from core.classified_product_releases import read_publication_findings
+    from core.models import EventDossierClaim
+    from core.product_release_pipeline import canonical_dossier
+    from core.publisher_accounts import saved_self_replies
+
+    if finding["novelty"] != "new_release":
+        return None
+    fields = ("observed_name", "version", "variant", "category", "novelty")
+    products = set()
+    for reply in saved_self_replies(post):
+        for row in read_publication_findings(reply.pk) or ():
+            other = row["finding"]
+            if any(finding.get(field) != other.get(field) for field in fields):
+                continue
+            anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+            product = _resolved_anchor_product(anchor, canonical_dossier(anchor.event_dossier_source.event_dossier_id))
+            if product:
+                products.add(product)
+    if len(products) != 1:
+        return None
+    return _locked_catalog_products().filter(pk=products.pop(), repo_id__isnull=False).first()
 
 
 @transaction.atomic
@@ -686,11 +794,20 @@ def resolve_saved_release_finding(*, claim_id):
             trusted_finding = bool(published and any(
                 row["anchor_claim_id"] == str(claim.pk) for row in published
             ))
-    if trusted_finding and packet["extraction_version"] == TARGETED_RELEASE_REVISION:
-        from core.classified_product_releases import replay_saved_publisher
+    if trusted_finding:
+        from core.classified_product_releases import replay_compressed_publisher, replay_saved_publisher
 
-        finding = replay_saved_publisher(finding, post)
+        if packet["extraction_version"] == TARGETED_RELEASE_REVISION:
+            finding = replay_saved_publisher(finding, post)
+        else:
+            finding = replay_compressed_publisher(finding, post)
         issuer = finding.get("issuer_evidence")
+    if (
+        product is None and trusted_finding and model_finding and identity_is_specific
+        and not identity_conflict and dossier.current_review_id is None
+        and finding["novelty"] in {"new_release", "historical_release", "availability_update"}
+    ):
+        product, created, identity_claim = _resolve_hosted_publisher_product(claim, finding)
     software_update = False
     if (trusted_finding and finding.get("category") == "other" and finding.get("version")
             and not finding.get("variant") and issuer and issuer.get("relation") == "attributed_party"
@@ -702,12 +819,38 @@ def resolve_saved_release_finding(*, claim_id):
         )
         software_update = bool(passage and passage == issuer.get("source_excerpt"))
         identity_is_specific = identity_is_specific or software_update
+    quoted_original = None
+    if (product is None and trusted_finding and model_finding and identity_is_specific and not identity_conflict
+            and dossier.current_review_id is None and not issuer and post.is_quote and finding["novelty"] != "unresolved"):
+        from core.release_publisher_recovery import saved_quoted_announcement
+
+        verified_quote = saved_quoted_announcement(post, finding)
+        if verified_quote:
+            quoted_original, brand_id, statement = verified_quote
+            issuer = {
+                "relation": "attributed_party",
+                "source_excerpt": statement,
+                "source_locator": quoted_original.tweet_url,
+            }
+            trusted_publisher = True
     upload_source = None
     catalog_offer = None
     cited_model = None
-    if (product is None and trusted_finding and model_finding and identity_is_specific
-            and not identity_conflict and dossier.current_review_id is None and not issuer):
-        product = _verified_cited_model(post, finding, claim)
+    if (product is None and trusted_finding and model_finding
+            and not identity_conflict and dossier.current_review_id is None):
+        from core.classified_product_releases import named_weights_passages
+        from core.release_provider_identity import bind_corroborated_hf_capture
+
+        if identity_is_specific:
+            product = _verified_cited_model(post, finding, claim) or bind_corroborated_hf_capture(claim, finding, dossier)
+            if product is None and not _cited_model_repos(post, finding):
+                product = _product_from_repository_followup(post, finding)
+        elif (finding["novelty"] == "availability_update" and finding.get("candidate_repo_id")
+              and any(named_weights_passages(post, finding))):
+            # A size in parentheses can qualify the source's name independently
+            # of the Hub slug. Require the reciprocal model and project documents.
+            product = bind_corroborated_hf_capture(claim, finding, dossier, require_parameter_variant=True)
+            identity_is_specific = product is not None
         if product is not None:
             from core.event_dossiers import add_claim
 
@@ -716,14 +859,15 @@ def resolve_saved_release_finding(*, claim_id):
                 linked.pk,
                 claim_kind="release_context",
                 scope_key="pulse-self-identity-v1:" + finding["finding_key"],
-                assertion_text="Source cites the exact repository of an independently mapped Product",
+                assertion_text="The report or its source-linked follow-up identifies the exact repository Product",
                 source_excerpt=claim.source_excerpt,
                 source_locator=claim.source_locator,
                 extraction_version="pulse-product-identity-v1",
                 source_archive_id=claim.source_archive_id,
                 reported_product_id=product.pk,
             )
-    if product is None and trusted_finding and identity_is_specific and not identity_conflict and dossier.current_review_id is None:
+    if (product is None and not quoted_original and trusted_finding and identity_is_specific
+            and not identity_conflict and dossier.current_review_id is None):
         from core.product_availability_identity import (
             reported_existing_offer,
             saved_upload_source,
@@ -742,7 +886,7 @@ def resolve_saved_release_finding(*, claim_id):
                 if catalog_offer:
                     known_product, issuer = catalog_offer
                     brand_id = known_product.brand_id
-    if (trusted_finding and product is None and not identity_conflict and identity_is_specific
+    if (trusted_finding and product is None and not quoted_original and not identity_conflict and identity_is_specific
             and dossier.current_review_id is None and (
                 upload_source or catalog_offer or software_update or finding.get("novelty") in {"new_release", "historical_release"}
             )):
@@ -755,7 +899,7 @@ def resolve_saved_release_finding(*, claim_id):
         and not identity_conflict
         and dossier.current_review_id is None
         and post
-        and (upload_source or catalog_offer or (software_update and trusted_publisher) or finding.get("novelty") == "new_release"
+        and (quoted_original or upload_source or catalog_offer or (software_update and trusted_publisher) or finding.get("novelty") == "new_release"
              or (trusted_publisher and finding.get("novelty") == "historical_release"))
         and (trusted_publisher or (
         not trusted_finding and identity_is_specific
@@ -848,6 +992,9 @@ def resolve_saved_release_finding(*, claim_id):
                         raise ValueError("Product identity is busy; retry")
             exact_names = Q(observed_name__iexact=name)
             display_names = Q(display_name__iexact=name)
+            if catalog_offer and not cited_model:
+                # The hosted-offer reader already checked spelling, variant and named publisher.
+                display_names |= Q(pk=known_product.pk)
             for alternate in names[1:]:
                 exact_names |= Q(observed_name__iexact=alternate)
                 display_names |= Q(display_name__iexact=alternate)
@@ -891,7 +1038,7 @@ def resolve_saved_release_finding(*, claim_id):
                     native_ids.update(native_candidates)
                 if native_ids is not None and cited_model and known_product.repo_id:
                     native_ids.add(known_product.pk)
-            alias_ids = set().union(*(_source_alias_products(owner, value, finding) for value in names))
+            alias_ids = set().union(*(source_alias_products(value, owner=owner, finding=finding) for value in names))
             candidate_ids = edge_ids | named_ids | reviewed_ids | attributed_ids | alias_ids | (native_ids or set())
             from core.product_preview_names import resolve_preview_candidates
 
@@ -935,6 +1082,9 @@ def resolve_saved_release_finding(*, claim_id):
                     if not product.product_type_id:
                         product.product_type = category_row
                     product.save(update_fields=["brand", "product_type"])
+                    from core.smart_connector import schedule_identified_entity
+
+                    schedule_identified_entity(product)
                 subject_id = resolve_subject_id("product", str(product.product_key))
                 subject, _ = MeasurementSubject.objects.get_or_create(
                     pk=subject_id,
@@ -961,6 +1111,7 @@ def resolve_saved_release_finding(*, claim_id):
                                if upload_source and original_claim_id != str(claim.pk)
                                else {
                                    "issuer_claim": issuer["relation"],
+                                   **({"publisher_post_id": quoted_original.pk} if quoted_original else {}),
                                    **({"cited_repo_id": cited_repo}
                                       if cited_repo and _cited_model_repos(post, finding)
                                       == {cited_repo.casefold()} else {}),
@@ -983,6 +1134,7 @@ def resolve_saved_release_finding(*, claim_id):
                     assertion_text=("Publisher lists this model in its saved upload post" if upload_source else
                                     "Source cites the exact model repository of its catalogued publisher" if cited_model else
                                     "Source names the existing model and its catalogued publisher" if catalog_offer else
+                                    "Verified quoted original identifies the offering's publisher" if quoted_original else
                                     "Classifier identified the offering's publisher" if trusted_publisher
                                     else "Official source identifies its named offering"),
                     source_excerpt=issuer["source_excerpt"],
@@ -994,6 +1146,15 @@ def resolve_saved_release_finding(*, claim_id):
                 )
     if product is not None and (identity_is_specific or trusted_publisher) and finding["novelty"] != "unresolved":
         from core.event_dossiers import add_claim
+
+        if quoted_original:
+            from core.product_release_pipeline import (
+                recover_prior_publisher_announcement,
+            )
+
+            recover_prior_publisher_announcement(
+                dossier=dossier, product=product, finding=finding, post=post, original_post_id=quoted_original.pk,
+            )
 
         linked = dossier.sources.get(
             post_id=claim.event_dossier_source.post_id,
@@ -1165,7 +1326,7 @@ def reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit, 
         claim_id=claim_id, candidate_limit=candidate_limit, claim_limit=claim_limit, max_merges=max_merges, deadline=deadline,
         statement_ms=statement_ms, lock_ms=lock_ms,
     )
-    if result["status"] in {"matched", "merged", "conflict"} and not result.get("more_remaining"):
+    if result["status"] in {"matched", "merged", "conflict"} and not result.get("more_remaining") and not result.get("stop"):
         remaining_merges = max_merges - len(result["merged_ids"])
         if remaining_merges > 0:
             compatible = _reconcile_missing_release_metadata(
@@ -1224,16 +1385,19 @@ def _release_event_candidate_ids(product, *, identity_hash=None):
 
 def _publisher_launch_post(anchor, finding):
     """Identify a direct publisher launch quoted from its actual source."""
+    from core.classified_product_releases import _own_model_selector_launch, replay_official_selector_publisher
     from core.release_publisher_recovery import _announcement_title
 
     post = anchor.event_dossier_source.post
-    issuer = finding.get("issuer_evidence") or {}
+    name = finding.get("observed_name")
+    if not post or not name or finding.get("novelty") not in {"new_release", "historical_release"}:
+        return None
+    issuer = finding.get("issuer_evidence") or replay_official_selector_publisher(finding, post).get("issuer_evidence") or {}
     excerpt = issuer.get("source_excerpt")
-    if (post and finding.get("novelty") in {"new_release", "historical_release"}
-            and finding.get("observed_name") and issuer.get("relation") == "source_author"
+    if (issuer.get("relation") == "source_author"
             and issuer.get("source_locator") in {post.tweet_url, post.tweet_twitter_url}
             and excerpt and excerpt in (post.text or "")
-            and _announcement_title(excerpt, finding["observed_name"])):
+            and (_announcement_title(excerpt, name) or _own_model_selector_launch(name, excerpt))):
         return post
     return None
 
@@ -1253,6 +1417,139 @@ def _original_launch_target(dossiers, launch_times, *, reviewed, consolidated, u
     if launch_times:
         return min(launch_times, key=lambda event: (launch_times[event], event.pk))
     return consolidated or dossiers[0]
+
+
+def _same_post_second_launch(anchor, packet):
+    """Another variant of this offering already has a launch dossier on the post."""
+    from core.models import EventDossierClaim
+    from core.product_release_dossiers import _read_pulse_packet
+
+    post_id = anchor.event_dossier_source.post_id
+    name = packet["finding"].get("observed_name")
+    variant = packet["finding"].get("variant")
+    if not post_id or not name:
+        return False
+    others = EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=post_id,
+        scope_key__startswith="pulse-finding-v1:",
+        claim_kind_reference__code__in=("release_report", "release_signal"),
+    ).exclude(pk=anchor.pk).select_related("source_archive")
+    for other in others:
+        finding = _read_pulse_packet(other)["finding"]
+        if finding.get("novelty") not in {None, "new_release", "historical_release"}:
+            continue
+        other_name = finding.get("observed_name") or ""
+        if finding.get("variant") == variant and other_name == name:
+            continue
+        if other_name == name or (name and other_name and (name in other_name or other_name in name)):
+            return True
+    return False
+
+
+def _link_existing_repo_product(anchor, packet):
+    """Store the Product row that already has this finding's exact repository."""
+    from core.event_dossiers import add_claim
+    from core.models import Product
+
+    repo = packet["finding"].get("candidate_repo_id")
+    if not repo:
+        return None
+    products = list(Product.objects.filter(repo_id=repo)[:2])
+    if len(products) != 1:
+        return None
+    product = products[0]
+    source = anchor.event_dossier_source
+    if source.claims.filter(reported_product_id=product.pk).exists():
+        return product.pk
+    add_claim(
+        source.pk,
+        claim_kind="release_context",
+        scope_key="pulse-self-identity-v1:" + packet["finding"]["finding_key"],
+        assertion_text="The saved finding keeps the exact repository Product",
+        source_excerpt=anchor.source_excerpt,
+        source_locator=anchor.source_locator,
+        extraction_version="pulse-product-identity-v1",
+        source_archive_id=anchor.source_archive_id,
+        reported_product_id=product.pk,
+    )
+    return product.pk
+
+
+def _stored_finding_novelty(dossier_id):
+    from core.models import EventDossierClaim
+    from core.product_release_dossiers import _read_pulse_packet
+
+    anchor = EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=dossier_id,
+        scope_key__startswith="pulse-finding-v1:",
+        claim_kind_reference__code__in=("release_report", "release_signal"),
+    ).select_related("source_archive").first()
+    if anchor is None:
+        return None
+    return _read_pulse_packet(anchor)["finding"].get("novelty")
+
+
+def _reconcile_unarchived_members(product, current, anchor, finding, *, candidate_limit, claim_limit, max_merges):
+    """Handle single-post Product memberships saved without a finding archive."""
+    from core.models import EventDossier, EventDossierClaim
+    from core.product_release_pipeline import merge_dossiers
+
+    members = EventDossierClaim.objects.filter(
+        reported_product=product, scope_key__startswith="pulse-event-member-v1:",
+        extraction_version="pulse-event-identity-v1", source_archive_id__isnull=True,
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+    ).exclude(event_dossier_source__event_dossier=current)
+    if not members.exists():
+        return None
+    others = list(EventDossier.objects.select_for_update().filter(
+        pk__in=_release_event_candidate_ids(product), merged_into__isnull=True,
+    ).exclude(pk=current.pk).order_by("pk")[:candidate_limit + 1])
+    if len(others) >= candidate_limit:
+        return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
+    marker_ids = set(members.values_list("event_dossier_source__event_dossier_id", flat=True))
+    posts = {}
+    for dossier in [current, *others]:
+        # Reviewed, consolidated and archive-backed dossiers require the regular
+        # source-by-source checks, including compatible version and variant proof.
+        if dossier != current and dossier.pk not in marker_ids:
+            return None
+        if dossier.current_review_id or dossier.reviews.exists():
+            return None
+        sources = list(dossier.sources.filter(post__isnull=False).select_related("post")[:2])
+        if len(sources) != 1 or not sources[0].post.created_at:
+            return None
+        claims = EventDossierClaim.objects.filter(event_dossier_source__event_dossier=dossier)
+        if claims.count() > claim_limit:
+            return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
+        if claims.filter(reported_product__isnull=False).exclude(reported_product=product).exists():
+            return None
+        if dossier.intake_decisions.order_by("-recorded_at", "-pk").values_list("outcome", flat=True).first() in {
+            "non_release", "scam", "superseded",
+        }:
+            return None
+        posts[dossier.pk] = sources[0].post
+    launches = [d for d in others if _stored_finding_novelty(d.pk) in {None, "new_release", "historical_release"}]
+    if len(launches) > 1:
+        return {"status": "conflict", "merged_ids": [], "more_remaining": False, "stop": "multiple_launch_dossiers"}
+    if launches:
+        target, = launches
+        if len(others) != 1 or posts[target.pk].created_at >= posts[current.pk].created_at:
+            return None
+        pending = [current]
+    else:
+        if finding["novelty"] not in {"new_release", "historical_release"} or not _publisher_launch_post(anchor, finding):
+            return None
+        if any(_stored_finding_novelty(d.pk) != "availability_update" for d in others):
+            return None
+        target, pending = current, others
+    merged = []
+    for source in pending[:max_merges]:
+        merge_dossiers(source.pk, target.pk, actor="pulse-later-report",
+                       reason="Single-post release evidence for the same Product",
+                       guard_unreviewed_post=posts[source.pk].pk, guard_target_review_id=None)
+        merged.append(str(source.pk))
+    return {"status": "merged", "dossier_id": str(target.pk), "merged_ids": merged,
+            "more_remaining": len(merged) < len(pending)}
 
 
 def _confirmed_original_launch(dossier, product):
@@ -1344,10 +1641,22 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
     ).first()
     if anchor is None or packet["finding"]["novelty"] == "unresolved":
         return {"status": "unresolved", "merged_ids": [], "more_remaining": False}
+    if _same_post_second_launch(anchor, packet):
+        _link_existing_repo_product(anchor, packet)
+        return {
+            "status": "conflict", "merged_ids": [], "more_remaining": False,
+            "stop": "multiple_launch_dossiers",
+        }
     product_id = _resolved_anchor_product(anchor, current)
     if product_id is None:
         return {"status": "unresolved", "merged_ids": [], "more_remaining": False}
     product = Product.objects.only("product_key").get(pk=product_id)
+    unarchived = _reconcile_unarchived_members(
+        product, current, anchor, packet["finding"], candidate_limit=candidate_limit,
+        claim_limit=claim_limit, max_merges=max_merges,
+    )
+    if unarchived is not None:
+        return unarchived
     wanted_hash = _event_identity_hash(product, packet["finding"])
     anchors = EventDossierClaim.objects.filter(
         event_dossier_source__event_dossier_id=OuterRef("pk"),

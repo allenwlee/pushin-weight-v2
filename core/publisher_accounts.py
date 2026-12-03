@@ -8,6 +8,25 @@ from django.db.models import Q
 
 from core.account_identity import upsert_account
 from core.models import Account, Brand, BrandCompany, CompanyAccount, Role
+from core.smart_identifier import brand_label_candidates, lookup_identifier
+
+
+def saved_self_replies(post, *, through=None):
+    """Return a small direct thread from one native X author, in posting order."""
+    from core.models import Post
+
+    if not post.author_id or not post.created_at:
+        return []
+    # The insert trigger sets the native ID before it is visible on the returned ORM instance.
+    original_native_id = Post.objects.filter(pk=post.pk).values("native_author_id")[:1]
+    replies = Post.objects.filter(
+        in_reply_to_id=post.pk, author_id=post.author_id, native_author_id=original_native_id,
+        created_at__gte=post.created_at,
+    )
+    if through is not None:
+        replies = replies.filter(created_at__lte=through)
+    rows = list(replies.select_related("author").order_by("created_at", "pk")[:6])
+    return rows if len(rows) <= 5 else []
 
 
 def brand_name_candidates(name, *, nickname=None, include_sentinel=True):
@@ -119,19 +138,6 @@ def _link_confirmed_publisher_company(brand, companies):
         link_brand_company(brand=brand, company=company)
 
 
-def _release_brand_candidates(name):
-    from core.models import BrandDiscoveryCandidateToken
-
-    name = unicodedata.normalize("NFKC", name)
-    labels = Q(nickname__iexact=name) | Q(display_name__iexact=name)
-    labels |= Q(display_name_en__iexact=name) | Q(display_name_zh_cn__iexact=name)
-    reviewed = BrandDiscoveryCandidateToken.objects.filter(
-        form__iexact=name, candidate__verification_status="confirmed",
-        candidate__reviewed_brand__isnull=False,
-    ).values("candidate__reviewed_brand_id")
-    return Brand.objects.filter(is_sentinel=False).filter(labels | Q(pk__in=reviewed))
-
-
 def cited_x_account(post, handle, *, lock=False):
     """Resolve an exact indexed X handle; a saved native mention ID must agree."""
     handle = handle.lstrip("@").casefold()
@@ -160,24 +166,36 @@ def cited_company_lines(post, offering, company, excerpt):
     if not offering or not company or not excerpt or offering not in excerpt or company not in excerpt or excerpt not in (getattr(post, "text", None) or ""):
         return set()
     team = re.fullmatch(r"(.+?)['’]s\s+(.+?)\s+team", company, re.IGNORECASE)
+    company_name = team.group(1) if team else company
+    identified = lookup_identifier("company", company_name)
+    if identified.status != "matched":
+        return set()
     if team:
-        company_name, line = team.groups()
-        from core.models import Company
-
-        owners = Company.objects.filter(Q(nickname__iexact=company_name) | Q(labels__label__iexact=company_name))
+        line = team.group(2)
         return {
             brand_id
             for label in (line, f"{company_name} {line}")
-            for brand_id in _release_brand_candidates(label).filter(companies__company__in=owners)
-            .values_list("pk", flat=True).distinct()
+            for brand_id in brand_label_candidates(label).filter(companies__company_id=identified.record_id)
+            .values_list("pk", flat=True)
         }
-    rows = Brand.objects.filter(companies__company__nickname__iexact=company, is_sentinel=False)
+    rows = Brand.objects.filter(companies__company_id=identified.record_id, is_sentinel=False)
     result = set()
     for brand in rows.only("nickname", "display_name", "display_name_en", "display_name_zh_cn"):
         for label in (brand.display_name, brand.display_name_en, brand.display_name_zh_cn):
             if label and (offering.casefold() == label.casefold() or offering.casefold().startswith(label.casefold() + " ")):
                 result.add(brand.pk)
     return result
+
+
+def company_attribution_needs_brand_evidence(post, offering, issuer, brand_id):
+    """A named parent company alone cannot identify one of its Brands."""
+    name = issuer["observed_name"]
+    company_matches = Q(company__nickname__iexact=name) | Q(company__labels__label__iexact=name)
+    if not BrandCompany.objects.filter(company_matches, brand_id=brand_id).exists():
+        return False
+    if brand_label_candidates(name).filter(pk=brand_id).exists():
+        return False
+    return brand_id not in cited_company_lines(post, offering, name, issuer["source_excerpt"])
 
 
 def only_official_x_handle(brand_id):
@@ -263,7 +281,7 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         ))
     owners, companies = official_organization_links(account) if account else ([], [])
     owner_ids = {link.brand_id for link in owners if not link.brand.is_sentinel}
-    matches = set(_release_brand_candidates(name).values_list("pk", flat=True)[:2]) if name else set()
+    matches = set(brand_label_candidates(name).values_list("pk", flat=True)[:2]) if name else set()
     if name and relation == "attributed_party" and not matches and not owner_ids:
         matches = cited_company_lines(post, finding.get("observed_name"), name, issuer.get("source_excerpt"))
     # One publisher account can officially represent several catalog lines.
@@ -343,6 +361,7 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         if len(linked) > 1:
             return None
         known = linked[0] if linked else None
+    created = False
     if known:
         brand = Brand.objects.select_for_update().get(pk=known)
     else:
@@ -358,4 +377,8 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
     BrandAccount.objects.get_or_create(brand=brand, account=account, defaults={"role": role})
     if company_link:
         link_brand_company(brand=brand, company=company_link.company)
+    if created:
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(brand)
     return brand.pk

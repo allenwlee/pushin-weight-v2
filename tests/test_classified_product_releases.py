@@ -17,6 +17,9 @@ from core.classified_product_releases import (
 )
 from monitor import cycle
 from tests.test_compressed_classifier import answers, case, extraction
+from tests.test_geolocation_access import (
+    serving_login,  # noqa: F401 -- production-style PostgreSQL role
+)
 from tests.test_post_enrichment_queue import _cfg
 
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.django_db(transaction=True)]
@@ -1485,10 +1488,15 @@ def test_same_revision_cannot_change_complete_release_output(monkeypatch, initia
     assert models.PostBrandClassificationJudgment.objects.filter(post_id=state.pk).count() == 3
 
 
-@pytest.mark.parametrize("count", [0, 1, 2])
-def test_complete_output_manifest_replay_is_idempotent_and_ignores_trace_metadata(monkeypatch, count):
-    state, publication = captured_publication(monkeypatch, count=count)
+@pytest.mark.parametrize("count,older_writer", [(0, False), (1, False), (2, False), (1, True)])
+def test_complete_output_manifest_replay_is_idempotent_and_ignores_trace_metadata(monkeypatch, count, older_writer):
+    with monkeypatch.context() as initial:
+        if older_writer:
+            initial.setattr("core.classified_product_releases._record_repository_handoff", lambda post, findings: None)
+        state, publication = captured_publication(monkeypatch, count=count)
     before = read_publication_findings(state.pk)
+    if older_writer:
+        assert "repository_stop_reason" not in before[0]["finding"]
     counts = (models.EventDossier.objects.count(), models.EventDossierClaim.objects.count(),
               models.CollectionEvidenceArchive.objects.count())
     # Untrusted trace envelopes cannot replace the manifest derived by the publisher.
@@ -1929,12 +1937,13 @@ def test_classifier_supported_third_party_creates_product_without_official_autho
 
 
 @pytest.mark.parametrize("case_kind", [
-    "aliases", "variants", "category-conflict", "different-publisher", "different-variant", "withdrawn-evidence",
+    "aliases", "smartidentifier-dsv4", "smartidentifier-dsv4-catalog", "quoted-aliases", "variants", "quoted-variants", "category-conflict",
+    "different-publisher", "different-variant", "withdrawn-evidence",
     "alternate-first", "product-conflict", "prior-variant-conflict", "alternate-repo-link", "alternate-repo-printed",
-    "alternate-repo-ambiguous", "alternate-repo-variant", "alternate-repo-withdrawn",
+    "alternate-repo-ambiguous", "alternate-repo-variant", "alternate-repo-withdrawn", "article-repo", "article-repo-unproven-alias",
 ])
 def test_explicit_release_aliases_share_product_and_launch_evidence(
-    monkeypatch, settings, tmp_path, case_kind,
+    monkeypatch, settings, tmp_path, case_kind, client, request,
 ):
     from core.pulse_readers import release_page
     from monitor import pulse_control
@@ -1944,9 +1953,13 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
     pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
     first, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127427537999683638")
     models.Brand.objects.create(nickname="mistral", display_name="Mistral")
-    separate_variants = case_kind == "variants"
+    separate_variants = case_kind in {"variants", "quoted-variants"}
     second_name = "Clipstral Preview" if separate_variants else "Mistral Multimodal Embed"
     names = ("Clipstral", second_name)
+    if case_kind.startswith("smartidentifier-dsv4"):
+        models.Brand.objects.get_or_create(nickname="deepseek", defaults={"display_name": "DeepSeek"})
+        names = ("DeepSeek V4", "dsv4")
+        second_name = names[1]
     template = deepcopy(transport.document["release_findings"]["findings"][0])
     call = transport.messages_create
 
@@ -1967,18 +1980,21 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
     monkeypatch.setattr(transport, "messages_create", model_category)
 
     def publish(post, statement, issuer_index, ordinal, *, report_names=names, publisher="Mistral",
-                variant=None, weights=None):
+                variant=None, weights=None, quote=None):
         post.text = statement
         post.created_at = timezone.now() - timedelta(minutes=3 - ordinal)
         post.tweet_url = f"https://x.com/reporter/status/{post.pk}"
-        post.save(update_fields=["text", "created_at", "tweet_url"])
+        post.is_quote = bool(quote)
+        post.quoted_text = quote
+        post.save(update_fields=["text", "created_at", "tweet_url", "is_quote", "quoted_text"])
         findings = []
         for index, name in enumerate(report_names):
             finding = deepcopy(template)
             finding.update(observed_name=name, category="model-other", variant=variant)
+            excerpt = quote if quote and name == second_name else statement
             finding["assertions"][0].update(
-                claim_kind="release_report", assertion_text=statement, source_excerpt=statement,
-                access_channel=None,
+                claim_kind="release_report", assertion_text=excerpt, source_excerpt=excerpt,
+                source_locator="context_0" if excerpt == quote else "post", access_channel=None,
             )
             if weights and name == second_name:
                 finding["assertions"].append({
@@ -1997,10 +2013,162 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         assert models.PostEnrichmentState.objects.get(post_id=post.pk).classification_status == "succeeded"
         saved = read_publication_findings(post.pk)
         assert len(saved) == (2 if separate_variants else 1)
-        process_saved_findings()
+        if not case_kind.startswith("smartidentifier-dsv4"):
+            process_saved_findings()
         return saved
 
     first_statement = f"Mistral released Clipstral ({second_name}), a 1.2B open-weight model that embeds images, videos and multilingual text in one shared space."
+    if case_kind.startswith("smartidentifier-dsv4"):
+        from core.smart_identifier import lookup_identifier, smartidentifier
+
+        has_catalog_row = case_kind == "smartidentifier-dsv4-catalog"
+        catalog_row = None
+        if has_catalog_row:
+            catalog_row = models.Product.objects.create(brand_id="deepseek", display_name="DeepSeek V4")
+        assert smartidentifier("product", "dsv4").status == "pending"
+        statement = "DeepSeek released DeepSeek V4 (dsv4), an open-weight model."
+        publish(first.post, statement, 0, 0, publisher="DeepSeek")
+        assert models.Product.objects.filter(brand_id="deepseek").count() == int(has_catalog_row)
+        assert lookup_identifier("product", "dsv4").status == "pending"
+        pulse_control.request_state("stopped", expected_revision=1, actor="fixture", reason="test")
+        assert smartidentifier("product", "dsv4").status == "pending"
+        assert models.Product.objects.filter(brand_id="deepseek").count() == int(has_catalog_row)
+        pulse_control.request_state("running", expected_revision=2, actor="fixture", reason="resume")
+        identified = smartidentifier("product", "dsv4")
+        product = models.Product.objects.get(brand_id="deepseek")
+        if catalog_row:
+            assert product == catalog_row
+        assert identified.record_id == product.pk and "selected release claim" in identified.evidence[0]
+        for spelling in ("deepseek-v4", "deepseek v4", "dsv4"):
+            assert smartidentifier("product", spelling).record_id == product.pk
+        assert any("alias claim" in rule for rule in smartidentifier("product", "DeepSeek V4").evidence)
+        models.Post.objects.filter(pk=first.post_id).update(text="Source corrected.")
+        source_only_name = "dsv4" if has_catalog_row else "DeepSeek V4"
+        assert smartidentifier("product", source_only_name).status == "pending"
+        return
+    if case_kind.startswith("article-repo"):
+        from unittest.mock import patch
+
+        import httpx
+        from django.db import connections
+
+        from core.benchmark_attribution import USES
+        from core.benchmark_metric_identity import register_definitions
+        from core.release_chart_collection import collect_due_release_metrics
+        from tests.test_benchmark_use_policy import decision
+
+        settings.BENCHMARK_COLLECTION_ENABLED = True
+        settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+        official = models.Account.objects.create(
+            author_id="1667249535519805451", handle="MistralAI", display_name="Mistral AI",
+        )
+        models.BrandAccount.objects.create(brand_id="mistral", account=official, role_id="official")
+        hf, _ = models.DataSource.objects.get_or_create(
+            pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
+        )
+        register_definitions(sources={"hf"})
+        hf.enabled = True
+        hf.metadata["use_policy"] = {use: decision() for use in USES}
+        hf.save(update_fields=["enabled", "metadata"])
+        shortlink = "https://t.co/PaGw0w1rSi"
+        status_link = "https://t.co/YtZsctedQh"
+        publisher_url = "https://mistral.ai/news/mistral-multimodal-embed/"
+        status_id = "2127405079850271079"
+        repository = "mistralai/Mistral-Multimodal-Embed"
+        canonical = repository + "-1B"
+        quote = "Meet Mistral Multimodal Embed, aka Clipstral: a 1.2B-parameter open-weight model."
+        original_statement = quote if case_kind == "article-repo" else "We released Clipstral."
+        original = original_statement + "\n\nWeights, code, technical report: " + shortlink
+        first.post.quoted_author_handle = "MistralAI"
+        first.post.entities = {"urls": [{
+            "url": status_link, "expanded_url": f"https://x.com/MistralAI/status/{status_id}",
+        }]}
+        first.post.save(update_fields=["quoted_author_handle", "entities"])
+        [row] = publish(first.post, "Mistral just released Clipstral. " + status_link, 0, 0, quote=quote)
+        assert row["finding"]["observed_name"] == "Clipstral"
+        lookups = []
+
+        def native_status(handle, name, budget, report_id, *, status_id):
+            lookups.append((handle, name, report_id, status_id))
+            budget.remaining -= 1
+            return [{
+                "id": status_id, "author_id": official.author_id, "author_handle": "MistralAI",
+                "author_name": "Mistral AI", "text": original,
+                "created_at": (first.post.created_at - timedelta(days=1)).isoformat(),
+            }]
+
+        def public_page(url, *, max_bytes, deadline, max_requests):
+            assert (url, max_requests) == (shortlink, 3)
+            metadata = {
+                "@type": "BlogPosting", "@id": publisher_url, "mainEntityOfPage": publisher_url,
+                "name": "Introducing Mistral Multimodal Embed",
+                "datePublished": (first.post.created_at - timedelta(days=1)).date().isoformat(),
+            }
+            html = (
+                f'<script type="application/ld+json">{json.dumps(metadata)}</script>'
+                '<a href="https://x.com/mistralai">Mistral on X</a>'
+                f'<a href="https://huggingface.co/{repository}">Weights</a>'
+            )
+            return html.encode(), publisher_url, "text/html"
+
+        requests = []
+
+        def hub(request):
+            if request.url.host != "huggingface.co" or not request.url.path.startswith("/api/models/"):
+                return httpx.Response(404)
+            requests.append(request.url.path)
+            if request.url.path == f"/api/models/{repository}":
+                return httpx.Response(307, headers={"location": f"/api/models/{canonical}"})
+            assert request.url.path == f"/api/models/{canonical}"
+            return httpx.Response(200, json={
+                "id": canonical, "author": "mistralai", "downloads": 28,
+                "_id": "6afd807edf50a30dd18ca7da", "createdAt": "2026-11-29T10:00:00.000Z",
+                "private": False, "disabled": False,
+            })
+
+        monkeypatch.setattr("core.release_publisher_recovery._metered_publisher_lookup", native_status)
+        monkeypatch.setattr("core.staff_assets.public_fetch.fetch_before_deadline", public_page)
+        with httpx.Client(transport=httpx.MockTransport(hub)) as provider:
+            retained = collect_due_release_metrics(client=provider, confirm_identities=True)
+            assert retained["fresh_publisher_progress"]
+            assert models.Post.objects.filter(pk=status_id).exists()
+            article = collect_due_release_metrics(client=provider, confirm_identities=True)
+            if case_kind == "article-repo-unproven-alias":
+                assert not article.get("fresh_publisher_progress")
+                assert not models.SourceSubjectMapping.objects.filter(source_id="hf").exists()
+                assert not models.MetricValue.objects.exists()
+                assert not requests
+                return
+            assert article["fresh_publisher_progress"]
+            assert models.EventDossierClaim.objects.filter(
+                scope_key=f"official-hf-model:{repository}", source_locator=publisher_url,
+            ).exists()
+            measured = collect_due_release_metrics(client=provider, confirm_identities=True)
+        assert measured["applied"] == 1, measured
+        assert lookups == [("mistralai", "Clipstral", first.post.pk, status_id)]
+        assert requests[:2] == [f"/api/models/{repository}", f"/api/models/{canonical}"]
+        product = models.Product.objects.get()
+        assert product.repo_id == canonical
+        mapping = models.SourceSubjectMapping.objects.get(
+            purpose="catalog", source_id="hf", external_identifier=canonical,
+        )
+        assert mapping.subject.product_id == product.product_key
+        value = models.MetricValue.objects.get(source_metric__metric_key="downloads")
+        assert value.integer_value == 28
+        assert value.observation.mapping.subject.product_id == product.product_key
+        assert first.post.fetched_at <= value.observation.observed_at <= first.post.fetched_at + timedelta(minutes=15)
+        card, = [entry for entry in release_page()["entries"] if entry["name"] == "Clipstral"]
+        assert card["product_key"] == str(product.product_key)
+        serving, *_ = request.getfixturevalue("serving_login")
+        with patch.object(connections["default"], "connection", serving):
+            listing = client.get("/pulse", secure=True)
+            chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+        assert f'release={card["id"]}' in listing.content.decode()
+        assert chart.status_code == 200, chart.content
+        latest, = [reading for reading in chart.json()["latest_observations"] if reading["key"] == "hf:downloads"]
+        assert str(latest["value"]) == "28" and str(latest["observation_id"]) == str(value.observation_id)
+        return
+
     if case_kind.startswith("alternate-repo-"):
         import httpx
 
@@ -2050,8 +2218,8 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
                 "createdAt": "2026-11-29T10:00:00.000Z", "private": False, "disabled": False,
             })
 
-        with httpx.Client(transport=httpx.MockTransport(provider)) as client:
-            drain_due_hf_acquisitions(client=client, limit=1, execute=True)
+        with httpx.Client(transport=httpx.MockTransport(provider)) as transport_client:
+            drain_due_hf_acquisitions(client=transport_client, limit=1, execute=True)
         assert requests == [f"/api/models/{repository}"]
         mappings = models.SourceSubjectMapping.objects.filter(purpose="catalog", source_id="hf")
         if weights:
@@ -2075,7 +2243,12 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         models.PostBrandProduct.objects.create(
             brand_id="mistral", post=first.post, product=provisional, observed_name=second_name,
         )
-    saved = publish(first.post, first_statement, 0, 0, report_names=first_names, variant=first_variant)
+    quote = None
+    if case_kind in {"quoted-aliases", "quoted-variants"}:
+        first_statement = "Mistral just released Clipstral."
+        quote = (f"Meet {second_name}, aka Clipstral: "
+                 "a 1.2B-parameter open-weight model that embeds images, videos and multilingual text into one shared space.")
+    saved = publish(first.post, first_statement, 0, 0, report_names=first_names, variant=first_variant, quote=quote)
     if first_variant:
         assert saved[0]["finding"]["variant"] == first_variant
         assert models.EventDossierClaim.objects.filter(
@@ -2087,7 +2260,8 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         assert not models.CollectionJob.objects.filter(operation="release_acquisition").exists()
         return
     if separate_variants:
-        assert set(models.Product.objects.values_list("display_name", flat=True)) == set(names)
+        if case_kind == "variants":
+            assert set(models.Product.objects.values_list("display_name", flat=True)) == set(names)
         assert len({row["dossier_id"] for row in saved}) == 2
         return
 
@@ -2099,7 +2273,11 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
     second_statement = "Mistral just released Mistral Multimodal Embed, aka Clipstral, a model that embeds images, video, and multilingual text into one shared space"
     if case_kind == "product-conflict":
         models.Product.objects.create(brand_id="mistral", display_name="Clipstral")
-    [later] = publish(second, second_statement, 1, 1)
+    if case_kind == "quoted-aliases":
+        second_statement = f"Mistral released {second_name} weights today."
+        [later] = publish(second, second_statement, 0, 1, report_names=(second_name,))
+    else:
+        [later] = publish(second, second_statement, 1, 1)
     if case_kind in {"product-conflict", "prior-variant-conflict"}:
         assert models.Product.objects.filter(brand_id="mistral").count() == (
             2 if case_kind == "product-conflict" else 1
@@ -2110,6 +2288,10 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         assert later["dossier_id"] != saved[0]["dossier_id"]
         return
     product = models.Product.objects.get(brand_id="mistral")
+    if case_kind == "aliases":
+        from core.smart_identifier import smartidentifier
+
+        assert smartidentifier("product", second_name).record_id == product.pk
     assert product.display_name == ("Mistral Multimodal Embed" if case_kind == "alternate-first" else "Clipstral")
     [card] = [card for card in release_page()["entries"] if card["product_key"] == str(product.product_key)]
     assert str(card["id"]) == saved[0]["dossier_id"]
@@ -2125,6 +2307,10 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         ) if dated
     }) == 2
 
+    if case_kind == "quoted-aliases":
+        assert retained.filter(event_dossier_source__post_id=first.pk, source_excerpt=quote).exists()
+        assert saved[0]["finding"]["alias_evidence"]["source_locator"] is None
+        return
     if case_kind == "alternate-first":
         return
 
@@ -2473,8 +2659,11 @@ def test_classification_retry_retains_dossiers_for_the_same_named_evidence(monke
     assert not models.Product.objects.exists()
 
 
-def test_release_only_replay_is_idempotent_and_cannot_change_same_generation(monkeypatch):
+@pytest.mark.parametrize("older_writer", [False, True], ids=["current", "before-repository-handoff"])
+def test_release_only_replay_is_idempotent_and_cannot_change_same_generation(monkeypatch, older_writer):
     state, runner, transport = setup_cycle(monkeypatch)
+    state.post.text += " https://huggingface.co/Qwen/Qwen4"
+    state.post.save(update_fields=["text"])
     call = transport.messages_create
 
     def broken_unrelated_answer(**kwargs):
@@ -2492,9 +2681,18 @@ def test_release_only_replay_is_idempotent_and_cannot_change_same_generation(mon
         return publish(**kwargs)
 
     monkeypatch.setattr(cycle, '_publish_stage1_classification', capture)
-    runner._run_post_fetch([], run_id='partial-replay')
+    with monkeypatch.context() as initial:
+        if older_writer:
+            initial.setattr("core.classified_product_releases._record_repository_handoff", lambda post, findings: None)
+        runner._run_post_fetch([], run_id='partial-replay')
     before = read_publication_findings(state.pk)
     assert len(before) == 1 and len(captured) == 1
+    if older_writer:
+        from core.product_release_acquisition import _source_bound_hf_repo
+
+        assert before[0]["finding"]["candidate_repo_id"] is None
+        anchor = models.EventDossierClaim.objects.get(pk=before[0]["anchor_claim_id"])
+        assert _source_bound_hf_repo(anchor) == "Qwen/Qwen4"
     claim_count = models.EventDossierClaim.objects.count()
     models.PostEnrichmentState.objects.filter(pk=state.pk).update(
         claim_run_id='partial-replay', claim_expires_at=timezone.now() + timedelta(minutes=5),
@@ -2510,15 +2708,27 @@ def test_release_only_replay_is_idempotent_and_cannot_change_same_generation(mon
     assert read_publication_findings(state.pk) == before
 
 
-def test_classifier_publication_queues_single_exact_hf_link_without_provider_calls(monkeypatch, settings):
+@pytest.mark.parametrize("conflicting_owner", [False, True], ids=["one-owner", "two-owners"])
+def test_classifier_publication_queues_single_exact_hf_link_without_provider_calls(
+    monkeypatch, settings, conflicting_owner,
+):
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = False
     models.DataSource.objects.get_or_create(pk='hf', defaults={'name':'Hugging Face', 'source_type':'model_adoption'})
     state, runner, transport = setup_cycle(monkeypatch)
     state.post.text += ' https://huggingface.co/Qwen/Qwen4'
+    if conflicting_owner:
+        state.post.text += ' https://huggingface.co/Elsewhere/Qwen4'
     state.post.save(update_fields=['text'])
     runner._run_post_fetch([], run_id='classifier-hf-handoff')
-    saved = read_publication_findings(state.post_id)
-    assert len(saved) == 1 and saved[0]['finding']['candidate_repo_id'] is None
+    row, = read_publication_findings(state.post_id)
+    finding = row['finding']
+    if conflicting_owner:
+        assert finding['candidate_repo_id'] is None
+        assert finding['repository_stop_reason'] == 'no_unique_repository_for_finding'
+        assert not models.CollectionJob.objects.filter(targets__target_role='exact_model').exists()
+        return
+    assert finding['candidate_repo_id'] == 'Qwen/Qwen4'
+    assert 'repository_stop_reason' not in finding
     job = models.CollectionJob.objects.get(targets__target_role='exact_model')
     assert job.targets.get().native_identifier == 'Qwen/Qwen4'
     assert job.dossier_claim_links.count() == 2
@@ -2951,6 +3161,8 @@ def test_promotion_retry_preserves_completed_feed_when_later_vote_loses_context(
 
 
 def test_completed_promotion_retry_keeps_prior_feed_and_records_reason(monkeypatch):
+    from core.pulse_readers import release_page
+
     state, runner, transport = setup_cycle(monkeypatch)
     original = transport.messages_create
     retry = False
@@ -2970,7 +3182,11 @@ def test_completed_promotion_retry_keeps_prior_feed_and_records_reason(monkeypat
     selected_id = first.selected_final_judgment_id
     original_signals = list(models.PostBrandSignal.objects.filter(post=state.post).values_list('post_type_id', 'sentiment_id'))
     original_release = read_publication_findings(state.pk)
+    [card] = release_page()['entries']
+    assert card['name'] == original_release[0]['finding']['observed_name']
     models.PostEnrichmentState.objects.filter(pk=state.pk).update(classification_next_attempt_at=None)
+    # The retry can produce a different release answer while filling promotion.
+    transport.document['release_findings']['findings'] = []
     retry = True
     runner._run_post_fetch([], run_id='promotion-resolved')
     first.refresh_from_db()
@@ -2979,8 +3195,11 @@ def test_completed_promotion_retry_keeps_prior_feed_and_records_reason(monkeypat
     assert first.selected_final_judgment_id == selected_id
     assert list(models.PostBrandSignal.objects.filter(post=state.post).values_list('post_type_id', 'sentiment_id')) == original_signals
     assert read_publication_findings(state.pk) == original_release
+    [after] = release_page()['entries']
+    assert (after['id'], after['name']) == (card['id'], card['name'])
     assert models.PostBrandClassificationJudgment.objects.filter(
         post=state.post, stage='final', changes_json__promotion_retry_reason='fill_unresolved_promotion',
+        changes_json__release_output__finding_keys=[],
     ).exists()
 
 
@@ -3483,13 +3702,13 @@ def test_p2_rechecks_publisher_after_matching_ingestion_finishes(
     runner._run_post_fetch([], run_id="publisher-contention")
     started, looked_up = Event(), Event()
     backend = []
-    original_lookup = publisher_accounts._release_brand_candidates
+    original_lookup = publisher_accounts.brand_label_candidates
 
     def checked_lookup(*args, **kwargs):
         looked_up.set()
         return original_lookup(*args, **kwargs)
 
-    monkeypatch.setattr(publisher_accounts, "_release_brand_candidates", checked_lookup)
+    monkeypatch.setattr(publisher_accounts, "brand_label_candidates", checked_lookup)
 
     def p2_worker():
         try:
@@ -3825,6 +4044,13 @@ def test_hosted_distribution_reuses_only_the_named_catalog_models_publisher():
     item = {"observed_name":"Kimi K3.1 Pro","category":"model-llm","novelty":"availability_update",
             "issuer_evidence":{"observed_name":"Moonshot AI"},"assertions":[{"source_excerpt":quote,"source_locator":source}]}
     assert reported_existing_offer(post, item)[0] == product
+    product.display_name = "Kimi-K3.1-Pro"
+    product.save(update_fields=["display_name"])
+    assert reported_existing_offer(post, item)[0] == product
+    rival = models.Brand.objects.create(nickname="rival-kimi")
+    rival_product = models.Product.objects.create(brand=rival, display_name="Kimi K3.1 Pro")
+    assert reported_existing_offer(post, item) is None
+    rival_product.delete()
     assert reported_existing_offer(post, {**item,"issuer_evidence":{"observed_name":"Amazon"}}) is None
     post.text = "It would be nice if " + quote
     assert reported_existing_offer(post, item) is None
@@ -4460,6 +4686,68 @@ def test_compressed_worker_distinguishes_discussion_from_pending_release(
     assert not models.CollectionJob.objects.filter(operation="release_acquisition").exists()
 
 
+@pytest.mark.parametrize("source_kind", ["usage", "translated_usage", "weights_release", "both", "quoted_launch"])
+def test_compressed_worker_does_not_turn_personal_inference_into_weights_delivery(monkeypatch, source_kind):
+    from core.pulse_readers import release_page
+
+    name = "Deepseek v4.1 flash"
+    usage = "我记住了 Deepseek v4.1 flash 10.17 的每一个权重，并且正在以每秒 500 个 token 的速度积极进行推理"
+    translated = "I memorized every weight of Deepseek v4.1 flash and am running inference at 500 tokens per second."
+    delivery = "DeepSeek 已放出 Deepseek v4.1 flash 的模型权重。"
+    excerpt = translated if source_kind == "translated_usage" else delivery if source_kind == "weights_release" else usage
+    text = excerpt
+    if source_kind == "usage":
+        text += "\n\n你做什么都无法阻止我"
+    if source_kind == "both":
+        text += "\n\n" + delivery
+
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127468658251468923")
+    state.post.text = text
+    state.post.author_handle = "JJBondBuilds"
+    state.post.tweet_url = f"https://x.com/JJBondBuilds/status/{state.pk}"
+    if source_kind == "quoted_launch":
+        state.post.is_quote = True
+        state.post.quoted_text = delivery
+    state.post.save(update_fields=["text", "author_handle", "tweet_url", "is_quote", "quoted_text"])
+    finding, = transport.document["release_findings"]["findings"]
+    finding.update(observed_name=name, version="v4.1", variant="flash", novelty="availability_update")
+    transport.document["entities"] = []
+    assertion = finding["assertions"][0]
+    assertion.update(
+        claim_kind="release_signal", access_channel="weights", source_excerpt=excerpt,
+        assertion_text=(
+            "Source claims to have memorized the weights of Deepseek v4.1 flash 10.17 and is actively "
+            "inferring with them at 500 tokens per second, implying access to the model's parameters."
+            if source_kind != "weights_release" else "DeepSeek released the model weights."
+        ),
+    )
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        return answers(
+            json.loads(kwargs["messages"][0]["content"]),
+            positive_keys={"relevant", "type:hands_on_usage"},
+            choices={"release:0:novelty": "availability_update"},
+        )
+
+    monkeypatch.setattr(transport, "messages_create", respond)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="compressed-weights-use")
+    state.refresh_from_db()
+    assert state.classification_status == "succeeded"
+    assert models.PostBrandSignal.objects.filter(post_id=state.pk, post_type_id="hands_on_usage").exists()
+    has_release = source_kind in {"weights_release", "both", "quoted_launch"}
+    expected = [name] if has_release else []
+    selected = read_publication_findings(state.pk)
+    assert [row["finding"]["observed_name"] for row in selected] == expected
+    assert models.EventDossierSource.objects.filter(post_id=state.pk).exists() is has_release
+    assert [row["name"] for row in release_page()["entries"]] == expected
+    assert not models.EventDossierClaimCollectionJob.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+
 @pytest.mark.parametrize(("novelty", "publisher", "stale_intake", "metadata_failure", "slow_recovery"), [
     ("new_release", "Qwen", False, False, False),
     ("availability_update", "Qwen", False, False, False),
@@ -4531,7 +4819,7 @@ def test_cited_model_resolves_the_exact_target_used_by_ordinary_acquisition(
     runner.cycle_kind = "enrichment"
     runner._run_post_fetch([], run_id="source-bound-target")
     saved, = read_publication_findings(state.pk)
-    assert saved["finding"]["candidate_repo_id"] is None
+    assert saved["finding"]["candidate_repo_id"] == "Qwen/Qwen4"
     assert not models.Product.objects.filter(repo_id="Qwen/Qwen4").exists()
     request_urls = []
 
@@ -4706,6 +4994,106 @@ def test_compressed_worker_saves_independent_valid_siblings(monkeypatch, caplog,
     assert receipt["validated"] == {"count": 3, "offerings": refs}
     assert receipt["selected"] == {"count": 2, "offerings": refs[:2]}
     assert discussion not in line
+
+
+@pytest.mark.parametrize(
+    "case_name, field, expected_reason",
+    [
+        ("step5", "issuer_evidence", "issuer_author_is_not_primary_source"),
+        ("seed-audio", "family_evidence", "family_evidence_not_supplied"),
+        ("seed-audio", "lineage_evidence", "lineage_names_not_supplied"),
+    ],
+)
+def test_compressed_worker_keeps_release_when_optional_evidence_fails(
+    monkeypatch, caplog, case_name, field, expected_reason,
+):
+    from core.pulse_readers import release_page
+
+    if case_name == "step5":
+        name, companion = "Step 5", "HungerG"
+        earlier = "If you tried HungerG in Qoder, you got an early look at Step 5."
+        launch = "Our latest flagship for agentic work is now live across Qoder. Pick Step 5 in the model selector."
+        quote = "Step 5 from @StepFun_ai launches first in Qoder, live today."
+    else:
+        name, companion = "Seed Audio 1.5", "Seed TTS 3.0"
+        launch = "Seed Audio 1.5 Launched on Dreamina!"
+        earlier = "Seed TTS 3.0 also brings 100+ languages and 1,000+ voices for expressive AI voice generation."
+        quote = None
+
+    monkeypatch.setenv("X_MONITOR_DEPLOYMENT_ENVIRONMENT", "staging")
+    post_id = "2127465432810402183" if case_name == "step5" else "2127468009363329503"
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id=post_id)
+    state.post.text = f"{earlier}\n\n{launch}"
+    state.post.is_quote = bool(quote)
+    state.post.quoted_text = quote
+    state.post.save(update_fields=["text", "is_quote", "quoted_text"])
+    runner.cycle_kind = "enrichment"
+
+    def report(observed_name, excerpt):
+        row = deepcopy(extraction()["release_findings"]["findings"][0])
+        row.update(observed_name=observed_name, category=None)
+        row["assertions"][0].update(
+            claim_kind="release_report", access_channel=None, source_excerpt=excerpt, assertion_text=excerpt,
+        )
+        return row
+
+    primary = report(name, launch)
+    supporting = report(companion, earlier)
+    if case_name == "seed-audio":
+        primary["version"], supporting["version"] = "1.5", "3.0"
+    unsupported_excerpt = "An unrelated sentence that is absent from the post."
+    optional = {
+        "issuer_evidence": {
+            "relation": "source_author", "observed_name": "StepFun_ai",
+            "source_locator": "context_0", "source_excerpt": quote,
+        },
+        "family_evidence": {
+            "name": "Seed Audio", "source_locator": "post", "source_excerpt": unsupported_excerpt,
+        },
+        "lineage_evidence": [{
+            "relationship_kind": "new_version", "parent_observed_name": companion,
+            "source_locator": "post", "source_excerpt": launch,
+        }],
+    }
+    primary[field] = optional[field]
+    transport.document["entities"] = []
+    unsupported = report("Unsupported Model", unsupported_excerpt)
+    unsupported["family_evidence"] = optional["family_evidence"]
+    missing_passage = report("Missing Passage Model", launch)
+    missing_passage["assertions"][0]["source_locator"] = "missing_passage"
+    transport.document["release_findings"]["findings"] = [primary, supporting, unsupported, missing_passage]
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]))
+
+    monkeypatch.setattr(transport, "messages_create", respond)
+    with caplog.at_level("INFO", logger="x_monitor.compressed_classifier"):
+        runner._run_post_fetch([], run_id="compressed-release-valid-core")
+
+    rows = {row["finding"]["observed_name"]: row["finding"] for row in read_publication_findings(state.pk)}
+    assert set(rows) == {name, companion}
+    assert not rows[name].get(field)
+    assert rows[name]["assertions"][0]["source_excerpt"] == launch
+    assert rows[name]["brand_id"] is None
+    card = next(entry for entry in release_page()["entries"] if entry["name"] == name)
+    assert card["product_key"] is None
+    assert card["timeline_date"] is None
+    [line] = [record.message for record in caplog.records if record.message.startswith("PULSE_RELEASE_STAGES ")]
+    receipt = json.loads(line.removeprefix("PULSE_RELEASE_STAGES "))
+    # The same offering references appeared in the failed staging validation.
+    refs = (["8dd086e440aea921", "0834f675425da5a8"] if case_name == "step5"
+            else ["0ff61299fde8ac9d", "d52f348db7bc766c"])
+    assert receipt["selected"] == {"count": 2, "offerings": refs}
+    assert receipt["validation_issues"] == [
+        {"index": 0, "discarded_optional": {field: expected_reason}},
+        {"index": 2, "rejected": "finding_excerpt_mismatch"},
+        {"index": 3, "rejected": "finding_passage_not_supplied"},
+    ]
+    assert receipt["input_fingerprint"] == selected_release_revision(state.pk)["content_fingerprint"]
+    assert unsupported_excerpt not in line
 
 
 @pytest.mark.parametrize("category", ["model-llm", "other"])
@@ -5319,3 +5707,1603 @@ def test_later_printed_weights_report_reuses_independently_verified_product(
     )
     assert value.integer_value == 0
     assert later.fetched_at <= value.observation.observed_at <= later.fetched_at + timedelta(minutes=15)
+
+
+def test_company_attribution_does_not_publish_unrelated_brand(monkeypatch):
+    from core.pulse_readers import release_page
+
+    state, runner, transport = setup_cycle(monkeypatch, post_id="2127467446219035125")
+    post = state.post
+    excerpt = "Meta把内部用了8年的设计系统开源了：Astryx，150多个React组件，支撑过1.3万多个应用。"
+    post.text = (
+        excerpt + "定位很直接：让人和AI助手用同一套组件、同一份文档搭界面，AI写界面先查组件接口再动手。"
+        "MIT协议，测试阶段，11月11日冲上GitHub趋势榜第一。"
+    )
+    post.author_handle = "xwbbb8"
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    post.save(update_fields=["text", "author_handle", "tweet_url"])
+    brand = models.Brand.objects.create(nickname="llama", display_name="Meta Llama")
+    company = models.Company.objects.create(nickname="meta")
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    models.PostBrand.objects.filter(post=post).delete()
+    cycle._persist_attribution(post, [brand.pk], [])
+    models.PostBrand.objects.create(post=post, brand=brand)
+    monkeypatch.setattr(cycle, "_classification_tracked_brand_catalog", lambda: [
+        {"brand_id": "llama", "display_name": "Meta Llama", "aliases": ["Llama"], "products": [], "accounts": []},
+    ])
+
+    transport.document["entities"] = []
+    finding = transport.document["release_findings"]["findings"][0]
+    finding.update(observed_name="Astryx", version=None)
+    finding["assertions"][0].update(
+        claim_kind="announcement", access_channel=None, source_excerpt=excerpt, assertion_text=excerpt,
+    )
+    finding["issuer_evidence"] = {
+        "relation": "attributed_party", "observed_name": "Meta", "source_locator": "post", "source_excerpt": excerpt,
+    }
+    call = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return call(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        result = answers(request, choices={"release:0:category": "other"})
+        result["answers"]["release:0:issuer_supported"]["noul"] = 0.9
+        result["answers"]["release:0:publisher:llama"]["noul"] = 0.9
+        return result
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-company-attribution")
+
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["issuer_evidence"]["observed_name"] == "Meta"
+    assert saved["finding"]["brand_id"] is None
+    assert models.EventDossierClaim.objects.get(pk=saved["anchor_claim_id"]).reported_brand_id is None
+    card, = [row for row in release_page()["entries"] if row["name"] == "Astryx"]
+    assert card["category"] == "other" and card["brand"] is None
+    assert not models.EventDossierClaimCollectionJob.objects.exists()
+
+
+@pytest.mark.parametrize("corroboration", [
+    "reciprocal", "wrong_variant", "unlinked_code", "ambiguous_variant", "wrong_count", "missing_count",
+    "misplaced_checkout", "revised_card",
+])
+def test_minimind_exact_acquisition_recovers_linked_maintainer_evidence(
+    monkeypatch, settings, tmp_path, corroboration, client, request,
+):
+    import base64
+    from unittest.mock import patch
+
+    import httpx
+    from django.db import connections
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+    from core.pulse_readers import release_page
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import pulse_control
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+
+    companies_before = set(models.Company.objects.values_list("pk", flat=True))
+    brand_accounts_before = set(models.BrandAccount.objects.values_list("pk", flat=True))
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    monkeypatch.setattr(acquire_product_release, "apply_async", lambda **kwargs: None)
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+
+    repository = "jingyaogong/minimind-3"
+    excerpt = "官方已经把训练好的 minimind-3（64M）权重放出来了，直接在本机跑起来"
+    sibling_name = "minimind-3" if corroboration == "ambiguous_variant" else "minimind-3 Zero"
+    training = "如果用轻量数据从 0 训出 minimind-3 Zero，在单卡 3090 上的经验估算大概是 2.31 小时、约 3.0 元"
+    download_options = (
+        "接着在项目根目录把权重下下来，官方给了两种方式，挑一个顺手的就行：\n\n"
+        "modelscope download --model gongjy/minimind-3 --local_dir ./minimind-3\n\n"
+        "或者：\n\ngit clone https://t.co/7wq51yJPY3"
+    )
+    models.DataSource.objects.get_or_create(
+        pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
+    )
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127468215970271595")
+    post = state.post
+    post.author = models.Account.objects.create(author_id="123456789", handle="ErrolLaiX")
+    post.author_handle = "ErrolLaiX"
+    post.created_at = timezone.now()
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    sections = [download_options, training]
+    if corroboration == "misplaced_checkout":
+        sections.reverse()
+    post.text = (
+        "想折腾 MiniMind 的话，先别急着一上来就从 0 开训。" + excerpt
+        + "，先看看这个体量的小模型实际能聊成什么样，心里更有底。\n\n"
+        "按官方仓库的步骤，先把代码拉下来装好依赖：\n\n"
+        "git clone --depth 1 https://t.co/ZyiLqRDp1Y\n"
+        "cd minimind && pip install -r requirements.txt -i https://t.co/JfzEQ40PAI\n\n"
+        + "\n\n".join(sections)
+    )
+    post.entities = {"urls": [
+        {"url": "https://t.co/ZyiLqRDp1Y", "expanded_url": "https://github.com/jingyaogong/minimind"},
+        {"url": "https://t.co/JfzEQ40PAI", "expanded_url": "https://mirrors.aliyun.com/pypi/simple"},
+        {"url": "https://t.co/7wq51yJPY3", "expanded_url": f"https://huggingface.co/{repository}"},
+    ]}
+    post.save(update_fields=["author", "author_handle", "created_at", "tweet_url", "text", "entities"])
+    transport.document["entities"] = []
+    finding = transport.document["release_findings"]["findings"][0]
+    finding.update(observed_name="minimind-3", version="3", variant="64M")
+    finding["assertions"][0].update(
+        claim_kind="availability", access_channel="weights", source_excerpt=excerpt,
+        assertion_text=(
+            "The official repository has released pretrained weights for minimind-3 (64M), "
+            "making it available for local inference."
+        ),
+    )
+    sibling = deepcopy(finding)
+    sibling.update(observed_name=sibling_name, variant="Zero")
+    sibling["assertions"][0].update(
+        claim_kind="release_report", access_channel=None, source_excerpt=training,
+        assertion_text="Training minimind-3 Zero on one 3090 takes about 2.31 hours.",
+    )
+    transport.document["release_findings"]["findings"] = [sibling, finding]
+    original = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        request = json.loads(kwargs["messages"][0]["content"])
+        return answers(request, choices={"release:0:novelty": "historical_release", "release:1:novelty": "availability_update"})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-minimind-availability")
+
+    by_variant = {row["finding"]["variant"]: row for row in read_publication_findings(post.pk)}
+    assert set(by_variant) == {"64M", "Zero"}
+    saved = by_variant["64M"]
+    anchors = models.EventDossierClaimCollectionJob.objects.filter(job__targets__target_role="exact_model")
+    assert not anchors.filter(claim_id=by_variant["Zero"]["anchor_claim_id"]).exists()
+    assert by_variant["Zero"]["finding"]["candidate_repo_id"] is None
+    assert by_variant["Zero"]["finding"]["repository_stop_reason"] == "no_unique_repository_for_finding"
+    if corroboration in {"ambiguous_variant", "misplaced_checkout"}:
+        assert not anchors.filter(claim_id=saved["anchor_claim_id"]).exists()
+        assert saved["finding"]["candidate_repo_id"] is None
+        assert saved["finding"]["repository_stop_reason"] == "no_unique_repository_for_finding"
+        return
+    assert saved["finding"]["candidate_repo_id"] == repository
+    assert "repository_stop_reason" not in saved["finding"]
+    assert saved["finding"].get("issuer_evidence") is None
+    assert not models.Product.objects.exists()
+    target = models.EventDossierClaim.objects.get(pk=saved["anchor_claim_id"]).collection_job_links.get().job.targets.get()
+    assert (target.target_role, target.native_identifier) == ("exact_model", repository)
+
+    def measure(request):
+        assert request.url.path == "/api/models/" + repository
+        return httpx.Response(200, json={
+            "id": repository, "author": "jingyaogong", "createdAt": "2026-03-24T08:22:12.000Z",
+            "private": False, "disabled": False, "_id": "69c249b42762128935c433b6",
+            "sha": "f92512d4cd6142fa9acc0d6022375049a8974bf6",
+            "downloads": 1876, "likes": 18,
+            **({} if corroboration == "missing_count" else {
+                "safetensors": {"total": 128000000 if corroboration == "wrong_count" else 63912192},
+            }),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(measure)) as transport_client:
+        acquisition = drain_due_hf_acquisitions(client=transport_client, execute=True, limit=1)
+    assert acquisition["selected"] == 1
+
+    observed = models.CollectionObservation.objects.select_related("product").get(projection_kind="hf-release-exact-v1")
+    assert observed.product.repo_id == repository
+    assert observed.product.publisher_account_id is None
+    assert not models.SourceSubjectMapping.objects.filter(subject__product=observed.product).exists()
+    assert not models.MetricValue.objects.exists()
+    card, = [row for row in release_page()["entries"] if row["name"] == "minimind-3"]
+    assert card["product_key"] is None and card["brand"] is None and card["companies"] == []
+
+    github = "jingyaogong/minimind"
+    hf_revision = "f92512d4cd6142fa9acc0d6022375049a8974bf6"
+    gh_revision = "b" * 40
+    if corroboration == "revised_card":
+        from core.collection_capture import archive_document
+        from core.event_dossiers import add_claim
+        from core.product_release_github_readme import LINKED_REPOSITORY_EVIDENCE
+
+        # Earlier deployments retained one reciprocal pair without a revision in its scope.
+        anchor = models.EventDossierClaim.objects.get(pk=saved["anchor_claim_id"])
+        for side, locator, target_url in (
+            ("model-card", f"https://huggingface.co/{repository}/blob/{'a' * 40}/README.md", f"https://github.com/{github}"),
+            ("project-readme", f"https://github.com/{github}/blob/{'e' * 40}/README.md", f"https://huggingface.co/{repository}"),
+        ):
+            body = f"git clone {target_url}".encode()
+            archive = archive_document(body, media_type="text/markdown", encoding="decoded-body-v1")
+            add_claim(
+                anchor.event_dossier_source_id, claim_kind="release_context",
+                scope_key=f"{anchor.source_archive_id}:{side}", extraction_version=LINKED_REPOSITORY_EVIDENCE,
+                assertion_text=f"Source links {target_url}", source_excerpt=target_url,
+                source_locator=locator, source_archive_id=archive.pk,
+            )
+    requests = []
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    register_definitions(sources={"hf"})
+    hf = models.DataSource.objects.get(pk="hf")
+    hf.enabled = True
+    hf.metadata["use_policy"] = {use: decision() for use in USES}
+    hf.save(update_fields=["enabled", "metadata"])
+
+    def provider(request):
+        requests.append((request.url.host, request.url.path))
+        if request.url.path == f"/api/models/{repository}":
+            return httpx.Response(200, json={"id": repository, "downloads": 0})
+        if request.url.path == f"/{repository}/raw/{hf_revision}/README.md":
+            linked_code = github if corroboration != "unlinked_code" else "another-owner/minimind"
+            return httpx.Response(200, text=(
+                "# MiniMind\n```bash\ngit clone --depth 1 https://github.com/" + linked_code + "\n```"
+            ))
+        assert request.url.host == "api.github.com"
+        if request.url.path == f"/repos/{github}/commits":
+            assert request.url.params["per_page"] == "1"
+            return httpx.Response(
+                200,
+                json=[{"sha": gh_revision}],
+                headers={"Link": '<https://api.github.com/repositories/834369920/commits?per_page=1&page=2>; rel="next"'},
+            )
+        assert request.url.path == f"/repos/{github}/contents/README.md"
+        assert request.url.params["ref"] == gh_revision
+        target = repository + ("-moe" if corroboration == "wrong_variant" else "")
+        body = (
+            "# MiniMind\n### 下载模型\n```bash\ngit clone https://huggingface.co/" + target
+            + "\n```\n" + "Details\n" * 19000
+        ).encode()
+        return httpx.Response(200, json={
+            "type": "file", "encoding": "base64", "size": len(body),
+            "content": base64.b64encode(body).decode(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as transport_client:
+        result = collect_due_release_metrics(client=transport_client, confirm_identities=True)
+        assert result["selected"] == len(by_variant)
+        claims = models.EventDossierClaim.objects.filter(extraction_version="pulse-linked-model-repositories-v1")
+        if corroboration in {"reciprocal", "revised_card", "wrong_count", "missing_count"}:
+            if corroboration == "revised_card":
+                assert claims.count() == 4
+                claims = claims.exclude(scope_key__in=[
+                    f"{anchor.source_archive_id}:model-card", f"{anchor.source_archive_id}:project-readme",
+                ])
+            assert set(claims.values_list("source_locator", "source_excerpt")) == {
+                (f"https://huggingface.co/{repository}/blob/{hf_revision}/README.md", f"https://github.com/{github}"),
+                (f"https://github.com/{github}/blob/{gh_revision}/README.md", f"https://huggingface.co/{repository}"),
+            }
+            assert claims.filter(source_archive_id__isnull=False, reported_brand_id__isnull=True).count() == 2
+            if corroboration in {"wrong_count", "missing_count"}:
+                assert result["applied"] == 0 and len(requests) == 3
+                assert not models.SourceSubjectMapping.objects.exists()
+                assert not models.MetricValue.objects.exists()
+                return
+            assert result["applied"] == 1
+            assert requests[-1] == ("huggingface.co", f"/api/models/{repository}")
+            assert len(requests) == 4
+            requests.clear()
+            collect_due_release_metrics(client=transport_client, confirm_identities=True)
+            assert not requests
+        else:
+            assert len(requests) == (1 if corroboration == "unlinked_code" else 3)
+            assert not claims.exists()
+    assert set(models.BrandAccount.objects.values_list("pk", flat=True)) == brand_accounts_before
+    assert set(models.Company.objects.values_list("pk", flat=True)) == companies_before
+    if corroboration not in {"reciprocal", "revised_card"}:
+        assert not models.SourceSubjectMapping.objects.exists()
+        return
+
+    product = observed.product
+    catalog = models.SourceSubjectMapping.objects.get(purpose="catalog", subject__product=product)
+    assert catalog.publisher_account.normalized_identifier == "jingyaogong"
+    assert models.Product.objects.count() == 1
+    value = models.MetricValue.objects.get(
+        source_metric__metric_key="downloads", observation__mapping__subject__product=product,
+    )
+    assert value.integer_value == 0
+    post.refresh_from_db()
+    assert post.fetched_at <= value.observation.observed_at <= post.fetched_at + timedelta(minutes=15)
+
+    card, = [row for row in release_page()["entries"] if row["name"] == "minimind-3"]
+    assert card["product_key"] == str(product.product_key) and card["brand"] is None and card["companies"] == []
+    sibling_card, = [row for row in release_page()["entries"] if row["name"] == sibling_name]
+    assert sibling_card["product_key"] is None
+    assert card["timeline_date"] is None
+    from monitor import single_brand_chart
+
+    monkeypatch.setattr(single_brand_chart, "_LAST_BUILD_FINISHED", float("-inf"))
+    serving, *_ = request.getfixturevalue("serving_login")
+    with patch.object(connections["default"], "connection", serving):
+        page = client.get("/pulse", secure=True)
+        assert f'release={card["id"]}' in page.content.decode()
+        chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+    assert chart.status_code == 200, chart.content
+    latest, = [reading for reading in chart.json()["latest_observations"] if reading["key"] == "hf:downloads"]
+    assert str(latest["value"]) == "0"
+    assert str(latest["observation_id"]) == str(value.observation_id)
+
+
+@pytest.mark.parametrize("proof", ["official", "wrong_actor", "wrong_status", "unrelated", "unreviewed", "no_status"])
+def test_ordinary_quoted_launch_recovers_only_the_exact_official_status(monkeypatch, settings, tmp_path, proof, client):
+    import httpx
+
+    from core import release_publisher_recovery
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import pulse_control
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+
+    name, status_id = "Qwen-Audio-3.1-Live", "2127335657353969688"
+    status_url = f"https://x.com/Alibaba_Qwen/status/{status_id}"
+    statement = f"Meet {name}, a full-duplex real-time speech model for live conversations and task collaboration."
+    state, runner, transport = setup_cycle(monkeypatch, post_id="2127468832419656065")
+    post = state.post
+    post.text = "Source: · pricing https://t.co/TZrt2xNvG1"
+    post.entities = {"urls": [{"url": "https://t.co/TZrt2xNvG1", "expanded_url": status_url}]}
+    if proof == "no_status":
+        post.text = "Don't wait for the bot to finish talking before you add the order number."
+        post.entities = {}
+    post.author_handle = "kovdeny"
+    post.quoted_author_handle = "Alibaba_Qwen"
+    post.quoted_text = f"🎙️ {statement}"
+    post.is_quote = True
+    post.created_at = timezone.now()
+    post.save()
+    account = models.Account.objects.create(author_id="1753339277386342400", handle="Alibaba_Qwen")
+    if proof != "unreviewed":
+        role, _ = models.Role.objects.get_or_create(key="official")
+        models.BrandAccount.objects.create(brand_id="qwen", account=account, role=role)
+
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name=name, category="model-other")
+    item["assertions"][0].update(
+        claim_kind="announcement", access_channel="api", source_locator="context_0",
+        source_excerpt=statement, assertion_text=statement,
+    )
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-qwen-audio-quote")
+    sources = json.loads(transport.calls[0]["messages"][0]["content"])["sources"]
+    assert any(source["text"] == post.quoted_text and source["author"] == "Alibaba_Qwen" for source in sources)
+    saved, = read_publication_findings(post.pk)
+    assert not saved["finding"].get("issuer_evidence")
+
+    lookups = []
+
+    def original(handle, product, budget, report_id=None, *, status_id=None):
+        lookups.append((handle, product, report_id, status_id))
+        return [{
+            "id": status_id if proof != "wrong_status" else "2345678901234567890",
+            "author_id": account.author_id if proof != "wrong_actor" else "987654321",
+            "author_handle": "Alibaba_Qwen", "author_name": "Qwen", "tweet_url": status_url,
+            "created_at": (post.created_at - timedelta(days=2)).isoformat(),
+            "text": f"🎙️ {statement}" if proof != "unrelated" else "We released Qwen-Audio-3.1-Live-Preview.",
+        }]
+
+    monkeypatch.setattr(release_publisher_recovery, "_metered_publisher_lookup", original)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as provider_client:
+        result = collect_due_release_metrics(client=provider_client, confirm_identities=True)
+    assert result["selected"] == 1
+    expected = [] if proof in {"unreviewed", "no_status"} else [("alibaba_qwen", name, post.pk, status_id)]
+    assert lookups == expected
+    if proof != "official":
+        assert not models.Post.objects.filter(pk=status_id).exists()
+        assert not models.Product.objects.exists()
+        return
+
+    original_post = models.Post.objects.get(pk=status_id)
+    assert original_post.author_id == account.pk
+    assert original_post.text == "🎙️ " + statement
+    product = models.Product.objects.get(display_name=name, brand_id="qwen")
+    from core.pulse_readers import release_page
+
+    first, = [row for row in release_page()["entries"] if row["name"] == name]
+    assert first["product_key"] == str(product.product_key)
+    assert first["timeline_date"] == original_post.created_at.date()
+
+    later = models.Post.objects.create(
+        tweet_id="2127386100008362270", text="Don't wait for the bot to finish talking before you add the order number.",
+        author_handle="han8jrp", is_quote=True, quoted_author_handle="Alibaba_Qwen",
+        quoted_text=post.quoted_text, created_at=timezone.now(), lang="en", lang_detected="en",
+        tweet_url="https://x.com/han8jrp/status/2127386100008362270",
+    )
+    cycle._persist_attribution(later, ["qwen"], [])
+    models.PostBrand.objects.create(post=later, brand_id="qwen")
+    models.PostEnrichmentState.objects.create(post=later, translation_status="succeeded")
+    runner._run_post_fetch([], run_id="ordinary-later-qwen-audio-quote")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as provider_client:
+        collect_due_release_metrics(client=provider_client, confirm_identities=True)
+    card, = [row for row in release_page()["entries"] if row["name"] == name]
+    assert card["id"] == first["id"]
+    assert set(models.EventDossierSource.objects.filter(
+        event_dossier_id=card["id"], post__isnull=False,
+    ).values_list("post_id", flat=True)) == {post.pk, later.pk, original_post.pk}
+    assert set(models.EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=card["id"],
+        reported_product=product, scope_key__startswith="pulse-event-member-v1:",
+    ).values_list("event_dossier_source__post_id", flat=True)) == {post.pk, later.pk}
+    assert models.EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier_id=card["id"],
+        event_dossier_source__post=original_post, effective_at=original_post.created_at,
+        scope_key__startswith="pulse-history-v1:",
+    ).exists()
+    assert lookups == expected
+    assert not models.SourceSubjectMapping.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+    chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+    assert chart.status_code == 200, chart.content
+    assert chart.json()["product"]["release_date"] == original_post.created_at.date().isoformat()
+    assert chart.json()["latest_observations"] == []
+
+
+@pytest.mark.parametrize("proof", [
+    "hosted", "aged", "conflicting_product", "wrong_variant", "wrong_article_link", "future_article", "foreign_article",
+    "unrelated_site", "wrong_link", "wrong_actor", "wrong_text", "ambiguous", "future", "negated",
+])
+def test_belfort_recovery_reuses_the_literal_reported_publisher_name(monkeypatch, settings, tmp_path, proof):
+    import httpx
+
+    from core import classified_product_releases, product_release_github_readme, release_publisher_recovery
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor import pulse_control
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    wakes = []
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: wakes.append(kwargs))
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127467743226073370")
+    post = state.post
+    text = "Belfort has released Bel-0, a first-of-its-kind end-to-end encrypted AI model."
+    if proof == "negated":
+        text = "Belfort has not released Bel-0."
+    quote = (
+        "Four years ago today, ChatGPT launched, and AI started reading everything we type.\n\n"
+        "Today we’re releasing Bel-0, a research preview of the first end-to-end encrypted LLM.\n\n"
+        "Try it in your browser: https://t.co/TovMEpWBZl"
+    )
+    post.text = text
+    post.author_handle = "testingcatalog"
+    post.tweet_url = f"https://x.com/testingcatalog/status/{post.pk}"
+    post.quoted_author_handle = "laurensdp"
+    post.quoted_text = quote
+    post.is_quote = True
+    post.created_at = timezone.now()
+    post.save()
+    if proof == "aged":
+        models.Post.objects.filter(pk=post.pk).update(fetched_at=post.created_at - timedelta(minutes=16))
+
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name="Bel-0")
+    item["assertions"][0].update(claim_kind="release_report", source_excerpt=text, assertion_text=text)
+    # An unsupported self-issuer attachment must not lose the literal reported release.
+    item["issuer_evidence"] = {
+        "relation": "source_author", "observed_name": None,
+        "source_locator": "context_0", "source_excerpt": quote,
+    }
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]))
+
+    monkeypatch.setattr(transport, "messages_create", respond)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-belfort-report")
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == "Bel-0"
+    assert not saved["finding"].get("issuer_evidence")
+
+    evidence = []
+    project = classified_product_releases.replay_saved_publisher
+
+    def capture(finding, report):
+        projected = project(finding, report)
+        evidence.append(projected.get("issuer_evidence"))
+        return projected
+
+    creator = "1776123412341234"
+    status_id = "2127467356314300000"
+    lookups = []
+    payload = {
+        "id": status_id,
+        "author_id": creator,
+        "author_handle": "laurensdp" if proof != "wrong_actor" else "unrelated",
+        "author_name": "Laurens",
+        "text": quote if proof != "wrong_text" else quote.replace("in your browser", "next week"),
+        "created_at": (post.created_at + timedelta(days=1 if proof == "future" else -1)).isoformat(),
+        "tweet_url": f"https://x.com/laurensdp/status/{status_id}",
+    }
+
+    def lookup(handle, offering, budget, report_id=None):
+        lookups.append((handle, offering, report_id))
+        if proof == "ambiguous":
+            return [payload, {**payload, "id": "2127467356314300001"}]
+        return [payload]
+
+    article_cases = {"hosted", "aged", "conflicting_product", "wrong_variant", "wrong_article_link", "future_article", "foreign_article"}
+    homepage = "https://belfortlabs.example/"
+    preview = "https://bel.belfortlabs.example"
+    index = homepage + "blog"
+    article = index + "/bel-0"
+    published_day = (post.created_at - timedelta(days=1)).date()
+    fetched = []
+
+    def public_page(url, *, max_bytes, deadline, max_requests):
+        fetched.append((url, max_requests))
+        if url == "https://t.co/TovMEpWBZl":
+            return b"<title>Bel-0</title>", "https://bel.belfortlabs.example/", "text/html"
+        if url == index:
+            return b'<a href="/blog/bel-0">Bel-0</a>', url, "text/html"
+        if url == article:
+            day = published_day if proof != "future_article" else post.created_at.date() + timedelta(days=1)
+            offering = "Bel-0 Preview" if proof == "wrong_variant" else "Bel-0"
+            link = preview + "/other" if proof == "wrong_article_link" else preview
+            final = "https://foreign.example/blog/bel-0" if proof == "foreign_article" else url
+            body = (
+                f'<p><strong>San Francisco / Leuven, {day:%B %d, %Y}.</strong> '
+                f'Belfort today released {offering}, an encrypted AI preview.</p>'
+                f'<a href="{link}">Try it</a>'
+            )
+            return body.encode(), final, "text/html"
+        assert url == homepage
+        organization = {
+            "@type": "Organization",
+            "@id": url + "#organization",
+            "url": url,
+            "name": "Other" if proof == "unrelated_site" else "Belfort",
+        }
+        path = "/other" if proof == "wrong_link" else ""
+        return (
+            f'<script type="application/ld+json">{json.dumps(organization)}</script>'
+            f'<a href="{preview}{path}">Try Bel-0</a><a href="/blog">Blog</a>'
+        ).encode(), url, "text/html"
+
+    monkeypatch.setattr("core.staff_assets.public_fetch.fetch_before_deadline", public_page)
+    fallback_calls = []
+
+    def inspect_fallback(dossier, offering, budget):
+        if models.Post.objects.filter(pk=status_id).exists():
+            fallback_calls.append(offering)
+        return False
+
+    monkeypatch.setattr(product_release_github_readme, "recover_model_link", inspect_fallback)
+    monkeypatch.setattr(release_publisher_recovery, "_metered_publisher_lookup", lookup)
+    monkeypatch.setattr(classified_product_releases, "replay_saved_publisher", capture)
+    client_class = httpx.Client
+    offline = httpx.MockTransport(lambda _: pytest.fail("unexpected provider call"))
+    task_cases = {"hosted", "aged", "wrong_variant"}
+
+    def advance():
+        if proof in task_cases:
+            return recover_due_product_releases.run()["chart_metrics"]
+        with client_class(transport=offline) as client:
+            return collect_due_release_metrics(client=client, confirm_identities=True)
+
+    def check_wake(expected):
+        assert wakes == ([{"queue": "trend-narratives", "retry": False, "countdown": None}] if expected else [])
+        wakes.clear()
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_class(transport=offline, **kwargs))
+    wakes.clear()
+    if proof == "conflicting_product":
+        unrelated = models.Product.objects.create(display_name="Bel-0")
+    advance()
+    if proof in task_cases:
+        check_wake(proof != "aged")
+    expected = None if proof == "negated" else {
+        "relation": "attributed_party", "observed_name": "Belfort", "source_excerpt": text,
+        "source_locator": post.tweet_url,
+    }
+    assert evidence and all(issuer == expected for issuer in evidence)
+    assert lookups == ([] if proof == "negated" else [("laurensdp", "Bel-0", post.pk)])
+    if proof in article_cases | {"unrelated_site", "wrong_link"}:
+        source = models.Post.objects.get(pk=status_id)
+        assert source.text == quote and source.author.author_id == creator
+        preview_result = advance()
+        if proof in task_cases:
+            check_wake(proof != "aged")
+        assert preview_result["requests"] == 3
+        assert len(lookups) == 1
+        assert fetched == [("https://t.co/TovMEpWBZl", 2), ("https://belfortlabs.example/", 1)]
+        claims = models.EventDossierClaim.objects.filter(extraction_version="pulse-hosted-preview-source-v1")
+        if proof in article_cases:
+            claim = claims.get()
+            assert claim.source_locator == "https://belfortlabs.example/"
+            assert claim.source_excerpt == "https://bel.belfortlabs.example"
+            assert not claim.reported_product_id and not claim.reported_brand_id
+            assert claim.effective_precision == "unknown"
+            article_result = advance()
+            if proof in task_cases:
+                check_wake(proof == "hosted")
+            assert article_result["requests"] == 3
+            assert fetched[2:] == [(homepage, 1), (index, 1), (article, 1)]
+            announcements = models.EventDossierClaim.objects.filter(
+                extraction_version="pulse-hosted-announcement-source-v1"
+            )
+            if proof in {"hosted", "aged", "conflicting_product"}:
+                dated = announcements.get()
+                assert dated.source_locator == article
+                assert dated.effective_date == published_day
+                assert dated.reported_product_id is None
+                assert dated.reported_brand_id is None
+                advance()
+                check_wake(False)
+                assert len(fetched) == 5
+            else:
+                assert not announcements.exists()
+        else:
+            assert not claims.exists()
+        assert fallback_calls == ["Bel-0"]
+    else:
+        assert not models.Post.objects.filter(pk=status_id).exists()
+    assert not models.BrandAccount.objects.exists()
+    assert not models.Company.objects.exists()
+    if proof in {"hosted", "aged"}:
+        from core.release_chart_handoff import resolve_pulse_chart_release
+
+        product = models.Product.objects.get()
+        assert product.display_name == "Bel-0"
+        assert product.brand_id is None and product.publisher_account_id is None and not product.repo_id
+        dossier_id = saved["dossier_id"]
+        chart_release = resolve_pulse_chart_release(dossier_id)
+        assert chart_release.product_key == product.product_key
+        assert chart_release.date == published_day
+        assert models.EventDossierSource.objects.filter(event_dossier_id=dossier_id, post_id=status_id).exists()
+        if proof == "hosted":
+            from core.product_release_pipeline import canonical_dossier
+
+            later = models.Post.objects.create(
+                tweet_id="9000000000000000001", text=text, lang="en", lang_detected="en",
+                author_handle="otherreporter", quoted_author_handle="laurensdp", quoted_text=quote,
+                tweet_url="https://x.com/otherreporter/status/9000000000000000001",
+                is_quote=True, created_at=timezone.now(),
+            )
+            cycle._persist_attribution(later, ["_unattributed"], [], allow_unattributed=True)
+            models.PostEnrichmentState.objects.create(post=later, translation_status="succeeded")
+            runner._run_post_fetch([], run_id="ordinary-belfort-repeat")
+            later_finding, = read_publication_findings(later.pk)
+            assert later_finding["dossier_id"] != dossier_id
+            wakes.clear()
+            advance()
+            check_wake(True)
+            advance()
+            check_wake(True)
+            assert len(lookups) == 1
+            assert models.Product.objects.count() == 1
+            assert str(canonical_dossier(later_finding["dossier_id"]).pk) == dossier_id
+            assert set(models.EventDossierSource.objects.filter(
+                event_dossier_id=dossier_id,
+            ).values_list("post_id", flat=True)) == {post.pk, later.pk, status_id}
+            assert resolve_pulse_chart_release(dossier_id).product_key == product.product_key
+            assert models.Post.objects.get(pk=later.pk).created_at == later.created_at
+            assert len(fetched) == 10
+            advance()
+            check_wake(False)
+            assert len(fetched) == 10
+    elif proof == "conflicting_product":
+        assert list(models.Product.objects.values_list("pk", flat=True)) == [unrelated.pk]
+        from core.release_chart_handoff import resolve_pulse_chart_release
+
+        with pytest.raises(ValueError):
+            resolve_pulse_chart_release(saved["dossier_id"])
+    else:
+        assert not models.Product.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+
+@pytest.mark.parametrize("authority", ["owned", "unconfirmed", "ambiguous", "sibling", "wrong_author", "redirect_sibling"])
+def test_ordinary_ling_publisher_catalog_checks_one_exact_owned_coordinate(monkeypatch, settings, authority, client):
+    import httpx
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.pulse_readers import release_page
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor.tasks import recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127466634453381615")
+    hf, _ = models.DataSource.objects.get_or_create(
+        pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
+    )
+    register_definitions(sources={"hf"})
+    hf.enabled = True
+    hf.metadata["use_policy"] = {use: decision() for use in USES}
+    hf.save(update_fields=["enabled", "metadata"])
+    brand = models.Brand.objects.create(nickname="inclusionai", display_name="InclusionAI")
+    company = models.Company.objects.create(nickname="inclusion_ai")
+    models.BrandCompany.objects.create(brand=brand, company=company)
+    namespace = models.Account.objects.create(data_source_id="hf", external_identifier="inclusionAI")
+    role, _ = models.Role.objects.get_or_create(key="official")
+    models.CompanyAccount.objects.create(
+        company=company, account=namespace, role=role, ownership_confirmed=authority != "unconfirmed",
+    )
+    if authority == "ambiguous":
+        second = models.Account.objects.create(data_source_id="hf", external_identifier="inclusionAI-alt")
+        models.CompanyAccount.objects.create(
+            company=company, account=second, role=role, ownership_confirmed=True,
+        )
+
+    post = state.post
+    post.author = models.Account.objects.create(author_id="123456789", handle="LLMPriceIndex")
+    post.author_handle = post.author.handle
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    excerpt = "Ling 3.2 Air from inclusionAI is out."
+    link = "https://t.co/BSMc47OaIg"
+    post.text = f"🆕 {excerpt}\n\nThe new model is priced at $0.50/M input, $1.00/M output. {link}"
+    post.entities = {"urls": [{"url": link, "expanded_url": post.tweet_url}]}
+    if authority == "sibling":
+        post.text += "\nhttps://huggingface.co/inclusionAI/Ling-3.2-Air-Preview"
+    post.created_at = timezone.now() - timedelta(minutes=2)
+    post.save()
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name="Ling 3.2 Air", category="model-llm")
+    item["assertions"][0].update(claim_kind="release_report", assertion_text=excerpt, source_excerpt=excerpt)
+    item["issuer_evidence"] = {
+        "relation": "attributed_party", "observed_name": "inclusionAI",
+        "source_locator": "post", "source_excerpt": excerpt,
+    }
+    complete = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return complete(**kwargs)
+        result = answers(json.loads(kwargs["messages"][0]["content"]))
+        result["answers"]["release:0:issuer_supported"]["noul"] = 0.9
+        return result
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ling-known-owner-catalog")
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["candidate_repo_id"] is None
+    from monitor.pulse_processing import process_saved_findings
+
+    process_saved_findings()
+    product = models.Product.objects.get()
+    assert product.brand_id == brand.pk and product.repo_id is None
+    repository = "inclusionAI/Ling-3.2-air"
+    requests = []
+
+    def provider(request):
+        if request.url.host != "huggingface.co" or not request.url.path.startswith("/api/models/"):
+            return httpx.Response(404)
+        requests.append(request.url.path)
+        if request.url.path == "/api/models/inclusionAI/Ling-3.2-Air":
+            target = repository + "-Preview" if authority == "redirect_sibling" else repository
+            return httpx.Response(307, headers={"location": f"/api/models/{target}"})
+        assert request.url.path == f"/api/models/{repository}"
+        return httpx.Response(200, json={
+            "id": repository, "author": "Other" if authority == "wrong_author" else "inclusionAI",
+            "downloads": 3411, "_id": "6b03b920ecac90284c84be7c",
+            "createdAt": "2026-11-23T03:55:12.000Z", "private": False, "disabled": False,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as provider_client:
+        result = collect_due_release_metrics(client=provider_client, confirm_identities=True)
+    if authority != "owned":
+        assert len(requests) == {"wrong_author": 2, "redirect_sibling": 1}.get(authority, 0)
+        assert not models.MetricValue.objects.exists()
+        assert not models.SourceSubjectMapping.objects.filter(source_id="hf").exists()
+        return
+    assert result["applied"] == 1, result
+    assert requests == [
+        "/api/models/inclusionAI/Ling-3.2-Air",
+        f"/api/models/{repository}",
+        f"/api/models/{repository}",
+    ]
+    product.refresh_from_db()
+    assert product.repo_id == repository and product.publisher_account_id == namespace.pk
+    reading = models.MetricValue.objects.get(source_metric__metric_key="downloads")
+    assert reading.integer_value == 3411 and reading.observation.mapping.subject.product_id == product.product_key
+    assert post.fetched_at <= reading.observation.observed_at <= post.fetched_at + timedelta(minutes=15)
+    card, = [entry for entry in release_page()["entries"] if entry["name"] == "Ling 3.2 Air"]
+    assert str(card["id"]) == saved["dossier_id"] and card["timeline_date"] is None
+    chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+    assert chart.status_code == 200, chart.content
+    latest, = [value for value in chart.json()["latest_observations"] if value["key"] == "hf:downloads"]
+    assert str(latest["value"]) == "3411" and str(latest["observation_id"]) == str(reading.observation_id)
+
+
+@pytest.mark.parametrize("proof", [
+    "official", "unreviewed", "future", "different_variant", "approval_later", "explicit_denial",
+])
+def test_ordinary_step_5_selector_announcement_resolves_only_its_own_product(
+    monkeypatch, settings, proof, request,
+):
+    import httpx
+    from django.core.cache import cache
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.pulse_readers import release_page
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor.pulse_processing import process_saved_findings
+    from monitor.tasks import recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127465432810402183")
+    brand = models.Brand.objects.create(nickname="stepfun", display_name="StepFun")
+    role, _ = models.Role.objects.get_or_create(key="official")
+    account = models.Account.objects.create(
+        author_id="1888791214864072705", handle="StepFun_ai", display_name="StepFun",
+    )
+    if proof != "unreviewed":
+        models.BrandAccount.objects.create(brand=brand, account=account, role=role)
+    preview = models.Product.objects.create(brand=brand, display_name="Step 5 Preview")
+    previous = models.Product.objects.create(brand=brand, display_name="HungerG")
+    post = state.post
+    post.author = account
+    post.native_author_id = account.author_id
+    post.author_handle = account.handle
+    post.tweet_url = f"https://x.com/{account.handle}/status/{post.pk}"
+    post.created_at = timezone.now() - timedelta(minutes=2)
+    post.is_quote = True
+    post.quoted_text = "Step 5 from @StepFun_ai launches first in Qoder, live today."
+    availability = "will be live soon" if proof == "future" else "is now live"
+    selector = "Step 5 Preview" if proof == "different_variant" else "Step 5"
+    launch = f"Our latest flagship for agentic work {availability} across Qoder. Pick {selector} in the model selector."
+    earlier = "If you tried HungerG in Qoder, you got an early look at Step 5."
+    post.text = f"{earlier}\n\n{launch}"
+    post.save()
+
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name="Step 5", category="model-llm")
+    item["assertions"][0].update(claim_kind="release_report", assertion_text=launch, source_excerpt=launch)
+    item["issuer_evidence"] = {
+        "relation": "source_author", "observed_name": "StepFun_ai",
+        "source_locator": "context_0", "source_excerpt": post.quoted_text,
+    }
+    complete = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return complete(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]))
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="ordinary-step5-selector")
+    saved, = read_publication_findings(post.pk)
+    assert not saved["finding"].get("issuer_evidence")
+    from core.classified_product_releases import replay_saved_publisher
+
+    post.refresh_from_db()
+    owner_evidence = replay_saved_publisher(saved["finding"], post).get("issuer_evidence")
+    resolved = proof in {"official", "approval_later", "explicit_denial"}
+    if resolved:
+        assert owner_evidence and owner_evidence["relation"] == "source_author", (post.native_author_id, saved["finding"])
+    outcome = process_saved_findings()
+    card, = [entry for entry in release_page()["entries"] if entry["name"] == "Step 5"]
+    if not resolved:
+        assert card["product_key"] is None
+        assert not models.Product.objects.filter(display_name="Step 5").exists()
+        return
+
+    assert card["product_key"] is not None, (outcome, owner_evidence, saved["finding"])
+    product = models.Product.objects.get(display_name="Step 5")
+    assert product.brand_id == brand.pk
+    assert product.pk not in {preview.pk, previous.pk}
+    assert card["product_key"] == str(product.product_key)
+    source, _ = models.DataSource.objects.get_or_create(
+        pk="opencode", defaults={"name": "OpenCode", "source_type": "model_adoption"},
+    )
+    register_definitions(sources={"opencode"})
+    source.enabled = True
+    source.metadata["use_policy"] = (
+        {use: decision() for use in USES} if proof == "official"
+        else {"collection": decision("prohibited")} if proof == "explicit_denial" else {}
+    )
+    source.save(update_fields=["enabled", "metadata"])
+    origin = "https://opencode.ai/data"
+    native_id = "stepfun/step-5"
+    steps = []
+    cache.clear()
+
+    def provider(request):
+        if request.url.host != "opencode.ai":
+            return httpx.Response(404)
+        path = request.url.path
+        steps.append(path)
+        if path == "/data/llms.txt":
+            return httpx.Response(200, text=f"## Labs\n- [StepFun]({origin}/stepfun.md): 2 models\n")
+        if path == "/data/stepfun.json":
+            return httpx.Response(200, json={
+                "page": origin + "/stepfun", "lab": {"id": "stepfun", "name": "StepFun"},
+                "models": [
+                    {"id": native_id, "name": "Step 5", "page": f"{origin}/{native_id}"},
+                    {"id": native_id + "-preview", "name": "Step 5 Preview", "page": f"{origin}/{native_id}-preview"},
+                ],
+            })
+        assert path == f"/data/{native_id}.json"
+        now = timezone.now()
+        return httpx.Response(200, json={
+            "page": f"{origin}/{native_id}", "updatedAt": now.isoformat(),
+            "model": {"id": native_id, "name": "Step 5", "lab": "stepfun", "labName": "StepFun"},
+            "usage": {"daily": [{"date": now.date().isoformat(), "tokens": 805000000000}]},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as provider_client:
+        if proof != "official":
+            result = collect_due_release_metrics(client=provider_client, confirm_identities=True)
+            metrics = models.SourceSubjectMapping.objects.filter(
+                source_id="opencode", subject__product=product, purpose="metric",
+            )
+            original_contract = metrics.get().contract
+            original_policy = original_contract.source_configuration["opencode"]["use_policy"]
+            assert not result["applied"] and not models.MetricValue.objects.exists()
+            assert steps == ["/data/llms.txt", "/data/stepfun.json", f"/data/{native_id}.json"]
+            steps.clear()
+            source.metadata["use_policy"] = {use: decision() for use in USES}
+            source.save(update_fields=["metadata"])
+        result = collect_due_release_metrics(client=provider_client, confirm_identities=True)
+    if proof != "official":
+        original_contract.refresh_from_db()
+        assert original_contract.source_configuration["opencode"]["use_policy"] == original_policy
+    if proof == "explicit_denial":
+        assert not result["applied"] and not steps and metrics.count() == 1
+        assert not models.MetricValue.objects.exists()
+        return
+    assert result["applied"] == 1, result
+    expected = [f"/data/{native_id}.json"]
+    if proof == "official":
+        expected = ["/data/llms.txt", "/data/stepfun.json", f"/data/{native_id}.json", *expected]
+    else:
+        assert metrics.count() == 2
+    assert steps == expected
+    reading = models.MetricValue.objects.get(
+        observation__mapping__source_id="opencode", source_metric__metric_key="tokens",
+    )
+    assert reading.observation.mapping.subject.product_id == product.product_key
+    assert reading.integer_value == 805000000000
+    assert post.fetched_at <= reading.observation.observed_at <= post.fetched_at + timedelta(minutes=15)
+    if proof == "approval_later":
+        from unittest.mock import patch
+
+        from django.db import connections
+        from django.test import Client
+
+        serving, *_ = request.getfixturevalue("serving_login")
+        with patch.object(connections["default"], "connection", serving):
+            response = Client().get("/general/chart/", {"release": card["id"]}, secure=True)
+        assert response.status_code == 200, response.content
+        latest, = [value for value in response.json()["latest_observations"] if value["key"] == "opencode:tokens"]
+        assert str(latest["observation_id"]) == str(reading.observation_id)
+    from urllib.parse import urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    settings.SECURE_SSL_REDIRECT = False
+    server = request.getfixturevalue("live_server")
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch(headless=True)
+        for ui_locale, browser_locale, period_label in (
+            ("en", "en-US", "Data through"),
+            ("zh-cn", "zh-CN", "数据截至"),
+            ("ja", "ja-JP", "集計時点"),
+        ):
+            page = browser.new_page(viewport={"width": 1280, "height": 900}, locale=browser_locale)
+            page.route("**/*", lambda route: route.continue_() if (
+                urlsplit(route.request.url).netloc == urlsplit(server.url).netloc
+            ) else route.abort())
+            page.goto(f"{server.url}/pulse?locale={ui_locale}")
+            tile = page.locator(".release-card").filter(has=page.get_by_role("heading", name="Step 5", exact=True))
+            with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as captured:
+                tile.locator('a[href*="release="]').click()
+            assert captured.value.status == 200, captured.value.text()
+            chart = captured.value.json()
+            latest, = [value for value in chart["latest_observations"] if value["key"] == "opencode:tokens"]
+            assert str(latest["observation_id"]) == str(reading.observation_id)
+            assert latest["source_period_end"] == reading.window_end_at.isoformat()
+            assert latest["period_status"] == "partial"
+            assert not any(
+                point["raw"] is not None
+                for line in chart["lines"] if line["key"] == "opencode:tokens"
+                for point in line["points"]
+            )
+            shown = page.locator("#ce-latest-values li").get_by_text("805,000,000,000", exact=False)
+            expect(shown).to_be_visible()
+            expect(shown).to_contain_text(period_label)
+            page.close()
+        browser.close()
+
+
+@pytest.mark.parametrize("update_first", [False, True])
+def test_step_5_selector_launch_dossier_wins_in_either_intake_order(
+    monkeypatch, settings, tmp_path, update_first,
+):
+    from core.pulse_readers import release_sources
+    from core.release_chart_handoff import resolve_pulse_chart_release
+    from monitor import pulse_control
+    from monitor.pulse_processing import process_saved_findings
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = False
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    original_id, update_id = "2127465432810402183", "9000000000000000002"
+    first_id, second_id = (update_id, original_id) if update_first else (original_id, update_id)
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id=first_id)
+    brand = models.Brand.objects.create(nickname="stepfun", display_name="StepFun")
+    official = models.Account.objects.create(
+        author_id="1888791214864072705", handle="StepFun_ai", display_name="StepFun",
+    )
+    role, _ = models.Role.objects.get_or_create(key="official")
+    models.BrandAccount.objects.create(brand=brand, account=official, role=role)
+    # Starting catalog state only. The normal resolver must independently join
+    # each report and the test supplies neither a Post/Product edge nor a dossier.
+    product = models.Product.objects.create(
+        brand=brand, display_name="Step 5", product_type=models.ProductType.objects.get(code="model-llm"),
+    )
+    news = models.Account.objects.create(author_id="123456789", handle="independentreporter")
+    now = timezone.now()
+    update_day = (now - timedelta(days=1)).date()
+    update_text = f"Step 5 from StepFun is now available on the Qoder CLI as of {update_day}."
+    launch = "Our latest flagship for agentic work is now live across Qoder. Pick Step 5 in the model selector."
+    lead = "If you tried HungerG in Qoder, you got an early look at Step 5."
+    original_response = transport.messages_create
+    novelty = None
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return original_response(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]), choices={"release:0:novelty": novelty})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+
+    def publish(post):
+        nonlocal novelty
+        update = post.pk == update_id
+        novelty = "availability_update" if update else "new_release"
+        post.author = news if update else official
+        post.native_author_id = post.author.author_id
+        post.author_handle = post.author.handle
+        post.created_at = now - timedelta(days=1 if update else 2)
+        post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+        post.text = update_text if update else f"{lead}\n\n{launch}"
+        post.save()
+        transport.document = extraction()
+        transport.document["entities"] = []
+        finding, = transport.document["release_findings"]["findings"]
+        finding.update(observed_name="Step 5", category="model-llm")
+        excerpt = update_text if update else launch
+        finding["assertions"][0].update(
+            claim_kind="availability" if update else "release_report",
+            assertion_text=excerpt, source_excerpt=excerpt, access_channel="api" if update else None,
+            effective={"precision": "day" if update else "unknown",
+                       "value": update_day.isoformat() if update else None, "timezone": None},
+        )
+        runner._run_post_fetch([], run_id=f"step5-selector-order-{post.pk}")
+        saved, = read_publication_findings(post.pk)
+        assert saved["finding"]["novelty"] == novelty
+        result = process_saved_findings()
+        assert result["failed"] == 0
+        return saved
+
+    first = publish(state.post)
+    second_post = models.Post.objects.create(tweet_id=second_id, lang="en", lang_detected="en")
+    cycle._persist_attribution(second_post, ["_unattributed"], [], allow_unattributed=True)
+    models.PostEnrichmentState.objects.create(post=second_post, translation_status="succeeded")
+    second = publish(second_post)
+    original, update = (second, first) if update_first else (first, second)
+    from core.product_release_pipeline import canonical_dossier
+
+    assert original["dossier_id"] != update["dossier_id"]
+    assert str(canonical_dossier(update["dossier_id"]).pk) == original["dossier_id"]
+    assert models.Product.objects.count() == 1
+    chart = resolve_pulse_chart_release(update["dossier_id"])
+    assert chart.product_key == product.product_key and chart.date is None
+    assert chart.update_date == update_day
+    assert {row["post_id"] for row in release_sources(original["dossier_id"])["entries"]} == {original_id, update_id}
+    saved_update, = read_publication_findings(update_id)
+    assert saved_update["finding"]["assertions"][0]["effective_date"] == update_day.isoformat()
+
+
+@pytest.mark.parametrize("proof", ["literal", "unknown", "ambiguous", "negative", "future", "variant", "quoted"])
+def test_ordinary_dated_chinese_report_reuses_only_the_named_existing_brand(
+    client, monkeypatch, settings, proof,
+):
+    from core.pulse_readers import release_page
+    from monitor.pulse_processing import process_saved_findings
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = False
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127425691864232396")
+    post = state.post
+    post.author_handle = "MUMUAI66"
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    post.created_at = datetime(2026, 11, 30, 15, 33, 5, tzinfo=timezone.get_fixed_timezone(0))
+    name = "Hy3D 3.6"
+    excerpt = "混元 11 月 27 日刚发布的 Hy3D 3.6，每天还能白嫖 5 次 3D 生成。"
+    if proof == "unknown":
+        excerpt = excerpt.replace("混元", "未录厂商")
+    if proof == "negative":
+        excerpt = excerpt.replace("刚发布", "尚未发布")
+    if proof == "future":
+        excerpt = excerpt.replace("11 月 27 日刚发布", "12 月 12 日即将发布")
+    if proof == "variant":
+        excerpt = excerpt.replace(name, name + " Preview")
+    if proof == "quoted":
+        post.is_quote = True
+        post.quoted_author_handle = "another_account"
+        post.quoted_text = excerpt
+        post.text = "腾讯云 TokenHub 现有多项体验权益。"
+    else:
+        post.text = "语言模型、视频、3D 生成全覆盖；" + excerpt
+    post.save()
+    brand = models.Brand.objects.create(nickname="hunyuan", display_name="Hunyuan", display_name_zh_cn="混元")
+    if proof == "ambiguous":
+        models.Brand.objects.create(nickname="duplicate-label", display_name_zh_cn="混元")
+
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name=name, version="3.6", category="model-other")
+    item["assertions"][0].update(
+        claim_kind="release_report", assertion_text=excerpt, source_excerpt=excerpt,
+        source_locator="context_0" if proof == "quoted" else "post", access_channel="api",
+    )
+    if proof == "literal":
+        item["assertions"][0]["effective"] = {"precision": "day", "value": "2026-11-27", "timezone": None}
+    complete = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return complete(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]), choices={"release:0:category": "model-other"})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="hy3d-dated-report")
+    saved, = read_publication_findings(post.pk)
+    assert not saved["finding"].get("issuer_evidence")
+    process_saved_findings()
+    card, = [entry for entry in release_page()["entries"] if entry["name"] == name]
+    if proof == "literal":
+        product = models.Product.objects.get(display_name=name)
+        assert product.brand_id == brand.pk
+        assert card["product_key"] == str(product.product_key)
+        assert any(day["value"] == "2026-11-27" for day in card["release_dates"])
+        from monitor import single_brand_chart
+
+        monkeypatch.setattr(single_brand_chart, "_LAST_BUILD_FINISHED", float("-inf"))
+        chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+        assert chart.status_code == 200, chart.content
+        assert chart.json()["product"]["release_date"] == "2026-11-27"
+        assert chart.json()["latest_observations"] == []
+    else:
+        assert card["product_key"] is None
+        assert not models.Product.objects.exists()
+    assert not models.BrandAccount.objects.exists()
+    assert not models.SourceSubjectMapping.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+
+@pytest.mark.parametrize("proof", [
+    "exact", "wrong_actor", "wrong_quote", "future", "foreign_redirect", "ambiguous",
+    "wrong_variant", "unreviewed", "direct_launch",
+])
+def test_ordinary_release_recovery_retains_the_native_status_inside_seed_audio_quote(
+    monkeypatch, settings, proof,
+):
+    import httpx
+
+    from core.pulse_readers import release_page
+    from core.release_chart_collection import collect_due_release_metrics
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: None)
+    state, runner, transport = setup_cycle(monkeypatch, sentinel=True, post_id="2127467596400541922")
+    post = state.post
+    post.author_handle = "AiwithNomi"
+    post.tweet_url = f"https://x.com/{post.author_handle}/status/{post.pk}"
+    own_video = "https://t.co/QJQeHRFn07"
+    post.text = f"Seed Audio can dub the locked cut in 30+ languages. {own_video}"
+    post.entities = {"urls": [{"url": own_video, "expanded_url": post.tweet_url + "/video/1"}]}
+    post.is_quote = True
+    post.quoted_author_handle = "BytePlusGlobal"
+    post.created_at = timezone.now() - timedelta(minutes=2)
+    name = "Seed Audio 1.5"
+    title = (
+        f"Introducing {name}, our new audio model"
+        if proof == "direct_launch" else f"Introducing video reference generation with {name}"
+    )
+    quote_link = "https://t.co/LuVsOqfJFH"
+    quote_title = title + " Preview" if proof == "wrong_variant" else title
+    quote = (
+        f"{quote_title}\n\nGive it video and audio references to create dialogue, sound effects, "
+        f"and music that match your visuals.\nSound is no longer a post-edit patch — "
+        f"it's part of the creation workflow. {quote_link}"
+    )
+    if proof == "ambiguous":
+        quote += " https://t.co/Other"
+    post.quoted_text = quote
+    post.save()
+
+    account = models.Account.objects.create(
+        author_id="1943470572450762752", handle="BytePlusGlobal", display_name="BytePlus",
+    )
+    role, _ = models.Role.objects.get_or_create(key="official")
+    for nickname in ("seed", "doubao"):
+        brand = models.Brand.objects.create(nickname=nickname, display_name=nickname.title())
+        if proof != "unreviewed":
+            models.BrandAccount.objects.create(brand=brand, account=account, role=role)
+
+    transport.document["entities"] = []
+    item, = transport.document["release_findings"]["findings"]
+    item.update(observed_name=name, version="1.5", category="model-other")
+    item["assertions"][0].update(
+        claim_kind="release_signal",
+        assertion_text=title if proof == "direct_launch" else f"{name} has video reference generation.",
+        source_excerpt=title, source_locator="context_0", access_channel=None,
+    )
+    complete = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek"):
+            return complete(**kwargs)
+        return answers(json.loads(kwargs["messages"][0]["content"]), choices={"release:0:category": "model-other"})
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id="seed-audio-quoted-feature")
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["category"] == "model-other"
+    assert saved["finding"]["assertions"][0]["source_locator"] is None
+    if proof == "direct_launch":
+        assert saved["finding"]["novelty"] == "new_release"
+        return
+    if proof == "exact":
+        assert saved["finding"]["novelty"] == "availability_update"
+
+    status = "2127297773590712359"
+    redirects, native = [], []
+
+    def provider(request):
+        redirects.append(str(request.url))
+        assert str(request.url) == quote_link
+        target = (
+            "https://outside.example/BytePlusGlobal/status/" if proof == "foreign_redirect"
+            else "https://twitter.com/BytePlusGlobal/status/"
+        )
+        return httpx.Response(301, headers={"location": target + status + "/video/1"})
+
+    def native_status(handle, offering, budget, report_id, *, status_id):
+        native.append((handle, offering, report_id, status_id))
+        budget.remaining -= 1
+        return [{
+            "id": status, "author_handle": "BytePlusGlobal",
+            "author_id": account.author_id if proof != "wrong_actor" else "123456789",
+            "text": quote if proof != "wrong_quote" else quote.replace("your visuals", "someone else's work"),
+            "created_at": (post.created_at + timedelta(days=1 if proof == "future" else -1)).isoformat(),
+        }]
+
+    monkeypatch.setattr("core.release_publisher_recovery._metered_publisher_lookup", native_status)
+    with httpx.Client(transport=httpx.MockTransport(provider)) as client:
+        result = collect_due_release_metrics(client=client, confirm_identities=True)
+        evidence = models.EventDossierClaim.objects.filter(extraction_version="pulse-quoted-status-source-v1")
+        if proof == "exact":
+            claim = evidence.get()
+            original = models.Post.objects.get(pk=status)
+            assert original.author_id == account.pk and original.text == quote
+            assert claim.source_locator == f"https://x.com/byteplusglobal/status/{status}"
+            assert claim.source_excerpt == title and claim.effective_precision == "unknown"
+            assert claim.reported_brand_id is None and claim.reported_product_id is None
+            assert result["fresh_publisher_progress"]
+            replay = collect_due_release_metrics(client=client, confirm_identities=True)
+            assert not replay.get("fresh_publisher_progress")
+            assert evidence.count() == 1
+        else:
+            assert not evidence.exists()
+            assert not models.Post.objects.filter(pk=status).exists()
+            assert not result.get("fresh_publisher_progress")
+
+    assert redirects == ([] if proof in {"ambiguous", "wrong_variant", "unreviewed"} else [quote_link])
+    assert native == (
+        [("byteplusglobal", name, post.pk, status)]
+        if proof in {"exact", "wrong_actor", "wrong_quote", "future"} else []
+    )
+    card, = [entry for entry in release_page()["entries"] if entry["name"] == name]
+    assert card["product_key"] is None and card["timeline_date"] is None
+    if proof == "exact":
+        assert card["novelty"] == "availability_update"
+    assert not models.Product.objects.exists()
+    assert not models.MetricValue.objects.exists()
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "nothing", "publisher_label", "repo_link", "capture", "native_owner",
+        "counter", "zero_counter", "launch_date", "provider_policy",
+        "model_category", "release_finding", "retry_timeout", "unauthorized", "rate_limited",
+        "closed_model", "owner_recovered", "owner_conflict", "counter_recovered", "counter_invalid",
+        "policy_recovered", "repo_recovered", "repo_recovered_late",
+    ],
+)
+def test_ming_release_keeps_independent_prerequisites_separate(
+    monkeypatch, settings, tmp_path, client, missing, request,
+):
+    """Exercise the worker and reader with offline provider responses."""
+    from unittest.mock import patch
+
+    import httpx
+    from django.core.cache.backends.locmem import LocMemCache
+    from django.db import connections
+
+    from core.benchmark_attribution import USES
+    from core.benchmark_metric_identity import register_definitions
+    from core.pulse_readers import release_page
+    from monitor import pulse_control, single_brand_chart
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+    from tests.test_benchmark_use_policy import decision
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="test")
+    monkeypatch.setattr(acquire_product_release, "apply_async", lambda **kwargs: None)
+    scheduled = []
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **kwargs: scheduled.append(kwargs))
+    register_definitions(sources={"hf"})
+    hf = models.DataSource.objects.get(pk="hf")
+    hf.enabled = True
+    hf.metadata["use_policy"] = {} if missing in {"provider_policy", "policy_recovered"} else {use: decision() for use in USES}
+    hf.save(update_fields=["enabled", "metadata"])
+
+    repo = "inclusionAI/Ming-Image-0.2-Design"
+    product_name = repo.split("/")[1]
+    statement = (f"Ant Group liberó {product_name}, un modelo abierto (MIT) para generar pósters."
+                 if missing != "publisher_label" else f"Ya está disponible {product_name}.")
+    if missing == "closed_model":
+        statement = f"{product_name} is a closed-source model."
+    if missing != "launch_date":
+        statement += " El lanzamiento fue el 22 de noviembre de 2026."
+    fixture_state, runner, transport = setup_cycle(monkeypatch, sentinel=True)
+    fixture_state.post.delete()
+    post_id = "2127385288611946560"
+    item = {
+        "id": post_id,
+        "author_handle": "joacoperezcoria",
+        "author_id": "123456789",
+        "tweet_url": f"https://x.com/joacoperezcoria/status/{post_id}",
+        "created_at": timezone.now().isoformat(),
+        "text": statement,
+        "brand_ids": ["_unattributed"],
+        "_discovery_lane": "models",
+        "lang": "es",
+    }
+    if missing == "launch_date":
+        # Preserve the archived report, including its expanded short link.
+        item["text"] = (
+            "Ant Group liberó Ming-Image-0.2-Design, un modelo abierto (MIT) para generar "
+            "pósters y pantallas de apps con texto legible.\n\n"
+            "Lo malo: lo probaron con una placa de 80 GB. Mi GTX 1660 Ti mira desde lejos 😅\n\n"
+            "Ustedes con qué generan imágenes?\n\nhttps://t.co/s3UhmQEeZR"
+        )
+        statement = item["text"].split("\n", 1)[0]
+        item["entities"] = {"urls": [{
+            "url": "https://t.co/s3UhmQEeZR", "expanded_url": f"https://huggingface.co/{repo}",
+        }]}
+    elif missing not in {"repo_link", "repo_recovered", "repo_recovered_late"}:
+        item["text"] += f" https://huggingface.co/{repo}"
+    assert runner._persist_items([item])[0] == 1
+    first_commit = datetime.fromisoformat(item["_db_committed_at"])
+    post = models.Post.objects.get(pk=post_id)
+    transport.document["entities"] = []
+    findings = transport.document["release_findings"]["findings"]
+    finding = findings[0]
+    finding.update(observed_name=product_name, category="model-other")
+    finding["assertions"][0].update(
+        claim_kind="release_report", assertion_text=statement,
+        source_excerpt=post.text.split("\n", 1)[0],
+    )
+    if missing != "launch_date":
+        finding["assertions"][0].update(
+            claim_kind="source_stated_release",
+            effective={"precision": "day", "value": "2026-11-22", "timezone": None},
+        )
+    if missing not in {"publisher_label", "closed_model"}:
+        finding["issuer_evidence"] = {
+            "relation": "attributed_party", "source_locator": "post",
+            "source_excerpt": statement, "observed_name": "Ant Group",
+        }
+    if missing == "release_finding":
+        findings.clear()
+
+    original = transport.messages_create
+
+    def classify(**kwargs):
+        if kwargs["model"].startswith("deepseek") or not findings:
+            return original(**kwargs)
+        response = answers(
+            json.loads(kwargs["messages"][0]["content"]),
+            choices={"release:0:category": "other" if missing == "model_category" else "model-other"},
+        )
+        if "issuer_evidence" in finding:
+            response["answers"]["release:0:issuer_supported"]["noul"] = 0.9
+        return response
+
+    monkeypatch.setattr(transport, "messages_create", classify)
+    runner.cycle_kind = "enrichment"
+    runner._run_post_fetch([], run_id=f"ming-fixture-{missing}")
+    if missing in {"repo_link", "closed_model"}:
+        row, = read_publication_findings(post_id)
+        assert row["finding"]["candidate_repo_id"] is None
+        assert row["finding"]["repository_stop_reason"] == (
+            "no_exact_hf_model_link_in_post" if missing == "repo_link" else "repository_search_ineligible"
+        )
+    assert not models.Account.objects.filter(data_source_id="hf").exists()
+    assert not models.Product.objects.exists()
+    assert not models.MetricValue.objects.exists()
+    requests = []
+    fail_fetch = True
+    omit_counter = True
+    real_client = httpx.Client
+
+    def provider(http_request):
+        if http_request.url.path != f"/api/models/{repo}":
+            return httpx.Response(404)
+        requests.append(http_request.url.path)
+        if missing == "capture":
+            return httpx.Response(404)
+        if missing == "unauthorized":
+            return httpx.Response(401)
+        if missing == "rate_limited":
+            return httpx.Response(429, headers={"Retry-After": "1200"})
+        if missing == "retry_timeout" and fail_fetch:
+            raise httpx.ReadTimeout("fixture exact lookup timeout", request=http_request)
+        payload = {
+            "id": repo, "author": "inclusionAI", "createdAt": "2026-11-22T00:00:00.000Z",
+            "private": False, "disabled": False, "_id": "69c249b42762128935c433b6",
+            "sha": "3538f4c311cf8f5256d631ddb7f47793f741aa2e",
+            "pipeline_tag": "text-to-image",
+        }
+        expanded = "author" in http_request.url.params.get_list("expand")
+        if missing == "native_owner" or (missing == "owner_recovered" and not expanded):
+            payload.pop("author")
+        if missing == "owner_conflict":
+            payload["author"] = "unrelated"
+        counters_only = set(http_request.url.params.get_list("expand")) == {
+            "downloads", "downloadsAllTime", "likes",
+        }
+        if missing == "counter_invalid":
+            payload["downloads"] = "invalid"
+        elif missing != "counter" and (missing != "counter_recovered" or not (counters_only and omit_counter)):
+            payload["downloads"] = 0 if missing == "zero_counter" else 1300
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    scheduled.clear()
+    result = recover_due_product_releases()
+    if missing in {"retry_timeout", "unauthorized", "rate_limited", "capture"}:
+        job = models.CollectionJob.objects.get(targets__target_role="exact_model")
+        retry = next(row for row in result["jobs"] if row["job_id"] == str(job.pk))
+        if missing == "retry_timeout":
+            assert job.next_retry_at < post.fetched_at + timedelta(minutes=15)
+            assert retry["fresh_acquisition_retry_at"] == job.next_retry_at.isoformat()
+            assert any(item.get("countdown", 0) > 0 for item in scheduled)
+            assert not models.MetricValue.objects.exists()
+            fail_fetch = False
+            retry_at = job.next_retry_at + timedelta(seconds=1)
+            monkeypatch.setattr(timezone, "now", lambda: retry_at)
+            recover_due_product_releases()
+        else:
+            assert "fresh_acquisition_retry_at" not in retry
+            assert job.next_retry_at > post.fetched_at + timedelta(minutes=15)
+    if missing in {"repo_recovered", "repo_recovered_late"}:
+        if missing == "repo_recovered_late":
+            from scripts.benchmark_download_collector import sources
+
+            later_time = first_commit + timedelta(minutes=15, seconds=1)
+
+            class CaptureClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return later_time.astimezone(tz) if tz else later_time.replace(tzinfo=None)
+
+            monkeypatch.setattr(timezone, "now", lambda: later_time)
+            monkeypatch.setattr(sources, "datetime", CaptureClock)
+        assert not requests and not models.MetricValue.objects.exists()
+        assert [entry["name"] for entry in release_page()["entries"]] == [product_name]
+        later_id = "2127385288611946561"
+        later = {
+            key: value for key, value in item.items()
+            if not key.startswith("_db_") and not key.startswith("_persisted_")
+        }
+        later.update(id=later_id, in_reply_to_id=post_id, created_at=timezone.now().isoformat(),
+                     text=f"{statement} https://huggingface.co/{repo}",
+                     tweet_url=f"https://x.com/joacoperezcoria/status/{later_id}")
+        assert runner._persist_items([later])[0] == 1
+        original_fetched_at = post.fetched_at
+        assert runner._persist_items([dict(item)])[1] == 1
+        post.refresh_from_db()
+        assert post.fetched_at == original_fetched_at
+        runner._run_post_fetch([], run_id="ming-fixture-repository-later")
+        recover_due_product_releases()
+        recover_due_product_releases()
+    if missing == "owner_recovered":
+        recover_due_product_releases()
+        owner = models.EventDossierClaim.objects.get(extraction_version="pulse-hf-repository-owner-v1")
+        expanded_receipt = models.CollectionObservation.objects.get(projection_kind="hf-release-expanded-v1")
+        assert owner.source_archive_id == expanded_receipt.inputs.get().input_request.archive_id
+    if missing in {"counter", "counter_recovered", "counter_invalid"}:
+        error = "hf_downloads_invalid" if missing == "counter_invalid" else "hf_downloads_missing"
+        assert models.CollectionObservation.objects.filter(error_code=error).exists()
+        if missing == "counter_recovered":
+            retry_at = result["chart_metrics"].get("fresh_retry_at")
+            assert retry_at and not models.MetricValue.objects.exists()
+            omit_counter = False
+            after_retry = datetime.fromisoformat(retry_at) + timedelta(seconds=1)
+            monkeypatch.setattr(timezone, "now", lambda: after_retry)
+            recover_due_product_releases()
+    if missing == "policy_recovered":
+        assert not models.MetricValue.objects.exists()
+        recover_due_product_releases()
+        assert models.CollectionScopeRun.objects.filter(
+            scope_kind="release_metric_followup", error_code="source_use_policy_missing",
+        ).exists()
+        hf.metadata["use_policy"] = {use: decision() for use in USES}
+        hf.save(update_fields=["metadata"])
+        recover_due_product_releases()
+    cards = [row for row in release_page()["entries"] if row["name"] == product_name]
+    assert bool(cards) == (missing != "release_finding")
+    if missing in {"repo_link", "model_category", "release_finding", "closed_model"}:
+        assert not requests
+    if missing not in {
+        "nothing", "launch_date", "publisher_label", "zero_counter", "retry_timeout",
+        "owner_recovered", "counter_recovered", "policy_recovered", "repo_recovered", "repo_recovered_late",
+    }:
+        assert not models.MetricValue.objects.exists()
+        return
+
+    card, = cards
+    if missing in {"repo_recovered", "repo_recovered_late"}:
+        assert set(models.EventDossierSource.objects.filter(event_dossier_id=card["id"])
+                   .exclude(post=None).values_list("post_id", flat=True)) == {post_id, later_id}
+    monkeypatch.setattr(single_brand_chart, "cache", LocMemCache(f"ming-matrix-{missing}", {}))
+    monkeypatch.setattr(single_brand_chart, "_LAST_BUILD_FINISHED", float("-inf"))
+    serving, *_ = request.getfixturevalue("serving_login")
+    with patch.object(connections["default"], "connection", serving):
+        page = client.get("/pulse", secure=True)
+        assert f'release={card["id"]}' in page.content.decode()
+        chart = client.get("/general/chart/", {"release": card["id"]}, secure=True)
+    assert chart.status_code == 200, chart.content
+    reading, = [row for row in chart.json()["latest_observations"] if row["key"] == "hf:downloads"]
+    value = models.MetricValue.objects.get(pk=reading["value_id"])
+    assert card["product_key"] == str(value.observation.mapping.subject.product_id)
+    assert str(reading["value"]) == ("0" if missing == "zero_counter" else "1300")
+    if missing == "repo_recovered_late":
+        assert value.observation.observed_at > first_commit + timedelta(minutes=15)
+    else:
+        assert first_commit <= value.observation.observed_at <= first_commit + timedelta(minutes=15)
+    assert card["brand"] is None and card["companies"] == []
+    if missing == "launch_date":
+        assert card["timeline_date"] is None

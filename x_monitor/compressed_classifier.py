@@ -30,6 +30,7 @@ from core.product_release_findings import (
     FindingLimits,
     MODEL_CATEGORIES,
     explicitly_disclaims_release,
+    personal_model_use_only,
     select_supported_release_findings,
     speculative_use_only,
 )
@@ -409,19 +410,21 @@ def build_jev(case, extraction_document, *, release_channels=None):
     release_stages = None
     if release_channels is not None:
         release_packet = document.get("release_findings") if isinstance(document, dict) else None
+        validation_issues = [] if os.environ.get("X_MONITOR_DEPLOYMENT_ENVIRONMENT") == "staging" else None
         try:
             findings = select_supported_release_findings(
                 release_packet,
                 source={"kind": "post", "id": str(case["case_id"])}, passages=source_map,
-                allowed_channels=release_channels, limits=RELEASE_LIMITS,
+                allowed_channels=release_channels, limits=RELEASE_LIMITS, validation_issues=validation_issues,
             )
         except (TypeError, ValueError):
             release_error = "invalid_release_findings"
-        if os.environ.get("X_MONITOR_DEPLOYMENT_ENVIRONMENT") == "staging":
+        if validation_issues is not None:
             raw_findings = release_packet.get("findings") if isinstance(release_packet, dict) else None
             release_stages = {
                 "extracted": _release_stage_summary(raw_findings),
                 "validated": _release_stage_summary(findings),
+                "validation_issues": validation_issues,
             }
         if findings is not None:
             _release_questions(request, findings, targets)
@@ -761,6 +764,7 @@ def finish(case, prepared, raw_jev_document):
             if (
                 novelty == "nonrelease"
                 or explicitly_disclaims_release(finding)
+                or personal_model_use_only(finding, passages)
                 or (novelty == "unresolved" and speculative_use_only(finding, passages))
             ):
                 continue

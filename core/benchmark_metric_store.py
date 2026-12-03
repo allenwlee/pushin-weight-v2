@@ -192,7 +192,10 @@ def native_rows(source, payload):
                 "metrics": {},
             }
             if row.get("status") == "error":
-                out.update(status="error", error_code="source_subject_error")
+                error = row.get("error")
+                if error not in {"hf_downloads_missing", "hf_downloads_invalid"}:
+                    error = "source_subject_error"
+                out.update(status="error", error_code=error)
             else:
                 raw = row["raw"]
                 for wire, key in [

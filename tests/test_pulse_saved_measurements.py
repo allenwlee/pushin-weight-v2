@@ -620,11 +620,12 @@ def test_release_card_displays_exact_opencode_integer(request, replay_clock, mon
     contract = configured()
     product = contract.mappings.get(source_id="opencode").subject.product
     _, event, _, _ = confirmed(date(2026, 11, 10), product=product)
-    payload = endpoint(updated=captured_at.isoformat())
+    payload = endpoint(tokens=100, updated=captured_at.isoformat())
     payload["usage"]["daily"] = [
         {**row, "date": day}
-        for row, day in zip(payload["usage"]["daily"], ["2026-11-29", "2026-11-30"], strict=True)
+        for row, day in zip(payload["usage"]["daily"], ["2026-11-28", "2026-11-29"], strict=True)
     ]
+    payload["usage"]["daily"][-1]["tokens"] = 9007199254740993123
     transport = budget(lambda request: httpx.Response(200, json=payload))
     run = persist_source(
         contract, "opencode", digest(["browser-exact-count", str(event.pk)]),
@@ -644,7 +645,7 @@ def test_release_card_displays_exact_opencode_integer(request, replay_clock, mon
         card = page.locator(f'[data-pulse-event="{event.pk}"]')
         with page.expect_response(lambda response: "/general/chart/?" in response.url) as chart:
             card.locator('a[href*="#release-chart"]').click()
-        readings = chart.value.json()["latest_observations"]
-        assert any(reading["value"] == "9007199254740993123" for reading in readings)
+        reading, = [value for value in chart.value.json()["latest_observations"] if value["key"] == "opencode:tokens"]
+        assert reading["source_date"] == "2026-11-29" and reading["value"] == "9007199254740993123"
         expect(page.locator("#ce-latest-values")).to_contain_text("9,007,199,254,740,993,123")
         browser.close()

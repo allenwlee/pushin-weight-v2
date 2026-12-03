@@ -245,7 +245,10 @@
             dateStyle: 'medium', timeStyle: 'long', timeZone: 'Asia/Tokyo',
           });
           const value = typeof reading.value === 'string' && /^-?\d+$/.test(reading.value) ? BigInt(reading.value) : reading.value;
-          const item = appendText(values, 'li', `${reading.label}: ${num(value, {maximumFractionDigits: 2})} ${reading.unit} · ${latest.dataset.sourceDate}: ${dateLabel(reading.source_date)} · ${latest.dataset.captured}: ${actual}`);
+          const sourcePeriod = reading.source_period_end
+            ? `${latest.dataset.sourceThrough}: ${new Date(reading.source_period_end).toLocaleString(locale, {dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC'})} UTC`
+            : `${latest.dataset.sourceDate}: ${dateLabel(reading.source_date)}`;
+          const item = appendText(values, 'li', `${reading.label}: ${num(value, {maximumFractionDigits: 2})} ${reading.unit} · ${sourcePeriod} · ${latest.dataset.captured}: ${actual}`);
           if (releaseId) item.dataset.observation = JSON.stringify(reading);
         }
         latest.hidden = !values.childElementCount;

@@ -63,17 +63,24 @@ def test_owner_settlement_survives_evaluator_policy_change():
     assert state.model == "owner-attestation"
 
 
-def test_registration_is_idempotent_and_does_not_select_a_list():
+def test_registration_is_idempotent_and_does_not_select_a_list(monkeypatch):
+    from core import smart_connector
+
     state = accepted()
     cfg = OfficialCompanyConfig(enabled=True, registration_enabled=True)
+    initial_counts = (Brand.objects.count(), Company.objects.count())
+    handoffs = []
+    monkeypatch.setattr(smart_connector, "schedule_identified_entity", lambda row: handoffs.append((type(row), row.pk)))
     first = register_account(state.pk, cfg=cfg)
     second = register_account(state.pk, cfg=cfg)
     assert first == second
-    assert Brand.objects.count() == Company.objects.count() == 1
-    assert BrandAccount.objects.count() == CompanyAccount.objects.count() == 1
-    assert BrandCompany.objects.count() == 1
-    assert OfficialCompanyListIntent.objects.count() == 0
     state.refresh_from_db()
+    assert handoffs == [(Brand, state.registered_brand_id), (Company, state.registered_company_id)]
+    assert (Brand.objects.count(), Company.objects.count()) == tuple(count + 1 for count in initial_counts)
+    assert BrandAccount.objects.filter(account=state.account).count() == 1
+    assert CompanyAccount.objects.filter(account=state.account).count() == 1
+    assert BrandCompany.objects.filter(brand=state.registered_brand, company=state.registered_company).count() == 1
+    assert OfficialCompanyListIntent.objects.count() == 0
     assert state.status == "registered"
 
 

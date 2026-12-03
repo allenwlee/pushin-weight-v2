@@ -13,7 +13,11 @@ class CoreConfig(AppConfig):
 
         post_migrate.connect(_register_account_sources, sender=self, dispatch_uid="core.account_sources")
 
-        from core import geolocation_checks, geolocation_evidence  # noqa: F401
+        from core import (  # noqa: F401
+            geolocation_checks,
+            geolocation_evidence,
+            smart_connector,
+        )
         from core.staff_assets import arrivals  # noqa: F401
 
         if connection.vendor == "sqlite":

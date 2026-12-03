@@ -524,6 +524,29 @@ def test_release_worker_follows_up_on_identity_contention(monkeypatch, settings,
     assert not wakes
 
 
+def test_release_worker_bounds_retries_for_skipped_fresh_publishers(monkeypatch, settings):
+    from core import release_chart_collection
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(
+        release_chart_collection, "collect_due_release_metrics",
+        lambda **kwargs: {"fresh_publisher_deferred": True, "requests": 0},
+    )
+    wakes = []
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **options: wakes.append(options))
+    kwargs = {}
+    for delay in (5, 15, 30):
+        recover_due_product_releases.run(**kwargs)
+        wake, = wakes
+        assert wake["countdown"] == delay
+        kwargs = wake["kwargs"]
+        wakes.clear()
+    recover_due_product_releases.run(**kwargs)
+    assert not wakes
+
+
 def test_acquisition_wakes_saved_integration_after_real_lock_contention(control, monkeypatch, settings):
     from monitor.tasks import acquire_product_release, recover_due_product_releases
 

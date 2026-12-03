@@ -210,9 +210,17 @@ def discover_github_release(release, *, budget):
         if _claims(release, product) != proofs:
             return False
         register_github_source()
-        account = bind_release_publisher(
-            product.brand_id, "github", verified, login, locator or repo_locator
-        )
+        from core.smart_connector import connector_assigned_brand
+
+        bound = product.publisher_account
+        inferred_from_bound = (bound is not None and bound.data_source_id == "github"
+                               and bound.normalized_identifier == verified and connector_assigned_brand(product))
+        if inferred_from_bound:
+            # Reuse the verified native account without converting a derived
+            # Product affiliation into a second, self-supporting BrandAccount.
+            account = bound
+        else:
+            account = bind_release_publisher(product.brand_id, "github", verified, login, locator or repo_locator)
         if not account:
             return False
         if native_repo:
@@ -235,4 +243,4 @@ def discover_github_release(release, *, budget):
                     product.pk,
                     exc,
                 )
-        return not accounts
+        return not accounts and not inferred_from_bound

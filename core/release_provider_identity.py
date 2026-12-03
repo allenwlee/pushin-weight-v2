@@ -13,6 +13,7 @@ from core import models
 from core.account_identity import upsert_account
 from core.collection_capture import archive_document
 from core.collection_identity import (
+    HF_REPOSITORY_OWNERSHIP,
     dedicated_product_mapping,
     qualified_catalog_ownership,
     review_catalog_mapping,
@@ -121,7 +122,7 @@ def bind_release_publisher(brand_id, source, identifier, handle, evidence_url):
     return account
 
 
-def hf_model_metadata(repo, budget, *, publisher_cited=False):
+def hf_model_metadata(repo, budget, *, publisher_cited=False, allow_case_redirect=False):
     """Only a matching public Hub model detail response can supply a native model ID."""
     if _repo_from_hf_url("https://huggingface.co/" + repo) != repo:
         return None
@@ -160,9 +161,9 @@ def hf_model_metadata(repo, budget, *, publisher_cited=False):
         with closing(
             budget.client.send(request, stream=True, follow_redirects=False)
         ) as response:
-            if publisher_cited and response.status_code in (301, 302, 307, 308):
-                # The Hub can rename a publisher's model. Accept one native API hop
-                # within that namespace; rebuild the request and charge it separately.
+            if (publisher_cited or allow_case_redirect) and response.status_code in (301, 302, 307, 308):
+                # A publisher citation can survive a rename. A publisher-owned
+                # coordinate without such a citation allows only a spelling-case change.
                 prefix = "/api/models/"
                 location = response.headers.get("location", "")
                 if not location.startswith(prefix) or not budget.remaining:
@@ -170,7 +171,8 @@ def hf_model_metadata(repo, budget, *, publisher_cited=False):
                 destination = location[len(prefix):]
                 if (not destination or _repo_from_hf_url("https://huggingface.co/" + destination) != destination
                         or destination.split("/")[0].casefold() != repo.split("/")[0].casefold()
-                        or destination.casefold() == repo.casefold()):
+                        or destination == repo
+                        or (not publisher_cited and destination.casefold() != repo.casefold())):
                     return None
                 return hf_model_metadata(destination, budget)
             if response.status_code != 200:
@@ -183,8 +185,11 @@ def validated_hf_model_payload(repo, raw):
     """Read a native public model identity from a bounded exact response body."""
     if len(raw) > 1024 * 1024:
         return None
-    metadata = json.loads(raw)
-    if not isinstance(metadata, dict):
+    return _public_hf_payload(repo, raw, json.loads(raw))
+
+
+def _public_hf_payload(repo, raw, metadata):
+    if not isinstance(metadata, dict) or len(raw) > 1024 * 1024:
         return None
     try:
         created = parse_datetime(str(metadata.get("createdAt", "")))
@@ -282,6 +287,11 @@ def _find_publisher_model(slug, raw, budget):
     return None
 
 
+def _hf_offering_slug(name):
+    slug = re.sub(r"\s+", "-", name.strip())
+    return slug if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", slug) else None
+
+
 def lookup_release_hf_model(raw, product_name, profile, cited_repo, budget):
     """Use a cited repo, a known namespace, or a corroborated public search result."""
     if not budget.remaining:
@@ -289,8 +299,8 @@ def lookup_release_hf_model(raw, product_name, profile, cited_repo, budget):
     try:
         repo = cited_repo
         if repo is None:
-            slug = re.sub(r"\s+", "-", product_name.strip())
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", slug):
+            slug = _hf_offering_slug(product_name)
+            if slug is None:
                 return None
             namespace = profile or _known_namespace(raw)
             repo = (
@@ -355,7 +365,10 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
         or existing.publisher_account.normalized_identifier != namespace.casefold()
     ):
         return False
-    if require_existing_ownership or not product.brand_id:
+    from core.smart_connector import connector_assigned_brand
+
+    inferred_brand = connector_assigned_brand(product)
+    if require_existing_ownership or not product.brand_id or inferred_brand:
         if product.brand_id:
             models.Brand.objects.select_for_update().get(pk=product.brand_id)
         account = models.Account.objects.select_for_update().filter(
@@ -363,17 +376,25 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
         ).first()
         if account is None or not qualified_catalog_ownership(account, product=product):
             return False
-    if product.brand_id:
+    if product.brand_id and not inferred_brand:
         account = bind_hf_publisher(product.brand_id, namespace, evidence_url)
         if account is None:
             return False
     url = "https://huggingface.co/" + repo
     endpoint = "https://huggingface.co/api/models/" + repo
-    product.repo_id = metadata["id"]
-    product.publisher_account = account
-    product.created_at = created
-    product.hf_type = "model"
-    product.save(update_fields=["repo_id", "publisher_account", "created_at", "hf_type"])
+    native_changed = (product.repo_id, product.publisher_account_id, product.hf_type) != (
+        metadata["id"], account.pk, "model",
+    )
+    if native_changed or product.created_at != created:
+        product.repo_id = metadata["id"]
+        product.publisher_account = account
+        product.created_at = created
+        product.hf_type = "model"
+        product.save(update_fields=["repo_id", "publisher_account", "created_at", "hf_type"])
+    if native_changed:
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(product)
     aliases = [cited_repo] if cited_repo and cited_repo.casefold() != repo.casefold() else []
     if existing and (not aliases or cited_repo in existing.identifier_metadata.get("aliases", [])):
         return True
@@ -403,9 +424,139 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
     return True
 
 
+def _matches_parameter_variant(metadata, variant):
+    """Check a rounded parameter label against the native tensor count."""
+    from decimal import Decimal
+
+    match = re.fullmatch(r"([1-9][0-9]*(?:\.[0-9]+)?)([KMBT])", variant or "", re.IGNORECASE)
+    tensors = metadata.get("safetensors")
+    total = tensors.get("total") if isinstance(tensors, dict) else None
+    if not match or type(total) is not int or total <= 0:
+        return False
+    size = Decimal(match[1])
+    unit = 1000 ** ("KMBT".index(match[2].upper()) + 1)
+    half_step = Decimal(1).scaleb(size.as_tuple().exponent) * unit / 2
+    return size * unit - half_step <= total < size * unit + half_step
+
+
+@transaction.atomic
+def bind_corroborated_hf_capture(claim, finding, dossier, *, require_parameter_variant=False):
+    """Bind the exact captured repository and its native owner, with Brand pending."""
+    from core.event_dossiers import add_claim
+    from core.product_release_acquisition import (
+        _source_bound_hf_repo,
+        read_exact_hf_capture,
+    )
+    from core.product_release_github_readme import linked_model_repository_evidence
+
+    if finding.get("brand_id") or finding.get("brand_candidate_id"):
+        return None
+    repo = _source_bound_hf_repo(claim)
+    if not repo:
+        return None
+    model_url = f"https://huggingface.co/{repo}"
+    post = claim.event_dossier_source.post
+    from core.product_identity_locks import hf_offering_key
+
+    # A release report can identify the repository's offering without
+    # establishing that its named publisher owns the repository account.
+    offering = hf_offering_key(repo.split("/", 1)[1])
+    if require_parameter_variant and hf_offering_key(finding["observed_name"]) != offering:
+        return None
+    direct = (
+        post is not None and not post.is_retweet
+        and finding["novelty"] == "new_release"
+        and hf_offering_key(finding["observed_name"]) == offering
+        and all(
+            not finding.get(field) or f"-{hf_offering_key(finding[field])}-" in f"-{offering}-"
+            for field in ("version", "variant")
+        )
+    )
+    captured = dossier.sources.filter(
+        collection_observation__projection_kind="hf-release-exact-v1",
+        collection_observation__source_identifier__iexact=repo,
+        collection_observation__product__isnull=False,
+    ).select_related("collection_observation").order_by("-collection_observation__observed_at").first()
+    if captured is None:
+        return None
+    observation = captured.collection_observation
+    metadata, archive = read_exact_hf_capture(observation)
+    if require_parameter_variant and not _matches_parameter_variant(metadata, finding.get("variant")):
+        return None
+    revision = metadata.get("sha")
+    card_url = f"https://huggingface.co/{observation.source_identifier}/blob/{revision}/README.md"
+    namespace = observation.source_identifier.split("/", 1)[0]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        return None
+    if not direct:
+        documents = list(linked_model_repository_evidence(claim, card_locator=card_url).filter(source_archive_id__isnull=False)[:3])
+        evidence = {row.scope_key.rsplit(":", 1)[-1]: row for row in documents}
+        if len(documents) != 2 or set(evidence) != {"model-card", "project-readme"}:
+            return None
+        if evidence["project-readme"].source_excerpt.casefold() != model_url.casefold():
+            return None
+        if evidence["model-card"].source_locator != card_url:
+            return None
+    owner = metadata.get("author")
+    owner_archive_id = archive.pk
+    if not owner:
+        expanded = dossier.sources.filter(
+            collection_observation__projection_kind="hf-release-expanded-v1",
+            collection_observation__source_identifier__iexact=repo,
+        ).select_related("collection_observation").order_by("-collection_observation__observed_at").first()
+        if expanded is None:
+            return None
+        evidence_row, expanded_archive = read_exact_hf_capture(expanded.collection_observation)
+        if evidence_row.get("sha") != revision:
+            return None
+        owner = evidence_row.get("author")
+        owner_archive_id = expanded_archive.pk
+    if not isinstance(owner, str) or owner.casefold() != namespace.casefold():
+        return None
+    payload = _public_hf_payload(repo, bytes(archive.body), metadata)
+    if payload is None:
+        return None
+
+    product = models.Product.objects.select_for_update().get(pk=observation.product_id)
+    if (
+        product.brand_id or product.hf_type != "model"
+        or product.repo_id != observation.source_identifier
+        or product.product_type_code not in (None, finding["category"])
+    ):
+        return None
+    account = models.Account.objects.filter(data_source_id="hf", normalized_identifier=namespace.casefold()).first()
+    if product.publisher_account_id and (not account or product.publisher_account_id != account.pk):
+        return None
+    account = account or upsert_account(source="hf", external_identifier=namespace)
+    changed = []
+    if product.publisher_account_id != account.pk:
+        product.publisher_account = account
+        changed.append("publisher_account")
+    if product.product_type_code != finding["category"]:
+        product.product_type = models.ProductType.objects.get(code=finding["category"])
+        changed.append("product_type")
+    if changed:
+        product.save(update_fields=changed)
+    add_claim(
+        captured.pk,
+        claim_kind="release_context",
+        scope_key=f"{HF_REPOSITORY_OWNERSHIP}:{account.pk}",
+        assertion_text="Corroborated public model capture identifies its native repository publisher",
+        source_excerpt=observation.source_identifier,
+        source_locator=f"https://huggingface.co/{observation.source_identifier}",
+        source_archive_id=owner_archive_id,
+        extraction_version=HF_REPOSITORY_OWNERSHIP,
+        reported_product_id=product.pk,
+    )
+    if not bind_hf_model(product, payload, model_url, require_existing_ownership=True):
+        transaction.set_rollback(True)
+        return None
+    return product
+
+
 def bind_captured_hf_identity(product):
     """Complete the catalog mapping when P2 identifies a previously captured native Product."""
-    from core.product_release_acquisition import hf_exact_observation_documents
+    from core.product_release_acquisition import read_exact_hf_capture
 
     repo = product.repo_id
     if not repo or _model_mappings(product).exists():
@@ -417,15 +568,30 @@ def bind_captured_hf_identity(product):
     if capture is None:
         return False
     # Reuse the archive only after the receipt, target, HTTP status and checksum agree.
-    hf_exact_observation_documents(capture)
-    archive = capture.inputs.select_related("input_request__archive").get().input_request.archive
-    payload = validated_hf_model_payload(repo, bytes(archive.body))
+    metadata, archive = read_exact_hf_capture(capture)
+    payload = _public_hf_payload(repo, bytes(archive.body), metadata)
     if payload is None or str(payload[1].get("author", "")).casefold() != repo.split("/")[0].casefold():
         return False
     return bind_hf_model(product, payload, "https://huggingface.co/" + repo, require_existing_ownership=True)
 
 
-def reported_product_repo(release, product, source):
+def _owned_hf_coordinate(product):
+    from django.db.models import Q
+
+    if not product.brand_id or not product.display_name:
+        return None
+    accounts = list(models.Account.objects.filter(data_source_id="hf").filter(
+        Q(brands__brand_id=product.brand_id, brands__role_id="official")
+        | Q(companies__company__brands__brand_id=product.brand_id,
+            companies__role_id="official", companies__ownership_confirmed=True),
+    ).distinct().order_by("pk")[:2])
+    if len(accounts) != 1 or not qualified_catalog_ownership(accounts[0], product=product):
+        return None
+    slug = _hf_offering_slug(product.display_name)
+    return f"{accounts[0].external_identifier}/{slug}" if slug else None
+
+
+def reported_product_repo(release, product, source, *, allow_owned_coordinate=False):
     """Read exact offerings from posts independently attached to this Product and dossier."""
     from django.db.models import Q
 
@@ -454,12 +620,16 @@ def reported_product_repo(release, product, source):
         .distinct()[:9]
     )
     found = {}
+    cited_hf = False
+    has_source = False
     for index, post in enumerate(posts):
+        has_source = True
         if index == 8:
             return None
         for url in _urls(post):
             if source == "hf":
                 repo = _repo_from_hf_url(url.removesuffix("/tree/main"))
+                cited_hf |= repo is not None
             else:
                 parts = _path(url)
                 repo = "/".join(parts) if parts and parts[1] else None
@@ -467,7 +637,18 @@ def reported_product_repo(release, product, source):
                 product.display_name or ""
             ):
                 found[repo.casefold()] = repo
-    return next(iter(found.values())) if len(found) == 1 else None
+    if len(found) == 1:
+        return next(iter(found.values()))
+    if source == "hf" and allow_owned_coordinate and has_source and not cited_hf:
+        if models.EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier_id=release.dossier_id,
+            reported_product=product,
+            extraction_version="pulse-publisher-source-v1",
+            scope_key__startswith="official-hf-model:",
+        ).exists():
+            return None
+        return _owned_hf_coordinate(product)
+    return None
 
 
 def known_hf_publisher(product, namespace):
@@ -479,7 +660,7 @@ def known_hf_publisher(product, namespace):
 
 
 def discover_reported_hf_model(release, *, budget):
-    """The reporter supplies a URL; established ownership and the Hub verify it."""
+    """Verify the exact cited or publisher-owned model coordinate."""
     product = release_product_query().get(product_key=release.product_key)
     if (
         product.brand_id != release.brand_id
@@ -487,13 +668,13 @@ def discover_reported_hf_model(release, *, budget):
         or _model_mappings(product).exists()
     ):
         return False
-    repo = reported_product_repo(release, product, "hf")
+    repo = reported_product_repo(release, product, "hf", allow_owned_coordinate=True)
     if not repo:
         return False
     namespace = repo.split("/", 1)[0]
     if not known_hf_publisher(product, namespace):
         return False
-    payload = hf_model_metadata(repo, budget)
+    payload = hf_model_metadata(repo, budget, allow_case_redirect=True)
     if (
         payload is None
         or str(payload[1].get("author")).casefold() != namespace.casefold()
@@ -501,11 +682,16 @@ def discover_reported_hf_model(release, *, budget):
         return False
     with transaction.atomic():
         lock_catalog_release(release)
-        if reported_product_repo(
-            release, product, "hf"
-        ) != repo or not known_hf_publisher(product, namespace):
+        product = models.Product.objects.select_for_update().get(pk=product.pk)
+        if (
+            product.brand_id != release.brand_id
+            or reported_product_repo(release, product, "hf", allow_owned_coordinate=True) != repo
+            or not known_hf_publisher(product, namespace)
+        ):
             return False
-        return bind_hf_model(product, payload, "https://huggingface.co/" + repo)
+        return bind_hf_model(
+            product, payload, "https://huggingface.co/" + repo, require_existing_ownership=True,
+        )
 
 
 def verified_hf_card_github_link(product, full_name, budget):
@@ -570,6 +756,10 @@ def discover_verified_hf_model(release, *, budget):
     if product.repo_id and product.repo_id.casefold() != repo.casefold():
         return False
     if mappings.exists():
+        from core.smart_connector import connector_assigned_brand
+
+        if not product.brand_id or connector_assigned_brand(product):
+            return False
         # Existing native evidence also supplies missing publisher ownership on replay.
         existing = mappings.filter(
             external_identifier__iexact=repo,
@@ -584,7 +774,7 @@ def discover_verified_hf_model(release, *, budget):
     )
 
     def publisher_matches():
-        return (
+        if (
             accounts.filter(
                 account__data_source_id="hf",
                 account__normalized_identifier=namespace.casefold(),
@@ -593,7 +783,24 @@ def discover_verified_hf_model(release, *, budget):
                 account__data_source_id="x",
                 account__normalized_handle=namespace.casefold(),
             ).exists()
-        )
+        ):
+            return True
+        # An official X account can publish weights under a differently named HF namespace.
+        # Recheck the literal delivery and the account that owns its source post.
+        from django.db.models import F
+        from core.product_availability_identity import linked_weights_delivery
+
+        deliveries = proofs.filter(
+            event_dossier_source__post__author_id__in=accounts.filter(
+                account__data_source_id="x"
+            ).values("account_id"),
+            source_locator=F("event_dossier_source__post__tweet_url"),
+        ).select_related("event_dossier_source__post")
+        for proof in deliveries:
+            delivery = linked_weights_delivery(proof.event_dossier_source.post, product.display_name)
+            if delivery and delivery[1].casefold() == repo.casefold():
+                return True
+        return False
 
     if not publisher_matches():
         return False

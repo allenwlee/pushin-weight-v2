@@ -207,7 +207,7 @@ def _named_announcement_dossier(source, candidate):
 
 
 @transaction.atomic
-def recover_prior_publisher_announcement(*, dossier, product, finding, post):
+def recover_prior_publisher_announcement(*, dossier, product, finding, post, original_post_id=None):
     """Find a dated publisher announcement in saved posts, including unclassified ones."""
     from django.db.models import Exists, Func, OuterRef, Q, TextField, Value
     from django.db.models.functions import Length, Trim
@@ -232,6 +232,8 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post):
     candidates = (models.Post.objects.filter(author_id__in=official, created_at__lte=post.created_at,
                                               text__icontains=name, quoted_status_id__isnull=True)
                   .exclude(Q(is_retweet=True) | Q(is_quote=True)).order_by("created_at", "pk"))
+    if original_post_id:
+        candidates = candidates.filter(pk=original_post_id)
     if finding["novelty"] not in {"new_release", "historical_release"}:
         candidates = candidates.exclude(pk=post.pk)
     # Bind the product directly to the announcement verb. Text elsewhere in

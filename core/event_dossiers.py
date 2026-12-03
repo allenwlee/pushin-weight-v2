@@ -438,6 +438,9 @@ def complete_review(
             raise ValueError("Personnel affiliations must belong to the same person")
         _insert(PersonnelChangeDetail(review=saved, **detail))
     EventDossier.objects.filter(pk=event.pk).update(current_review=saved)
+    from core.smart_connector import review_evidence_changed
+
+    review_evidence_changed(event, previous, saved)
     if product_release and product_release.product_key and review_state == "confirmed":
         from core.product_identity import _resolved_anchor_product
         from core.product_release_dossiers import _read_pulse_packet

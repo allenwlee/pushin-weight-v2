@@ -7,6 +7,7 @@ from html import unescape
 from html.parser import HTMLParser
 
 from django.db import transaction
+from django.db.models import Exists, Q
 
 from core import models
 from core.collection_capture import archive_document
@@ -16,6 +17,7 @@ from core.measurement_taxonomy import digest
 from core.product_verification import _repo_from_hf_url
 
 VERSION = "pulse-github-readme-v1"
+LINKED_REPOSITORY_EVIDENCE = "pulse-linked-model-repositories-v1"
 _MODEL_LABEL = re.compile(r"(?:hugging\s*face\s+|released\s+|pretrained\s+|model\s+)?(?:models?|weights|checkpoints?)", re.IGNORECASE)
 
 
@@ -157,4 +159,89 @@ def recover_model_link(dossier, name, budget):
                       assertion_text=excerpt, source_excerpt=excerpt, **fields, **common)
         job = queue_hf_name_search(lead.pk, exact_only=True)
         transaction.on_commit(lambda: _dispatch_if_enabled(job))
+    return True
+
+
+def _clone_urls(markdown):
+    """Read authors' literal checkout examples without interpreting shell text."""
+    markdown = re.sub(r"<!--.*?-->", "", markdown, flags=re.DOTALL)
+    return {
+        match.casefold()
+        for match in re.findall(
+            r"(?m)^[ \t]*git clone[ \t]+(?:--depth[ \t]+[0-9]+[ \t]+)?"
+            r"(https://[^\s<>\x60\x27\x22]+)[ \t]*$",
+            markdown,
+        )
+    }
+
+
+def linked_model_repository_evidence(anchor, *, card_locator=None):
+    """Read the reciprocal pair for one finding and, when supplied, one pinned card."""
+    prefix = f"{anchor.source_archive_id}:"
+    pairs = anchor.event_dossier_source.claims.filter(
+        extraction_version=LINKED_REPOSITORY_EVIDENCE, scope_key__startswith=prefix,
+    )
+    if card_locator is None:
+        return pairs
+    # The original writer allowed exactly one pair per finding. Its card's
+    # actual locator establishes which revision owns both legacy rows.
+    legacy = pairs.filter(scope_key=prefix + "model-card", source_locator=card_locator)
+    return pairs.filter(
+        Q(scope_key__startswith=f"{prefix}{digest(card_locator)}:")
+        | (Q(scope_key__in=[prefix + "model-card", prefix + "project-readme"]) & Q(Exists(legacy)))
+    )
+
+
+def recover_linked_model_repositories(anchor, finding, report, repo, card_locator, card, budget):
+    """Retain reciprocal project and model references without attributing a Brand."""
+    from core.classified_product_releases import read_publication_findings
+    from core.release_github_identity import _path
+    from core.release_publisher_recovery import _urls
+
+    code_urls = _clone_urls(card)
+    cited_code = {
+        "/".join(parts).casefold()
+        for url in _urls({"text": report.text, "entities": report.entities})
+        if url.rstrip("/").casefold() in code_urls and (parts := _path(url)) and parts[1]
+    }
+    if len(cited_code) != 1 or budget.remaining < 2:
+        return False
+    github = cited_code.pop()
+    client = GitHubMetadataClient(budget)
+    revision = client.latest_commit(github)
+    if revision is None:
+        return False
+    reply = client.file(github, "README.md", revision)
+    if reply.status != 200:
+        return False
+    readme = base64.b64decode(reply.payload["content"])
+    markdown = readme.decode("utf-8")
+    model_url = f"https://huggingface.co/{repo}"
+    if model_url.casefold() not in _clone_urls(markdown) and (
+        (readme_model(markdown, finding["observed_name"]) or "").casefold() != repo.casefold()
+    ):
+        return False
+
+    with transaction.atomic():
+        dossier = models.EventDossier.objects.select_for_update().get(pk=anchor.event_dossier_source.event_dossier_id)
+        if (
+            dossier.merged_into_id or dossier.current_review_id
+            or linked_model_repository_evidence(anchor, card_locator=card_locator).exists()
+            or not any(
+                row["anchor_claim_id"] == str(anchor.pk) and row["finding"] == finding
+                for row in read_publication_findings(report.pk) or ()
+            )
+        ):
+            return False
+        for side, body, locator, url in (
+            ("model-card", card.encode(), card_locator, f"https://github.com/{github}"),
+            ("project-readme", readme, f"https://github.com/{github}/blob/{revision}/README.md", model_url),
+        ):
+            archive = archive_document(body, media_type="text/markdown", encoding="decoded-body-v1")
+            add_claim(
+                anchor.event_dossier_source_id,
+                claim_kind="release_context", scope_key=f"{anchor.source_archive_id}:{digest(card_locator)}:{side}",
+                assertion_text=f"Source links {url}", source_excerpt=url, source_locator=locator,
+                source_archive_id=archive.pk, extraction_version=LINKED_REPOSITORY_EVIDENCE,
+            )
     return True
