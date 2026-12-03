@@ -3,7 +3,7 @@
 import json
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from django.test import override_settings
@@ -62,11 +62,11 @@ def test_chart_and_feed_parity_and_poll_cutoff(chart_context, prepared, monkeypa
             row["row_key"] for row in expected_feed["rows"]
         ]
         for minutes in (0, 5, 10):
-            monkeypatch.setattr(views, "_dashboard_now", lambda: NOW + timedelta(minutes=minutes))
-            actual = _payload(client.get("/chart.html", _query(brand), secure=True))
+            with patch.object(views, "_dashboard_now", return_value=NOW + timedelta(minutes=minutes)):
+                actual = _payload(client.get("/chart.html", _query(brand), secure=True))
+                feed = client.get("/feed/", _query(brand), secure=True).json()
             for key in ("series", "days", "computed_at", "fetched_at", "harvest_coverage", "pulse"):
                 assert actual[key] == expected[key]
-            feed = client.get("/feed/", _query(brand), secure=True).json()
             assert [row["row_key"] for row in feed["rows"]] == [
                 row["row_key"] for row in expected_feed["rows"]
             ]
@@ -86,7 +86,7 @@ def test_source_correction_invalidates_chart_and_missing_feed_does_not_remove_ch
         assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 0
 
 
-def test_prepared_feed_continuation_preserves_first_window(chart_context, prepared, monkeypatch):
+def test_prepared_feed_continuation_preserves_first_window(chart_context, prepared):
     client, brand = chart_context
     posts = [
         Post(tweet_id=f"prepared-{index:02d}", created_at=NOW - timedelta(minutes=index + 15))
@@ -100,8 +100,8 @@ def test_prepared_feed_continuation_preserves_first_window(chart_context, prepar
         first = client.get("/feed/", _query(brand), secure=True).json()
         assert first["has_more"]
         assert len(first["rows"]) == 50
-        monkeypatch.setattr(views, "_dashboard_now", lambda: NOW + timedelta(minutes=10))
-        more = client.get("/feed/", _query(brand, cursor=first["next_cursor"]), secure=True).json()
+        with patch.object(views, "_dashboard_now", return_value=NOW + timedelta(minutes=10)):
+            more = client.get("/feed/", _query(brand, cursor=first["next_cursor"]), secure=True).json()
         assert [row["row_key"] for row in more["rows"]] == ["p:prepared-edge"]
 
 
@@ -157,7 +157,6 @@ def test_job_closure_stays_live_without_rebuilding_chart(chart_context, prepared
 
     client, _ = chart_context
     brand = Brand.objects.create(nickname="qwen", display_name="Qwen")
-    monkeypatch.setattr(views, "_tracked_home_brand_nicknames", lambda: ("qwen",))
     at = NOW - timedelta(minutes=20)
     job = JobListing.objects.create(
         brand=brand, hiring_organization="Qwen", source_key="qwen",
@@ -167,10 +166,13 @@ def test_job_closure_stays_live_without_rebuilding_chart(chart_context, prepared
         first_seen_at=at, last_seen_at=at, posted_at=at, status="open",
         listing_identity="a" * 64,
     )
-    prepared("home-chart")
-    prepared("home-feed")
-    monkeypatch.setattr(views, "_build_home_chart_payload", Mock(side_effect=AssertionError("chart rebuilt")))
-    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+    with (
+        patch.object(views, "_tracked_home_brand_nicknames", return_value=("qwen",)),
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+    ):
+        prepared("home-chart")
+        prepared("home-feed")
+        monkeypatch.setattr(views, "_build_home_chart_payload", Mock(side_effect=AssertionError("chart rebuilt")))
         response = client.get("/", {"locale": "en"}, secure=True)
         assert _payload(response)["totals"][brand.pk] == 1
         assert [row["title"] for row in response.context["feed"]["rows"]] == [job.title]
