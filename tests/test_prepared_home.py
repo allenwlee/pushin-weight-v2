@@ -130,6 +130,47 @@ def test_live_chart_completes_when_source_changes_during_a_miss(chart_context, p
     assert builds == 2
 
 
+
+@pytest.mark.django_db(transaction=True)
+def test_live_chart_and_pulse_share_a_snapshot_through_source_withdrawal(chart_context, prepared):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    client, brand = chart_context
+    post = _post(brand, "prepared-withdrawal-race", NOW - timedelta(minutes=15))
+    original = views._build_home_pulse_payload
+    withdrew = False
+
+    def withdraw_from_another_connection():
+        try:
+            Post.objects.filter(pk=post.pk).delete()
+        finally:
+            connections.close_all()
+
+    def pulse(*args, **options):
+        nonlocal withdrew
+        result = original(*args, **options)
+        if not withdrew:
+            withdrew = True
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                writer.submit(withdraw_from_another_connection).result(timeout=3)
+        return result
+
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+        patch.object(views, "_build_home_pulse_payload", side_effect=pulse),
+    ):
+        during = _payload(client.get("/chart/", _query(brand), secure=True))
+        after = _payload(client.get("/chart/", _query(brand), secure=True))
+
+    def pulse_count(payload):
+        return next(row["current_count"] for row in payload["pulse"]["entries"] if row["nickname"] == brand.pk)
+
+    assert during["totals"][brand.pk] == pulse_count(during) == 1
+    assert after["totals"][brand.pk] == pulse_count(after) == 0
+
+
 def test_malformed_prepared_chart_falls_back_to_live(chart_context, prepared):
     client, brand = chart_context
     _post(brand, "prepare-invalid-chart", NOW - timedelta(minutes=15))

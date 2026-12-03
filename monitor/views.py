@@ -4343,6 +4343,26 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now, genera
     return payload
 
 
+
+def _live_home_chart_data(filters, locale, brands, now):
+    # Chart series and Pulse read the same source snapshot. The published
+    # sidecars and their visible-demand writes run after this transaction.
+    owns_snapshot = (
+        connection.vendor == "postgresql"
+        and not connection.in_atomic_block
+        and connection.get_autocommit()
+    )
+    with transaction.atomic():
+        if owns_snapshot:
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        generation = _home_chart_generation()
+        return (
+            _build_home_chart_data(filters, locale, brands, now, generation)
+            if generation is not None else None
+        )
+
+
 def _home_chart_component(window_days, filters, locale, *, scope=None, record=None,
                           now=None, brands=None, bucket_timezone="UTC",
                           fallback_seconds=_HOME_MISS_SECONDS):
@@ -4355,39 +4375,40 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
     cache_locale = ComponentKey("home-chart", locale, scope_brands).locale
     fallback_key = f"home:prepared-fallback:{cache_locale}"
     cooldown_key = f"{fallback_key}:cooldown"
-    with transaction.atomic(), EachRequestBudget(seconds=fallback_seconds) as budget, budget.query_scope():
-        generation = _home_chart_generation()
-        cached = _restore_prepared_home_chart(record, brands, normalized, locale, now, generation)
-        if cached is not None:
-            return cached
-        fallback = cache.get(fallback_key)
-        cached = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
-        if cached is not None:
-            return cached
+    with EachRequestBudget(seconds=fallback_seconds) as budget, budget.query_scope():
+        with transaction.atomic():
+            generation = _home_chart_generation()
+            cached = _restore_prepared_home_chart(record, brands, normalized, locale, now, generation)
+            if cached is not None:
+                return cached
+            local_record = cache.get(fallback_key)
+            cached = _restore_prepared_home_chart(local_record, brands, normalized, locale, now, generation)
+            if cached is not None:
+                return cached
         if cache.get(cooldown_key) or not _HOME_CHART_MISS_SLOT.acquire(blocking=False):
             raise EachChartUnavailable("Homepage chart live reader is busy")
         try:
-            if generation is None:
-                return _build_home_chart_payload(
-                    window_days, filters, now=now, locale=locale, brand_projection=brands,
-                    tracked_only=True, fresh=True,
-                )
-            from monitor.harvest_coverage import closed_five_minute_boundary
+            data = _live_home_chart_data(filters, locale, brands, now)
+            with transaction.atomic():
+                if data is None:
+                    return _build_home_chart_payload(
+                        window_days, filters, now=now, locale=locale, brand_projection=brands,
+                        tracked_only=True, fresh=True,
+                    )
+                from monitor.harvest_coverage import closed_five_minute_boundary
 
-            data = _build_home_chart_data(filters, locale, brands, now, generation)
-            expires = min(
-                now + timedelta(seconds=_HOME_PULSE_CACHE_TTL_SECONDS),
-                closed_five_minute_boundary(now) + timedelta(minutes=5),
-            )
-            fallback = PreparedRecord(now, expires, now, data)
-            payload = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
-            if payload is None:
-                raise EachChartUnavailable("Homepage chart fallback is unavailable")
-            # The result is a live read. Reuse it only while the source
-            # generation still matches the one observed before the build.
-            if _home_chart_generation() == generation:
-                cache.set(fallback_key, fallback, timeout=_HOME_PULSE_CACHE_TTL_SECONDS)
-            return payload
+                expires = min(
+                    now + timedelta(seconds=_HOME_PULSE_CACHE_TTL_SECONDS),
+                    closed_five_minute_boundary(now) + timedelta(minutes=5),
+                )
+                fallback = PreparedRecord(now, expires, now, data)
+                generation = data["generation"]
+                payload = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
+                if payload is None:
+                    raise EachChartUnavailable("Homepage chart fallback is unavailable")
+                if _home_chart_generation() == generation:
+                    cache.set(fallback_key, fallback, timeout=_HOME_PULSE_CACHE_TTL_SECONDS)
+                return payload
         except EachChartUnavailable:
             if fallback_seconds > _HOME_MISS_SECONDS:
                 cache.set(cooldown_key, True, timeout=3)
