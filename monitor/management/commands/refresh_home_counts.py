@@ -4,6 +4,7 @@ import json
 from time import monotonic
 
 from django.conf import settings
+from django.core.management.base import CommandError
 
 from monitor.management.commands.refresh_materializations import (
     Command as RefreshCommand,
@@ -16,7 +17,15 @@ class Command(RefreshCommand):
 
     def handle(self, *args, **options):
         started = monotonic()
-        super().handle(*args, **options)
+        try:
+            super().handle(*args, **options)
+        except CommandError:
+            # The native command has already attempted each registered dataset.
+            self._publish_prepared(started)
+            raise
+        self._publish_prepared(started)
+
+    def _publish_prepared(self, started):
         if settings.PREPARED_READER_CACHE_URL:
             from monitor.prepared_reader_publisher import COMPONENT_SECONDS, publish_prepared_readers
 

@@ -1,8 +1,10 @@
 """General's server-rendered shell and progressive, read-only panel updates."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import datetime
 from functools import wraps
+import logging
 from threading import BoundedSemaphore, Event
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -33,8 +35,10 @@ from monitor.prepared_reader_components import ComponentKey, reader_store
 from monitor.views import (
     _home_preferences_namespace,
     _live_brand_projection,
-    _partition_home_brands,
+    _open_home_brand_keys,
 )
+
+log = logging.getLogger(__name__)
 
 PANEL_LABELS = {
     "calendar": "Calendar",
@@ -51,6 +55,7 @@ PANEL_GLYPHS = {
 _GENERAL_FEED_MAX_READERS = 2
 _GENERAL_READ_BUDGET_SECONDS = 10
 _PREPARED_PANEL_BUDGET_SECONDS = 1.0
+_EDITORIAL_PANEL_BUDGET_SECONDS = 0.4
 _GENERAL_FEED_SLOTS = BoundedSemaphore(_GENERAL_FEED_MAX_READERS)
 
 
@@ -89,7 +94,7 @@ def _general_panel_read(section, options, budget, *, worker=False, failed=None, 
                 key, record = prepared
                 feed = read_prepared_general(key, record, now=options["as_of"])
                 if feed is not None:
-                    feed["prepared"] = True
+                    feed["cutoff"] = record.cutoff
                     return feed
             return general_feed(section, **options)
     except BaseException:
@@ -138,15 +143,16 @@ def _general_panel_feeds(*, locale, brands, as_of):
         return {section: results[section] for section in SECTIONS}
 
 
-def _prepared_general_panels(request, state, now):
+def _prepared_general_store(request, state):
     if (
         not settings.PREPARED_READER_GENERAL_ENABLED or state["weights"] != "open"
         or request.GET.getlist("brand")
     ):
         return None
-    store = reader_store()
-    if store is None:
-        return None
+    return reader_store()
+
+
+def _prepared_general_panels(store, state, now):
     locale, brands = state["locale"], state["brands"]
     keys = {section: ComponentKey(f"general-{section}", locale, tuple(brands)) for section in SECTIONS}
     records = store.read_many(keys.values(), now)
@@ -181,7 +187,7 @@ def _prepared_general_panels(request, state, now):
     return feeds
 
 
-def editorial_panels(request, locale):
+def editorial_panels(request, locale, *, bounded=False):
     """Present G2's global publications without changing selection or access."""
     try:
         cfg = editorial_access(request)
@@ -200,11 +206,20 @@ def editorial_panels(request, locale):
             "items": [],
             "history": [],
         }
+        panels[track] = panel
         if track == "pulse":
             panel["framework"] = {"status": "unavailable"}
         if cfg is not None:
             options = pool_options(request, cfg, track, locale)
-            feed = editorial_feed(cfg, track=track, limit=6, **({"locale": locale} | options))
+            allowance = GeneralReadBudget(_EDITORIAL_PANEL_BUDGET_SECONDS).on_connection() if bounded else nullcontext()
+            try:
+                with allowance:
+                    feed = editorial_feed(cfg, track=track, limit=6, **({"locale": locale} | options))
+            except (GeneralReadTimeout, OperationalError):
+                if not bounded:
+                    raise
+                log.warning("General %s published content did not complete within its serving allowance", track)
+                continue
             if options:
                 panel["pool_controls"] = pool_controls(request, options)
                 panel["archive_query"] = urlencode({"source_lang": options["source_locale"],
@@ -224,15 +239,13 @@ def editorial_panels(request, locale):
                 status="ready" if items else "empty",
                 fallback=bool(items) and feed["locale"] != feed["requested_locale"],
             )
-        panels[track] = panel
     return panels
 
 
 def general_open_brands(locale, *, inventory=None):
     if inventory is None:
         inventory = _live_brand_projection(locale)
-    opened, _ = _partition_home_brands(inventory)
-    return [row["nickname"] for row in opened]
+    return _open_home_brand_keys(inventory)
 
 
 def selection(request):
@@ -369,15 +382,17 @@ def _settings_links(state, request, *, path="/general/"):
 def general(request):
     try:
         state = selection(request)
-        editorial = editorial_panels(request, state["locale"])
+        store = _prepared_general_store(request, state)
+        editorial = editorial_panels(request, state["locale"], bounded=store is not None)
     except ValueError:
         return HttpResponseBadRequest("Invalid General selection")
     locale = state["locale"]
     now = timezone.now()
     with translation.override("zh-hans" if locale == "zh-cn" else locale):
-        feeds = _prepared_general_panels(request, state, now)
-        if feeds is None:
-            feeds = _general_panel_feeds(locale=locale, brands=state["brands"], as_of=now)
+        feeds = (
+            _prepared_general_panels(store, state, now) if store is not None
+            else _general_panel_feeds(locale=locale, brands=state["brands"], as_of=now)
+        )
         panels = {}
         for section in SECTIONS:
             feed = feeds.get(section)
@@ -385,8 +400,6 @@ def general(request):
                 feed = {"section": section, "items": [], "next_cursor": None, "unavailable": True}
             else:
                 feed = present_feed(feed, now=now)
-                if feed.get("prepared"):
-                    feed["cutoff"] = datetime.fromisoformat(feed["as_of"])
             title = (
                 pgettext("General page", "Calendar")
                 if section == "calendar"

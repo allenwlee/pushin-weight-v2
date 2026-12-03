@@ -147,3 +147,63 @@ def test_scheduled_prepare_yields_to_existing_counts_maintenance(monkeypatch):
     assert stdout.getvalue() == "counts\n"
     assert stderr.getvalue() == '{"prepared_readers": {"status": "maintenance_budget"}}\n'
     publish.assert_not_called()
+
+
+def test_failed_build_retains_previous_component_and_publishes_others(monkeypatch, redis_clients):
+    from contextlib import nullcontext
+
+    from monitor import prepared_reader_publisher, views
+
+    writer, reader = redis_clients
+    store = ReaderStore(writer)
+    second = ReaderStore(reader)
+    monkeypatch.setattr(prepared_reader_publisher, "reader_store", lambda: store)
+    monkeypatch.setattr(prepared_reader_publisher, "READER_LOCALES", ("en",))
+    monkeypatch.setattr(prepared_reader_publisher.EachRequestBudget, "query_scope", lambda self: nullcontext())
+    monkeypatch.setattr(prepared_reader_publisher.timezone, "now", lambda: NOW)
+    chart = ComponentKey("home-chart", "en", ("qwen",))
+    feed = ComponentKey("home-feed", "en", ("qwen",))
+    cutoff = NOW - timedelta(minutes=5)
+    lease = store.acquire()
+    assert store.publish(lease, chart, cutoff, NOW + timedelta(minutes=5),
+                         {"original": True}, published_at=cutoff)
+    store.release(lease)
+
+    def build(kind, locale, now):
+        if kind == "home-chart":
+            raise ValueError("injected chart build error")
+        return feed, {"updated": True}, None
+
+    monkeypatch.setattr(views, "build_prepared_home", build)
+    result = prepared_reader_publisher.publish_prepared_readers(home_only=True)
+    assert result["status"] == "partial"
+    assert result["components"]["home-chart:en"]["status"] == "failed"
+    assert result["components"]["home-feed:en"]["status"] == "published"
+    records = second.read_many([chart, feed], NOW)
+    assert records[chart].cutoff == cutoff and records[chart].data == {"original": True}
+    assert records[feed].cutoff == NOW and records[feed].data == {"updated": True}
+
+
+@override_settings(PREPARED_READER_CACHE_URL="redis://isolated.test")
+def test_scheduled_prepare_runs_after_independent_materialization_failure(monkeypatch):
+    from io import StringIO
+    from unittest.mock import Mock
+
+    from django.core.management.base import CommandError
+
+    from monitor import prepared_reader_publisher
+    from monitor.management.commands import refresh_home_counts as command_module
+
+    def failed_counts(command):
+        command.stdout.write("counts results")
+        raise CommandError("Each materialization failed")
+
+    monkeypatch.setattr(command_module.RefreshCommand, "handle", failed_counts)
+    publish = Mock(return_value={"status": "published"})
+    monkeypatch.setattr(prepared_reader_publisher, "publish_prepared_readers", publish)
+    stdout, stderr = StringIO(), StringIO()
+    with pytest.raises(CommandError, match="Each materialization failed"):
+        command_module.Command(stdout=stdout, stderr=stderr).handle()
+    assert stdout.getvalue() == "counts results\n"
+    assert stderr.getvalue() == '{"prepared_readers": {"status": "published"}}\n'
+    publish.assert_called_once()

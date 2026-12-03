@@ -6,10 +6,8 @@ from django.utils import timezone
 from redis import RedisError
 
 from monitor.each_request_budget import EachRequestBudget
-from monitor.prepared_reader_components import MAX_AGE, reader_store
+from monitor.prepared_reader_components import GENERAL_KINDS, HOME_KINDS, MAX_AGE, reader_store
 
-HOME_KINDS = ("home-chart", "home-feed")
-GENERAL_KINDS = ("general-calendar", "general-free", "general-jobs", "general-moving")
 READER_LOCALES = ("en", "zh_cn", "ja")
 PUBLISH_SECONDS = 90
 COMPONENT_SECONDS = 8

@@ -163,6 +163,23 @@ Measure the default anonymous view of each primary public page. Homepage and Gen
 - `docs/plans/2026-11-25-223009-fix-home-seven-day-refresh-20261126-plan.md`, General cursor, source-live refresh and browser contracts.
 - `docs/solutions/test-failures/2026-10-28-204324-one-day-chart-tests-need-recorded-harvest.md`, scheduled coverage fixture requirements.
 
+
+
+## Integrated verification
+
+The local review identified three release-path failures. A live editorial deadline could abort General even with prepared panels ready. The chart fallback could repeat a full build every time the cache missed. An unrelated materialization failure could skip the independent publisher. The integrated code isolates live editorial budgets, reuses a bounded chart fallback only while its source generation and bucket remain valid, and preserves both maintenance error reporting and independent publication attempts.
+
+Focused PostgreSQL and Chromium checks passed the placement, cursor, retraction, fallback, visibility, and locale cases. A separate production smoke sampled the five routes once each before deployment. General returned an application HTTP 503 after 13.6 seconds. The other pages returned HTTP 200. The smoke is a live observation and uses different conditions from the paired fixture benchmark.
+
+## Production rollout
+
+1. After the exact release SHA passes the Homepage counts regression net, provision the dedicated Oregon Key Value with the private network, `noeviction` and journal/snapshot persistence. Bind `PREPARED_READER_CACHE_URL` only to the production counts cron and web service, with both web read flags initially off. Preserve all other environment settings and scheduled jobs.
+2. Promote the exact reviewed SHA and verify the web and `pushinweight-home-counts` deployments both report it. Confirm the next natural counts run publishes all required variants. If priming sooner is necessary, use `python manage.py prepare_reader_components` as a one-off on the exact counts image. Avoid manually triggering the recurring job while a run is active because Render cancels that run when starting another.
+3. Verify the cache entries authorize open-brand scopes and carry current build cutoffs. Enable `PREPARED_READER_HOME_ENABLED` on web and redeploy that same SHA. Verify a default request, a matching poll, and the normal live path for a changed selection. Once homepage reads are verified, enable `PREPARED_READER_GENERAL_ENABLED` on web. Verify all four panels and a live Refresh and More request where available.
+4. Roll back either reader by setting its flag false and redeploying the same web revision. Existing PostgreSQL data and scheduled collection continue running. Redis payloads expire within 30 minutes. The scheduled writer can remain active during a read rollback while it is healthy.
+
+[Render one-off jobs](https://render.com/docs/one-off-jobs) · [Render cron behavior](https://render.com/docs/cronjobs)
+
 ## Delivery Exceptions
 
 The owner authorized implementation and production deployment on December 3. Shared staging serves the separate Pulse trial at `5e50d8c4`. Use the occupied-staging default in AGENTS.md and verify independently against isolated fixture PostgreSQL, shared test Redis and two web processes. Direct promotion requires a successful Homepage counts regression net on the exact candidate.

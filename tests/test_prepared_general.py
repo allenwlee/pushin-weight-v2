@@ -181,3 +181,26 @@ def test_prepared_general_recovers_only_the_unavailable_panel_in_browser(live_se
                 page.close()
         finally:
             browser.close()
+
+
+@override_settings(PREPARED_READER_GENERAL_ENABLED=True)
+def test_prepared_general_retains_panels_when_live_editorial_times_out(client, monkeypatch):
+    classified_post("7800")
+    records = dict(_build(section) for section in general_views.SECTIONS)
+    monkeypatch.setattr(general_views, "reader_store", lambda: SimpleNamespace(
+        read_many=lambda keys, now: {key: records[key] for key in keys}
+    ))
+    monkeypatch.setattr(general_views.timezone, "now", lambda: NOW)
+    monkeypatch.setattr(general_views, "editorial_access", lambda request: SimpleNamespace(chatter=SimpleNamespace(enabled=False)))
+
+    def editorial(config, *, track, **options):
+        if track == "chatter":
+            raise GeneralReadTimeout("delayed published editorial read")
+        return {"items": [], "locale": "en", "requested_locale": "en"}
+
+    monkeypatch.setattr(general_views, "editorial_feed", editorial)
+    response = client.get("/general/?lang=en", secure=True)
+    assert response.status_code == 200
+    assert response.context["panels"]["jobs"]["items"][0]["id"] == "7800"
+    assert response.context["editorial"]["chatter"]["status"] == "unavailable"
+    assert response.context["editorial"]["pulse"]["status"] == "empty"

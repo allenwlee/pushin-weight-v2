@@ -17,10 +17,9 @@ log = logging.getLogger(__name__)
 MAX_AGE = timedelta(minutes=30)
 MAX_BYTES = 512 * 1024
 LEASE_SECONDS = 120
-KINDS = frozenset({
-    "home-chart", "home-feed", "general-calendar", "general-free",
-    "general-jobs", "general-moving",
-})
+HOME_KINDS = ("home-chart", "home-feed")
+GENERAL_KINDS = ("general-calendar", "general-free", "general-jobs", "general-moving")
+KINDS = frozenset((*HOME_KINDS, *GENERAL_KINDS))
 LOCALES = ("en", "zh-hans", "ja")
 _PREFIX = "pw:prepared-reader:v1"
 

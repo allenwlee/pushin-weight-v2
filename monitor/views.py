@@ -125,7 +125,9 @@ from core.product_vocabulary import product_type_choices
 from core.u18a_activation import enabled_audience_topics
 from core.u18a_activation import is_enabled as u18a_enabled
 from monitor.country_flags import COUNTRY_FLAG_CODES, country_flag_symbol_id
-from monitor.prepared_reader_components import ComponentKey, reader_store
+from monitor.prepared_reader_components import (
+    HOME_KINDS, LOCALES as PREPARED_LOCALES, ComponentKey, PreparedRecord, reader_store,
+)
 from x_monitor.translator import SOURCE_SCRIPT_TAGS, TRUSTED_SOURCE_LANGS, normalize_display_language, post_source_language
 
 log = logging.getLogger(__name__)
@@ -2815,9 +2817,7 @@ def _normalize_home_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
             unavailable.append(_HOME_PROMOTION_FILTER)
             normalized[_HOME_PROMOTION_FILTER] = "off"
     else:
-        normalized[_HOME_PROMOTION_FILTER] = (
-            "off" if u18a_enabled("untracked_brand_promotions") else "any"
-        )
+        normalized[_HOME_PROMOTION_FILTER] = _default_home_promotion()
     if "unsanctioned" in source:
         legacy_mode = source["unsanctioned"]
         if legacy_mode in {"off", "only", "any"}:
@@ -3098,9 +3098,7 @@ def _post_matches_filter(post: dict[str, Any], filters: dict[str, Any]) -> bool:
     if legacy_mode == "only" and not legacy_flagged:
         return False
 
-    mode = filters.get(_HOME_PROMOTION_FILTER) or (
-        "off" if u18a_enabled("untracked_brand_promotions") else "any"
-    )
+    mode = filters.get(_HOME_PROMOTION_FILTER) or _default_home_promotion()
     promotion_keys = set(post.get("untracked_brand_promotions") or [])
     if isinstance(mode, list):
         if not promotion_keys.intersection(mode):
@@ -3991,6 +3989,10 @@ def _clear_home_pulse_cache() -> None:
         _HOME_CHART_CACHE.clear()
         _HOME_PULSE_CACHE.clear()
         _STAGING_REVIEW_CLOCK_CACHE = None
+    cache.delete_many([
+        f"home:prepared-fallback:{locale}{suffix}"
+        for locale in PREPARED_LOCALES for suffix in ("", ":cooldown")
+    ])
 
 
 def _build_home_pulse_payload(
@@ -4204,7 +4206,6 @@ def _home_canonical_url(
 _HOME_MISS_SECONDS = 1.0
 _HOME_CHART_MISS_SLOT = BoundedSemaphore()
 _HOME_FEED_MISS_SLOT = BoundedSemaphore()
-_PREPARED_HOME_KINDS = ("home-chart", "home-feed")
 
 
 def _open_home_brand_keys(brands):
@@ -4216,14 +4217,15 @@ def _default_home_promotion():
     return "off" if u18a_enabled("untracked_brand_promotions") else "any"
 
 
-def _prepared_home_scope(filters, window_days, locale, *, brands=None):
+def _prepared_home_scope(filters, window_days, locale, *, brands=None, normalized=None):
     """Match the open lens and only inputs with the same data semantics."""
     if not settings.PREPARED_READER_HOME_ENABLED or window_days != HOME_WINDOW_DEFAULT:
         return None
     chosen = filters.get("brands")
     if not isinstance(chosen, (list, tuple)):
         return None
-    normalized = _normalize_home_filters(filters)
+    if normalized is None:
+        normalized = _normalize_home_filters(filters)
     promotion = _default_home_promotion()
     if (
         normalized["_unavailable_filters"]
@@ -4250,37 +4252,49 @@ def _home_chart_generation():
     ).first()
 
 
+
+def _prepare_home_chart_data(filters, locale, brands, now, generation):
+    if generation is None:
+        raise EachChartUnavailable("Homepage chart source generation is unavailable")
+    chart = _build_home_chart_payload(
+        HOME_WINDOW_DEFAULT, filters, now=now, locale=locale,
+        brand_projection=brands, tracked_only=True, prepare=True,
+    )
+    if _home_chart_generation() != generation:
+        raise EachChartUnavailable("Homepage chart sources changed during preparation")
+    return {
+        "chart": chart,
+        "generation": generation,
+        "brands": brands,
+        "promotion": _default_home_promotion(),
+    }
+
+
 def build_prepared_home(kind, locale, now):
     """Build one open-lens component without recording visitor demand."""
     brands = _build_brands_context(locale, tracked_only=True)
     open_keys = _open_home_brand_keys(brands)
     filters = {"brands": open_keys, "window": HOME_WINDOW_DEFAULT}
     key = ComponentKey(kind, locale, tuple(open_keys))
-    promotion = _default_home_promotion()
     if kind == "home-chart":
-        generation = _home_chart_generation()
-        if generation is None:
-            raise EachChartUnavailable("Homepage chart source generation is unavailable")
-        chart = _build_home_chart_payload(
-            HOME_WINDOW_DEFAULT, filters, now=now, locale=locale,
-            brand_projection=brands, tracked_only=True, prepare=True,
-        )
-        if _home_chart_generation() != generation:
-            raise EachChartUnavailable("Homepage chart sources changed during preparation")
-        data = {"chart": chart, "generation": generation, "brands": brands}
+        data = _prepare_home_chart_data(filters, locale, brands, now, _home_chart_generation())
     elif kind == "home-feed":
         rows, _, has_more, _ = _feed_page_wire(
             locale=locale, window_days=HOME_WINDOW_DEFAULT, filters=filters,
             now=now, include_geography=True,
         )
-        data = {"refs": [[row["row_key"], row["created_at"]] for row in rows], "has_more": has_more}
+        data = {
+            "refs": [[row["row_key"], row["created_at"]] for row in rows],
+            "has_more": has_more,
+            "promotion": _default_home_promotion(),
+        }
     else:
         raise ValueError(f"Unsupported prepared homepage component {kind}")
-    return key, {**data, "promotion": promotion}, None
+    return key, data, None
 
 
-def _restore_prepared_home_chart(record, brands, normalized, locale, now):
-    if record is None:
+def _restore_prepared_home_chart(record, brands, normalized, locale, now, generation):
+    if record is None or not record.cutoff <= now < record.valid_until:
         return None
     data = record.data
     chart = data.get("chart")
@@ -4289,17 +4303,33 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now):
         or data.get("brands") != brands
         or data.get("promotion") != normalized[_HOME_PROMOTION_FILTER]
         or data.get("generation") is None
-        or data["generation"] != _home_chart_generation()
+        or data["generation"] != generation
     ):
         return None
-    payload = deepcopy(chart)
+    days, series, totals = chart.get("days"), chart.get("series"), chart.get("totals")
+    pulse = chart.get("pulse")
+    computed_at = chart.get("computed_at")
+    if (
+        chart.get("window_days") != HOME_WINDOW_DEFAULT
+        or chart.get("granularity") != "minute"
+        or computed_at != record.cutoff.isoformat()
+        or not isinstance(days, list) or not days
+        or not isinstance(series, dict) or not isinstance(totals, dict)
+        or series.keys() != totals.keys()
+        or any(not isinstance(values, list) or len(values) != len(days) for values in series.values())
+        or not isinstance(pulse, dict) or not isinstance(pulse.get("entries"), list)
+    ):
+        return None
     try:
-        days = payload["days"]
         start = datetime.fromisoformat(days[0])
         end = datetime.fromisoformat(days[-1]) + timedelta(minutes=5)
-        series, totals, computed_at = payload["series"], payload["totals"], payload["computed_at"]
-    except (IndexError, KeyError, TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+    if start.tzinfo is None or end.tzinfo is None or start >= end:
+        return None
+    series = {brand: values.copy() for brand, values in series.items()}
+    totals = totals.copy()
+    payload = {**chart, "series": series, "totals": totals}
     _add_home_chart_jobs(
         series, totals, window_days=HOME_WINDOW_DEFAULT, normalized=normalized,
         start=start, end=end, days=days, bucket_tzinfo=UTC,
@@ -4318,24 +4348,49 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
             window_days, filters, locale=locale, brand_projection=brands,
             bucket_timezone=bucket_timezone, tracked_only=True,
         )
-    _, brands, normalized = scope
+    scope_brands, brands, normalized = scope
+    cache_locale = ComponentKey("home-chart", locale, scope_brands).locale
+    fallback_key = f"home:prepared-fallback:{cache_locale}"
+    cooldown_key = f"{fallback_key}:cooldown"
     with transaction.atomic(), EachRequestBudget(seconds=_HOME_MISS_SECONDS) as budget, budget.query_scope():
-        cached = _restore_prepared_home_chart(record, brands, normalized, locale, now)
+        generation = _home_chart_generation()
+        cached = _restore_prepared_home_chart(record, brands, normalized, locale, now, generation)
         if cached is not None:
             return cached
-        if not _HOME_CHART_MISS_SLOT.acquire(blocking=False):
+        fallback = cache.get(fallback_key)
+        cached = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
+        if cached is not None:
+            return cached
+        if cache.get(cooldown_key) or not _HOME_CHART_MISS_SLOT.acquire(blocking=False):
             raise EachChartUnavailable("Homepage chart live reader is busy")
         try:
-            return _build_home_chart_payload(
-                window_days, filters, now=now, locale=locale, brand_projection=brands,
-                tracked_only=True, fresh=True,
+            if generation is None:
+                return _build_home_chart_payload(
+                    window_days, filters, now=now, locale=locale, brand_projection=brands,
+                    tracked_only=True, fresh=True,
+                )
+            from monitor.harvest_coverage import closed_five_minute_boundary
+
+            data = _prepare_home_chart_data(filters, locale, brands, now, generation)
+            expires = min(
+                now + timedelta(seconds=_HOME_PULSE_CACHE_TTL_SECONDS),
+                closed_five_minute_boundary(now) + timedelta(minutes=5),
             )
+            fallback = PreparedRecord(now, expires, now, data)
+            payload = _restore_prepared_home_chart(fallback, brands, normalized, locale, now, generation)
+            if payload is None:
+                raise EachChartUnavailable("Homepage chart fallback is unavailable")
+            cache.set(fallback_key, fallback, timeout=_HOME_PULSE_CACHE_TTL_SECONDS)
+            return payload
+        except EachChartUnavailable:
+            cache.set(cooldown_key, True, timeout=3)
+            raise
         finally:
             _HOME_CHART_MISS_SLOT.release()
 
 
 def _home_chart_endpoint(window_days, filters, requested_filters, locale, *, bucket_timezone="UTC"):
-    scope = _prepared_home_scope(requested_filters, window_days, locale)
+    scope = _prepared_home_scope(requested_filters, window_days, locale, normalized=filters)
     store = reader_store() if scope is not None else None
     if store is None:
         return _home_chart_component(window_days, filters, locale, bucket_timezone=bucket_timezone)
@@ -4376,7 +4431,7 @@ def home(request: HttpRequest) -> HttpResponse:
 
     scope = _prepared_home_scope(initial_filters, window_days, locale, brands=brands_data)
     store = reader_store() if scope is not None else None
-    chart_failed = feed_failed = False
+    feed_failed = False
     if store is None:
         feed_rows, feed_cursor, feed_has_more, _ = _feed_page_wire(
             locale=locale, window_days=window_days, filters=initial_filters, include_geography=True,
@@ -4388,7 +4443,7 @@ def home(request: HttpRequest) -> HttpResponse:
     else:
         now = _dashboard_now()
         chart_key, feed_key = (
-            ComponentKey(kind, locale, scope[0]) for kind in _PREPARED_HOME_KINDS
+            ComponentKey(kind, locale, scope[0]) for kind in HOME_KINDS
         )
         records = store.read_many([chart_key, feed_key], now)
         try:
@@ -4398,7 +4453,6 @@ def home(request: HttpRequest) -> HttpResponse:
         except EachChartUnavailable:
             log.warning("Homepage chart did not complete within its serving allowance")
             initial_chart_payload = None
-            chart_failed = True
         try:
             feed_rows, feed_cursor, feed_has_more, _ = _home_feed_component(
                 window_days, initial_filters, locale, scope, records.get(feed_key), now,
@@ -4432,7 +4486,7 @@ def home(request: HttpRequest) -> HttpResponse:
             "has_more": feed_has_more,
             "unavailable": feed_failed,
         },
-        "chart_unavailable": chart_failed,
+        "chart_unavailable": initial_chart_payload is None,
         "prepared_default_policy": (
             store is not None and "unsanctioned" not in requested_filters
             and "unsanctioned" not in initial_filters

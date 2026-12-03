@@ -25,6 +25,7 @@ def prepared(monkeypatch):
             cutoff=NOW, published_at=NOW,
             valid_until=valid_until or NOW + timedelta(minutes=30), data=data,
         )
+        return records[key]
 
     def read_many(keys, now):
         return {
@@ -84,6 +85,32 @@ def test_source_correction_invalidates_chart_and_missing_feed_does_not_remove_ch
         assert response.context["feed"]["rows"][0]["row_key"] == f"p:{post.pk}"
         post.delete()
         assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 0
+
+
+
+def test_chart_miss_reuses_bounded_fallback_until_a_source_change(chart_context, prepared):
+    client, brand = chart_context
+    _post(brand, "fallback-first", NOW - timedelta(minutes=12))
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+        patch.object(views, "_build_home_chart_payload", wraps=views._build_home_chart_payload) as build,
+    ):
+        for _ in range(3):
+            assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 1
+        build.assert_called_once()
+
+        _post(brand, "fallback-second", NOW - timedelta(minutes=11))
+        assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 2
+        assert build.call_count == 2
+
+
+def test_malformed_prepared_chart_falls_back_to_live(chart_context, prepared):
+    client, brand = chart_context
+    _post(brand, "prepare-invalid-chart", NOW - timedelta(minutes=15))
+    record = prepared("home-chart")
+    record.data["chart"]["series"] = ["not a series map"]
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 1
 
 
 def test_prepared_feed_continuation_preserves_first_window(chart_context, prepared):
