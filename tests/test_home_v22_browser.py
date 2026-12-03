@@ -6574,9 +6574,21 @@ class HomeV22MetadataParityBrowserTests(StaticLiveServerTestCase):
                             trigger_rect["x"] - (popover_rect["x"] + popover_rect["width"]),
                         )
                         self.assertGreaterEqual(clearance, 11.5)
-                        self.assertGreater(
-                            popover.locator('.inspection-visual svg').evaluate('node => node.getBoundingClientRect().width'),
-                            globe.locator('svg').evaluate('node => node.getBoundingClientRect().width'),
+                        # Pointer events can replace the tooltip's cloned SVG.
+                        # Measure the current tooltip and trigger in the same frame.
+                        page.wait_for_function(
+                            """tweetId => {
+                                const row = document.querySelector('[data-tweet-id="' + CSS.escape(tweetId) + '"]');
+                                const globe = row?.querySelector('.post-language-tag.processing-status');
+                                const popover = document.getElementById('pw-feed-inspection-popover');
+                                const original = globe?.querySelector('svg');
+                                const enlarged = popover?.querySelector('.inspection-visual svg');
+                                return globe?.getAttribute('aria-describedby') === popover?.id
+                                    && original && enlarged
+                                    && enlarged.getBoundingClientRect().width > original.getBoundingClientRect().width;
+                            }""",
+                            arg=self.fixture["replacement_id"],
+                            timeout=5_000,
                         )
                         follower = row.locator('.follower-magnitude')
                         follower.hover()
