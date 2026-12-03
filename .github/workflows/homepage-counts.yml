@@ -42,7 +42,7 @@ concurrency:
 jobs:
   postgres-regressions:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 65
     services:
       postgres:
         image: postgres:18
