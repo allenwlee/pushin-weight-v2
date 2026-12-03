@@ -1,0 +1,133 @@
+{
+  "records": {
+    "home-chart": {
+      "identity": [
+        "home-chart",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00"
+    },
+    "home-feed": {
+      "identity": [
+        "home-feed",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00",
+      "last_reference": [
+        "p:u3-post-2",
+        "2026-12-03T03:19:00+00:00"
+      ],
+      "has_more": false
+    },
+    "general-calendar": {
+      "identity": [
+        "general-calendar",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00"
+    },
+    "general-free": {
+      "identity": [
+        "general-free",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00"
+    },
+    "general-jobs": {
+      "identity": [
+        "general-jobs",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00"
+    },
+    "general-moving": {
+      "identity": [
+        "general-moving",
+        "en",
+        [
+          "deepseek",
+          "ernie",
+          "minimax",
+          "moonshot_kimi",
+          "qwen"
+        ]
+      ],
+      "cutoff": "2026-12-03T04:15:00+00:00",
+      "published_at": "2026-12-03T04:15:00+00:00",
+      "valid_until": "2026-12-03T04:45:00+00:00"
+    }
+  },
+  "probes": {
+    "http://127.0.0.1:58643": {
+      "homepage": "2026-12-03T04:15:00+00:00",
+      "matching_chart_poll": "2026-12-03T04:15:00+00:00",
+      "different_brand_chart": "2026-12-03T04:15:02.195463+00:00",
+      "homepage_feed_rows": 2,
+      "signed_continuation": false,
+      "general_panel_cutoffs": [
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00"
+      ]
+    },
+    "http://127.0.0.1:58644": {
+      "homepage": "2026-12-03T04:15:00+00:00",
+      "matching_chart_poll": "2026-12-03T04:15:00+00:00",
+      "different_brand_chart": "2026-12-03T04:15:02.663496+00:00",
+      "homepage_feed_rows": 2,
+      "signed_continuation": false,
+      "general_panel_cutoffs": [
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00",
+        "2026-12-03T04:15:00+00:00"
+      ]
+    }
+  }
+}

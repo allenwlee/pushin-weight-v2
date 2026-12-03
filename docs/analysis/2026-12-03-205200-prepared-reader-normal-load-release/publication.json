@@ -1,0 +1,105 @@
+{
+  "home-chart": {
+    "identity": [
+      "home-chart",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.001205+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00",
+    "source_coverage": {
+      "run_id": "021ea05e-6e15-4779-8197-465a843fdfda",
+      "searched_through": "2026-12-03T04:15:00+00:00",
+      "completed_at": "2026-12-03T04:17:01.036182+00:00",
+      "chart_end_at": "2026-12-03T04:15:00+00:00"
+    },
+    "source_settlement_to_publication_seconds": 299.965023
+  },
+  "home-feed": {
+    "identity": [
+      "home-feed",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.181260+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00"
+  },
+  "general-calendar": {
+    "identity": [
+      "general-calendar",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.349402+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00"
+  },
+  "general-free": {
+    "identity": [
+      "general-free",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.384478+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00"
+  },
+  "general-jobs": {
+    "identity": [
+      "general-jobs",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.410133+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00"
+  },
+  "general-moving": {
+    "identity": [
+      "general-moving",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:00.917733+00:00",
+    "published_at": "2026-12-03T04:22:01.427263+00:00",
+    "valid_until": "2026-12-03T04:52:00.917733+00:00"
+  }
+}

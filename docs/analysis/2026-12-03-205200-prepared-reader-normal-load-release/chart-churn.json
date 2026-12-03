@@ -1,0 +1,42 @@
+{
+  "revision": "aa57a30808934ca0343444457c9b425d59e27f1d",
+  "duration_method": "Loopback 1.25 s PostgreSQL pg_sleep on live chart builds in a separate test app process",
+  "initial_http_status": 200,
+  "initial_response_contains_chart_retry": true,
+  "initial_response_contains_feed_rows": true,
+  "automatic_chart_http_status": 200,
+  "automatic_chart_selected_same_open_brands": true,
+  "automatic_chart_requested_ms": 1238.8755409047008,
+  "chart_reply_ms_from_automatic_request": 1445.7016671076417,
+  "homepage_useful_ms": 2730,
+  "primed_chart": {
+    "cutoff": "2026-12-03T04:15:00+00:00",
+    "generation": 225,
+    "open_brands": [
+      "deepseek",
+      "ernie",
+      "minimax",
+      "moonshot_kimi",
+      "qwen"
+    ]
+  },
+  "generation_before_open": 226,
+  "additional_committed_generations": [
+    227,
+    228,
+    229
+  ],
+  "live_chart_computed_at": "2026-12-03T04:15:03.634629+00:00",
+  "prepared_record_after_recovery": {
+    "cutoff": "2026-12-03T04:15:00+00:00",
+    "generation": 225,
+    "open_brands": [
+      "deepseek",
+      "ernie",
+      "minimax",
+      "moonshot_kimi",
+      "qwen"
+    ]
+  },
+  "provider_requests": 0
+}

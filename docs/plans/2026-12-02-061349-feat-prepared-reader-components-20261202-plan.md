@@ -1,6 +1,7 @@
 ---
 title: Prepare reusable homepage and General components - Plan
 type: perf
+status: completed
 date: 2026-12-02
 artifact_contract: ce-unified-plan/v1
 artifact_readiness: implementation-ready
@@ -128,6 +129,13 @@ The four panel readers and the live Refresh and More paths passed 92 isolated Po
 
 After the final application changes, run the First-load Measurement Protocol again on the final candidate. Save and link the final report, raw timings, and paired comparison here before closing U4. Repeat the full route list, including comparison pages.
 
+**Final measurement artifacts** [Paired first-load report for all five pages and both device profiles](../analysis/2026-12-03-205000-prepared-reader-first-load-release/README.md) · [200 final browser attempts](../analysis/2026-12-03-205000-prepared-reader-first-load-release/attempts.csv) · [Measurement conditions](../analysis/2026-12-03-205000-prepared-reader-first-load-release/conditions.json).
+
+**Normal-load validation** [Homepage-only rehearsal](../analysis/2026-12-03-191000-prepared-reader-normal-load-home-only/README.md) · [Final paired two-instance workload and raw observations](../analysis/2026-12-03-205200-prepared-reader-normal-load-release/README.md). Application source revision `aa57a30808934ca0343444457c9b425d59e27f1d` served all 150 fresh visits within 2.5 seconds and completed 1,500 successful polls across 50 visible tabs. Desktop useful-content p75 went from 594 to 418 ms on Homepage and 515 to 379 ms on General. Mobile p75 went from 546 to 420 ms on Homepage and 345 to 292 ms on General. The 200 final quiet first visits all returned HTTP 200.
+
+A separate forced-delay regression rejected a stale chart, kept the feed visible, and automatically recovered the chart while further source writes committed. Chart and feed were both visible 2.73 seconds after navigation, including the injected delay. The shared Redis chart retained its original generation. [Recovery run](../analysis/2026-12-03-205200-prepared-reader-normal-load-release/README.md)
+
+
 ## Verification Contract
 
 Use an isolated PostgreSQL test database and current browser declarations. Run focused pytest for the files named above, the existing chart range and General reader coverage, and the affected and candidate UI assurance gates per `.claude/skills/fix-ui/SKILL.md`. For 24-hour chart fixtures include a recorded scheduled harvest and finalized data coverage. Compare per-route TTFB, time to first useful component, time to all components, database calls and time, cache hit rate, publication lag, and worker timeouts. Check both server-rendered output and automatic refresh endpoint behavior. Test boundary and error cases before changing flags. Keep production collection running. The staging workload overlaps a fixture-driven harvest replay with no provider calls or changes to scheduled staging jobs. Invoke the provider-free publisher explicitly through the staging test harness. Use two isolated app processes against the same test cache when shared staging cannot host two web instances. No production load generation is part of this plan.
@@ -169,7 +177,11 @@ Measure the default anonymous view of each primary public page. Homepage and Gen
 
 The local review identified three release-path failures. A live editorial deadline could abort General even with prepared panels ready. The chart fallback could repeat a full build every time the cache missed. An unrelated materialization failure could skip the independent publisher. The integrated code isolates live editorial budgets, reuses a bounded chart fallback only while its source generation and bucket remain valid, and preserves both maintenance error reporting and independent publication attempts.
 
-Focused PostgreSQL and Chromium checks passed the placement, cursor, retraction, fallback, visibility, and locale cases. A separate production smoke sampled the five routes once each before deployment. General returned an application HTTP 503 after 13.6 seconds. The other pages returned HTTP 200. The smoke is a live observation and uses different conditions from the paired fixture benchmark.
+Focused PostgreSQL and Chromium checks passed the placement, cursor, retraction, fallback, visibility, and locale cases. A live Redis fixture probe served Homepage and General with their live builders disabled, expired only the Home feed key, and returned HTTP 200 with the chart and an independent feed Retry state. Turning off both read flags served both routes through their existing readers without touching Redis. A separate production smoke sampled the five routes once each before deployment. General returned an application HTTP 503 after 13.6 seconds. The other pages returned HTTP 200. The smoke is a live observation and uses different conditions from the paired fixture benchmark.
+
+The exact release revision passed 894 local tests and 412 subtests, with all 536 required PostgreSQL checks executed. Bridgewright assessed 5,215 Homepage, 73 General, 38 Dashboard Each, and 52 Chatter obligations in each placement. The same-revision performance attempt `08c826c7d74170ef585afca6` sealed clean and confirmed 32 real General feed requests per profile. The existing mobile homepage Lighthouse advisory measured 8.50 seconds under throttling against its 5-second target. The separate web-vitals lab measurement was 1.17 seconds. All blocking performance checks passed.
+
+[Successful GitHub regression net on the exact release revision](https://github.com/allenwlee/pushin-weight-v2/actions/runs/47089878868). An earlier run stopped at an exact Render service inventory assertion. The test-only update added the authorized reader cache to that inventory and preserved the queue-isolation assertions.
 
 ## Production rollout
 
@@ -179,6 +191,42 @@ Focused PostgreSQL and Chromium checks passed the placement, cursor, retraction,
 4. Roll back either reader by setting its flag false and redeploying the same web revision. Existing PostgreSQL data and scheduled collection continue running. Redis payloads expire within 30 minutes. The scheduled writer can remain active during a read rollback while it is healthy.
 
 [Render one-off jobs](https://render.com/docs/one-off-jobs) · [Render cron behavior](https://render.com/docs/cronjobs)
+
+
+### Initial live receipt
+
+Production main, web, and counts maintenance run revision `1c713db0db40a3bd4574691c11c99cc9cd8f95d9`. The private Oregon cache is `red-dc8l2rdg1s2s73aanua0`. The first provider-free prime published 17 variants, including all 12 General variants. A homepage-only retry published all six homepage variants. The live chart and its automatic poll reused the 20:29:07 JST publication. Switching to seven days returned live data.
+
+The first General browser visit returned 200 with Calendar and Free Stuff prepared, and Jobs and Who’s Moving in their independent Retry states. Live Jobs Refresh returned 200. A read-only production check confirmed all four cached selections were valid. The following page visit returned 200 in 2.69 seconds to first byte with 20 prepared cards in each panel. Both read flags were enabled at this point in the rollout.
+
+
+### Homepage activation correction
+
+The first scheduled maintenance run began at 20:37 JST and published 15 of 18 variants. All three homepage chart builds returned unavailable while source writes were arriving. A provider-free retry published the six homepage variants at a 20:39:47 cutoff. A later serving-process probe found the chart entry with source generation 1055252 and current generation 1055261. It rejected the cached value before running the sidecars. The ensuing one-second fallback returned the chart Retry state again on a 200 homepage.
+
+The homepage flag was disabled on revision `1c713db0`. A subsequent production load returned 200 with the live 21-brand chart. General stayed active. The next two natural counts runs published all 18 variants by 20:54:08 and 21:14:16 JST. The second run also refreshed all three canonical materializations. The 21:22 run again completed native counts and published 15 variants at 21:24:00, with the same three chart builds unavailable. The 21:38 and 21:53 runs published all 18 variants. At 22:12 the independent publisher again completed all 18 while the native Homepage counts command reported PostgreSQL query cancellation (SQLSTATE 57014). The corrected revision gives the chart endpoint a longer live-read allowance and starts the independent chart request when the first homepage response needs recovery. During a live source change, the Chart and Pulse read the same PostgreSQL snapshot. The live result may return from that snapshot. It enters the short local cache only when the current source generation still matches. Stored shared charts continue to require the exact source generation. The PostgreSQL regression reproduced the mixed Chart/Pulse counts before the snapshot fix and verified matching counts on both sides of a concurrent withdrawal.
+
+
+### Corrected candidate checks
+
+The correction passed 894 local tests and 412 subtests, including all 536 required PostgreSQL checks with zero skips. Bridgewright assessed all 5,215 Homepage, 73 General, 38 Dashboard Each, and 52 Chatter obligations in each placement. Sealed performance attempt `e2606554c9f048f46864fe15` passed every blocking check on application revision `aa57a30808934ca0343444457c9b425d59e27f1d`. Both General browser profiles made 32 feed requests. Mobile homepage Lighthouse still missed its 5-second advisory under lab throttling at 8.20 seconds. The separate web-vitals lab result was 1.15 seconds.
+
+The first hosted correction run passed the native database and compatibility checks, then hit the existing 40-minute job limit while executing browser cases. Commit `14832ee5217ae8276a6ccd85e50521f333fa575c` extends the hosted job limit to 65 minutes. The only changed path since the locally measured source is `.github/workflows/homepage-counts.yml`, where the job time limit is the only changed field. The local proof and paired measurements remain bound to their original source revision. [Timed-out hosted run](https://github.com/allenwlee/pushin-weight-v2/actions/runs/47099669515)
+
+The hosted retry completed the suite and reported one failure among 894 tests. The Japanese feed tooltip was visible immediately after feed replacement, but its cloned icon returned a zero-width measurement when the test read it separately from its trigger. The tooltip's pointer-events handler can recreate the cloned icon. The test now waits for the current icon and trigger to satisfy the same larger-icon requirement in a single rendered frame. The local targeted test passed three times after the adjustment. Commit `ade3bbfe4ab187e86a91c6e64ae1f431cd510fc0` changes only that browser test from `14832ee5`. [Hosted retry with the tooltip measurement failure](https://github.com/allenwlee/pushin-weight-v2/actions/runs/47106704704)
+
+The complete hosted regression net passed on `ade3bbfe4ab187e86a91c6e64ae1f431cd510fc0`. Production main fast-forwarded to that exact revision. [Successful exact hosted regression net](https://github.com/allenwlee/pushin-weight-v2/actions/runs/47112789231)
+
+
+### Corrected production activation
+
+Render web and the counts service both run `ade3bbfe4ab187e86a91c6e64ae1f431cd510fc0`. The counts activation is `dep-dc8nab4ipgvc73c9jjc0`. The guarded exact-image prime `job-dc8nbgek1f9s73fdbtig` published six of six homepage variants at the 22:59:51 JST cutoff. The existing private store and General flag were retained. Both read flags were verified enabled on the web deployment `dep-dc8nbv6q1p3s738l7fn0`.
+
+A fresh production homepage returned HTTP 200. The automatic recovery request returned HTTP 200 amid new source writes and drew 21 series. The chart and the first feed item were both visible after 4.70 seconds from navigation in this fallback sample. The automatic default poll and explicit switch to seven days then each returned HTTP 200. These production smoke timings include network and production workload.
+
+A fresh General page returned HTTP 200 with 20 prepared cards in each of Calendar, Free Stuff, Jobs, and Who’s Moving at the same 22:54:27 JST cutoff. Jobs More returned 20 new card IDs at that cutoff and preserved the original 20. The live Jobs Refresh returned HTTP 200.
+
+The first scheduled maintenance run on the corrected counts revision started at 23:07:29 JST and published all 18 variants at 23:11:49. The production anonymous chart rendered the exact 23:11:40 cutoff on initial load and on the automatic poll. The prepared chart and first feed row were visible in 1.92 seconds. The live seven-day switch also returned HTTP 200. No schema migrations or collection schedule changes were needed.
 
 ## Delivery Exceptions
 

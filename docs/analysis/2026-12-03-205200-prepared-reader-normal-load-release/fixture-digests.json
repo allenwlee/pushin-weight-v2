@@ -1,0 +1,11 @@
+{
+  "tests/each_performance_fixture.py": "e9d24950a316f04cd412a88218fa6cea5fe0a38129c80def9880d215113f86e9",
+  "tests/each_area_fixture.py": "8d3cce055fe70bf5551c15c0ed024b42fb7fb5a8830309093516d0421b6b8b2d",
+  "tests/golden/v22_mockup_fixture.json": "cade1fcef0b250df73fcd86a8e4364b81c8653ad45862cf88080a2ea9277daab",
+  "tests/fixtures/ui_assurance/each-fixture.json": "698946a4176a66fac8972c2f97c769dc4c88ccd2a240860f8e1d12fcb9a1d4c4",
+  "tests/fixtures/general_feed_contract.json": "f6578c8ae5822870bb6e99a368d85be10e5b7d16484e89db22b1fd7134425d88",
+  "tests/test_chatter_pool_readers.py": "3cffae9c4d2fcdf75be0df55383674c06a4033292d4713506aefc4d17f7cf883",
+  "tests/test_original_content_consideration.py": "4921d5a4cd610b5d4932c998613e5e76cb34e7e80a8378d85d76691e7d3bc03a",
+  "tests/test_pulse_readers.py": "11ff5d79211065583df8251f09b4db8da79a7201b8e28a7fd6db53dc061c7405",
+  "docs/analysis/2026-12-03-090000-prepared-reader-first-load-harness.py": "3ac46688f8804d9ba0babe41b53ff1432b21ad7d85c0a71ea08fe1b3624e26bd"
+}

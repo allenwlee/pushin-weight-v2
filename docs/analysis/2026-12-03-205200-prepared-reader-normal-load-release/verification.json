@@ -1,0 +1,40 @@
+{
+  "arrival_attempts": 150,
+  "first_useful_gates": {
+    "Homepage desktop": {
+      "attempts": 38,
+      "fast": 38,
+      "passed": true
+    },
+    "Homepage mobile": {
+      "attempts": 38,
+      "fast": 38,
+      "passed": true
+    },
+    "General desktop": {
+      "attempts": 37,
+      "fast": 37,
+      "passed": true
+    },
+    "General mobile": {
+      "attempts": 37,
+      "fast": 37,
+      "passed": true
+    }
+  },
+  "failed_arrivals": 0,
+  "arrival_502_or_503": 0,
+  "arrival_timeouts": 0,
+  "worker_timeouts": [],
+  "standing_poll_attempts": 1500,
+  "min_chart_or_feed_polls_per_standing_tab": 15,
+  "failed_polls": 0,
+  "workers_served": [
+    58643,
+    58644
+  ],
+  "stage_exit_codes": {
+    "harvest": 0,
+    "maintenance": 0
+  }
+}

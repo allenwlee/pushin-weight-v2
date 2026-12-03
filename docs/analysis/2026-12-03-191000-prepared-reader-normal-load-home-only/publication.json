@@ -1,0 +1,41 @@
+{
+  "home-chart": {
+    "identity": [
+      "home-chart",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:01.326745+00:00",
+    "published_at": "2026-12-03T04:22:01.410780+00:00",
+    "valid_until": "2026-12-03T04:52:01.326745+00:00",
+    "source_coverage": {
+      "run_id": "1d583f94-ba36-4542-94a2-e8e9debca3be",
+      "searched_through": "2026-12-03T04:15:00+00:00",
+      "completed_at": "2026-12-03T04:17:01.105368+00:00",
+      "chart_end_at": "2026-12-03T04:15:00+00:00"
+    },
+    "source_settlement_to_publication_seconds": 300.305412
+  },
+  "home-feed": {
+    "identity": [
+      "home-feed",
+      "en",
+      [
+        "deepseek",
+        "ernie",
+        "minimax",
+        "moonshot_kimi",
+        "qwen"
+      ]
+    ],
+    "cutoff": "2026-12-03T04:22:01.326745+00:00",
+    "published_at": "2026-12-03T04:22:01.639516+00:00",
+    "valid_until": "2026-12-03T04:52:01.326745+00:00"
+  }
+}

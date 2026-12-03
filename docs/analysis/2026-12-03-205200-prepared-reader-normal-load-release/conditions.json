@@ -1,0 +1,46 @@
+{
+  "revision": "aa57a30808934ca0343444457c9b425d59e27f1d",
+  "browser": "151.0.7922.34",
+  "host": "macOS-27.2.1-arm64-arm-64bit",
+  "profiles": {
+    "desktop": [
+      1440,
+      900
+    ],
+    "mobile": [
+      390,
+      844
+    ]
+  },
+  "anchor": "2026-12-03T04:15:00+00:00",
+  "fixtures": [
+    "tests/each_performance_fixture.py",
+    "tests/each_area_fixture.py",
+    "tests/golden/v22_mockup_fixture.json",
+    "tests/fixtures/ui_assurance/each-fixture.json",
+    "tests/fixtures/general_feed_contract.json",
+    "tests/test_chatter_pool_readers.py",
+    "tests/test_original_content_consideration.py",
+    "tests/test_pulse_readers.py",
+    "2026-12-03-090000-prepared-reader-first-load-harness.py"
+  ],
+  "harness_source_digest": "4f82c9acee96a7353ce1124869963af0b95c6cffb6971b04efaa803debb5c215",
+  "network": "unthrottled loopback with pinned scripts and other external browser requests blocked",
+  "animation": "reduced motion for all contexts to limit benchmark host rendering work",
+  "instance_origins": [
+    "http://127.0.0.1:58643",
+    "http://127.0.0.1:58644"
+  ],
+  "workers_each": 1,
+  "standing_homepage_tabs": 50,
+  "arrival_interval_seconds": 6,
+  "duration_seconds": 900,
+  "cache_state": "primed; Home=true, General=true",
+  "replay": {
+    "harvest_at_seconds": 120,
+    "posts": 208,
+    "maintenance_at_seconds": 420
+  },
+  "provider_calls": "disabled for both server-side transport and browser requests",
+  "standing_visible_at_end": 50
+}
