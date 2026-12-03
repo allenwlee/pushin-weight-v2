@@ -6,7 +6,9 @@ current classification; the identity of a public Post survives feed turnover.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+from math import isfinite
 from datetime import UTC, datetime
 from hashlib import sha256
 from urllib.parse import quote, urlsplit
@@ -46,6 +48,7 @@ from core.models import (
 )
 from monitor.general_budget import check_read_deadline
 from monitor.post_artifacts import SUPPORTED_CONTENT_LOCALES, read_post_content_many
+from monitor.prepared_reader_components import MAX_AGE, ComponentKey, PreparedRecord
 
 SECTIONS = {
     "calendar": "events",
@@ -54,6 +57,8 @@ SECTIONS = {
     "moving": "personnel_changes",
 }
 CURSOR_SALT = "monitor.general.v1"
+GENERAL_PAGE_SIZE = 20
+_TEMPORAL_SECTIONS = {"calendar", "free"}
 _RECENT_CLASSIFIED_SCAN_LIMIT = 100_000
 
 
@@ -411,11 +416,12 @@ def _temporal_timing_fact(row, section, *, as_of):
 _TEMPORAL_CANDIDATE_BATCH_SIZE = 512
 
 
-def _temporal_anchors(section, at):
+def _temporal_anchors(section, at, observe_transition=None):
     """Rank narrow facts without reading Post content or qualification state."""
     model = Event if section == "calendar" else Opportunity
     fields = ("start_value", "start_precision", "end_value", "end_precision") if section == "calendar" else ("open_value", "open_precision", "close_value", "close_precision")
-    facts, anchors = {}, {}
+    facts, anchors, transitions = {}, {}, {}
+    latest_useful_transition = at + MAX_AGE
 
     def link(post_id, fact):
         if post_id is None or fact["state"] in {"past", "closed", "cancelled"}:
@@ -423,12 +429,25 @@ def _temporal_anchors(section, at):
         previous = anchors.get(post_id)
         if previous is None or _fact_order(fact) < _fact_order(previous):
             anchors[post_id] = fact
+        if observe_transition is not None and fact["id"] in transitions:
+            observe_transition(post_id, transitions[fact["id"]])
 
     rows = model.objects.exclude(review_status="rejected").only("id", "source_post_id", "source_status", *fields).order_by("id")
     for row in rows.iterator(chunk_size=_TEMPORAL_CANDIDATE_BATCH_SIZE):
         check_read_deadline()
         fact = _temporal_timing_fact(row, section, as_of=at)
         facts[row.pk] = fact
+        if observe_transition is not None and fact["state"] not in {"past", "closed", "cancelled", "postponed"}:
+            nearest = min(
+                (
+                    transition for boundary in (fact["start"], fact["end"])
+                    if (transition := _parse_temporal(boundary["value"], boundary["precision"]))
+                    and at < transition < latest_useful_transition
+                ),
+                default=None,
+            )
+            if nearest is not None:
+                transitions[row.pk] = nearest
         link(row.source_post_id, fact)
     if section == "calendar":
         evidence = EventEvidence.objects.exclude(event__review_status="rejected").order_by().values_list("event_id", "source_post_id")
@@ -538,7 +557,7 @@ def _unlinked_temporal_candidates(section, signals, public_query, signal_query, 
     return dict(eligible.order_by("-fetched_at", "_sort_id").values_list("pk", "fetched_at")[:limit + 1])
 
 
-def _bounded_temporal_candidates(section, signals, brands, at, last, limit):
+def _bounded_temporal_candidates(section, signals, brands, at, last, limit, observe_transition):
     """Qualify ordered fact cohorts before hydrating only the selected cards."""
     if connection.vendor != "postgresql":
         return None
@@ -555,7 +574,7 @@ def _bounded_temporal_candidates(section, signals, brands, at, last, limit):
         signal_query = signals.order_by().values("post_id").query.sql_with_params()
     except EmptyResultSet:
         return {}, {}
-    anchors = _temporal_anchors(section, at)
+    anchors = _temporal_anchors(section, at, observe_transition)
     cohorts = {}
     for post_id, anchor in anchors.items():
         cohorts.setdefault(_fact_order(anchor)[:2], []).append(post_id)
@@ -621,36 +640,40 @@ def _recent_classified_candidates(signals, brands, at, last, limit):
     return dict(rows) if len(rows) > limit else None
 
 
-def _general_feed(
-    section, *, locale="en", brands=None, limit=20, cursor=None, as_of=None
-):
-    """Return a bounded page, ordered against the first request's fixed clock."""
-    if section not in SECTIONS or locale not in SUPPORTED_CONTENT_LOCALES:
-        raise ValueError("Unknown section or locale")
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
-        raise ValueError("limit must be between 1 and 50")
-    brands = sorted(set(brands)) if brands is not None else None
-    filters, at, last = _traversal(section, locale, brands, cursor, as_of)
+def _section_signals(section, brands):
     signals = current_signals().filter(post_type_id=SECTIONS[section])
-    if brands is not None:
-        signals = signals.filter(brand_id__in=brands)
+    return signals.filter(brand_id__in=brands) if brands is not None else signals
+
+
+def _rank_key(post_id, fetched, *, facts=None, timing=None):
+    prefix = []
+    if facts is not None:
+        if timing is None:
+            return None
+        selected = next((row for row in facts if row["id"] == timing["fact_id"]), None)
+        prefix = list(_fact_order(selected)[:2]) if selected else [2, 0]
+    return [*prefix, -fetched.timestamp(), str(post_id)]
+
+
+def _ranked_general_posts(section, brands, at, last, limit, *, observe_transition=None):
+    signals = _section_signals(section, brands)
     bounded = (
-        _bounded_temporal_candidates(section, signals, brands, at, last, limit)
-        if section in {"calendar", "free"}
-        else None
+        _bounded_temporal_candidates(section, signals, brands, at, last, limit, observe_transition)
+        if section in _TEMPORAL_SECTIONS else None
     )
-    recent_candidates = (
+    recent = (
         _recent_classified_candidates(signals, brands, at, last, limit)
         if section == "moving" else None
     )
-    if recent_candidates is not None:
-        candidates = recent_candidates
-        fact_ids = []
-    elif bounded is None:
+    if bounded is not None:
+        candidates, facts = bounded
+    elif recent is not None:
+        candidates, facts = recent, {}
+    else:
         eligible = public_posts().filter(
             pk__in=signals.values("post_id"), fetched_at__lte=at
         )
-        if section in {"jobs", "moving"}:
+        if section not in _TEMPORAL_SECTIONS:
             # Preserve the exact C-collated ordering in the sparse fallback.
             eligible = eligible.annotate(_sort_id=Collate("tweet_id", "C"))
             if last is not None:
@@ -661,72 +684,170 @@ def _general_feed(
                 )
             eligible = eligible.order_by("-fetched_at", "_sort_id")[: limit + 1]
         candidates = dict(eligible.values_list("pk", "fetched_at"))
-        fact_ids = list(candidates)
-    else:
-        candidates, _ = bounded
-    facts = bounded[1] if bounded is not None else (
-        temporal_facts(list(fact_ids), section, as_of=at)
-        if section in {"calendar", "free"}
-        else {}
-    )
+        if observe_transition is not None:
+            _temporal_anchors(section, at, observe_transition)
+        facts = temporal_facts(candidates, section, as_of=at) if section in _TEMPORAL_SECTIONS else {}
     timing = {pk: timing_anchor(rows) for pk, rows in facts.items()}
     ordered = []
     for pk, fetched in candidates.items():
-        if pk in timing:
-            if timing[pk] is None:
-                continue
-            selected = next(
-                (row for row in facts[pk] if row["id"] == timing[pk]["fact_id"]), None
-            )
-            prefix = list(_fact_order(selected)[:2]) if selected else [2, 0]
-        else:
-            prefix = []
-        ordered.append(([*prefix, -fetched.timestamp(), str(pk)], str(pk)))
+        key = _rank_key(pk, fetched, facts=facts.get(pk), timing=timing.get(pk))
+        if key is not None and (last is None or key > last):
+            ordered.append(key)
     ordered.sort()
-    if last is not None:
-        ordered = [(key, pk) for key, pk in ordered if key > last]
-    page = ordered[:limit]
-    if bounded is not None:
-        facts = temporal_facts([pk for _, pk in page], section, as_of=at)
-    posts = list(public_posts().filter(pk__in=[pk for _, pk in page]))
+    return ordered[:limit + 1], facts, timing, bounded is not None
+
+
+def _general_page(section, locale, filters, at, now, page, has_more, posts, facts, timing):
     documents = post_documents(posts, locale=locale, section=section)
-    if section in {"jobs", "moving"}:
-        facts = jobs_people_facts(list(documents), section, as_of=at, locale=locale)
-    for pk, document in documents.items():
-        document["facts"] = facts.get(pk, [])
-        document["timing"] = timing.get(pk)
-        document["age_seconds"] = max(0, (at - candidates[pk]).total_seconds())
+    if section not in _TEMPORAL_SECTIONS:
+        facts = jobs_people_facts(list(documents), section, as_of=now, locale=locale)
+    for post in posts:
+        document = documents[str(post.pk)]
+        document["facts"] = facts.get(post.pk, [])
+        document["timing"] = timing.get(post.pk)
+        document["age_seconds"] = max(0, (now - post.fetched_at).total_seconds())
         document["recent"] = section == "jobs" and document["age_seconds"] < 86400
-    next_cursor = None
-    if len(ordered) > limit:
-        next_cursor = signing.dumps(
-            {
-                "version": 2, "filters_sha256": _filter_fingerprint(filters),
-                "as_of": at.isoformat(), "last": page[-1][0],
-            },
-            salt=CURSOR_SALT,
-            compress=True,
-        )
     return {
         "section": section,
         "locale": locale,
         "as_of": at.isoformat(),
-        "items": [documents[pk] for _, pk in page],
-        "next_cursor": next_cursor,
+        "items": [documents[key[-1]] for key in page],
+        "next_cursor": signing.dumps(
+            {
+                "version": 2, "filters_sha256": _filter_fingerprint(filters),
+                "as_of": at.isoformat(), "last": page[-1],
+            },
+            salt=CURSOR_SALT,
+            compress=True,
+        ) if has_more else None,
     }
 
 
-def general_feed(section, *, locale="en", brands=None, limit=20, cursor=None, as_of=None):
-    """Read one page against a consistent snapshot when this call owns it."""
-    options = {"locale": locale, "brands": brands, "limit": limit, "cursor": cursor, "as_of": as_of}
+def _general_feed(section, *, locale, brands, limit, cursor, as_of):
+    """Return a bounded page, ordered against the first request's fixed clock."""
+    if section not in SECTIONS or locale not in SUPPORTED_CONTENT_LOCALES:
+        raise ValueError("Unknown section or locale")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
+        raise ValueError("limit must be between 1 and 50")
+    brands = sorted(set(brands)) if brands is not None else None
+    filters, at, last = _traversal(section, locale, brands, cursor, as_of)
+    ordered, facts, timing, bounded = _ranked_general_posts(section, brands, at, last, limit)
+    page = ordered[:limit]
+    ids = [key[-1] for key in page]
+    if bounded:
+        facts = temporal_facts(ids, section, as_of=at)
+    posts = list(public_posts().filter(pk__in=ids))
+    return _general_page(section, locale, filters, at, at, page, len(ordered) > limit, posts, facts, timing)
+
+
+@contextmanager
+def _general_snapshot(required):
     if (
-        section not in {"calendar", "free"}
-        or connection.vendor != "postgresql"
-        or connection.in_atomic_block
-        or not connection.get_autocommit()
+        required and connection.vendor == "postgresql"
+        and not connection.in_atomic_block and connection.get_autocommit()
     ):
-        return _general_feed(section, **options)
-    with transaction.atomic():
-        with connection.cursor() as db_cursor:
-            db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return _general_feed(section, **options)
+        with transaction.atomic():
+            with connection.cursor() as db_cursor:
+                db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield
+    else:
+        yield
+
+
+def general_feed(section, *, locale="en", brands=None, limit=GENERAL_PAGE_SIZE, cursor=None, as_of=None):
+    """Read one page against a consistent snapshot when this call owns it."""
+    with _general_snapshot(section in _TEMPORAL_SECTIONS):
+        return _general_feed(section, locale=locale, brands=brands, limit=limit, cursor=cursor, as_of=as_of)
+
+
+def build_prepared_general(kind, locale, now):
+    """Rank one complete default public page without serializing private display data."""
+    from monitor.general_views import general_open_brands
+
+    section = kind.removeprefix("general-")
+    locale = "zh-cn" if ComponentKey(kind, locale, ()).locale == "zh-hans" else locale
+    if section not in SECTIONS:
+        raise ValueError("Unknown General component")
+    transitions = {}
+
+    def observe_transition(post_id, transition):
+        transitions[post_id] = min(transition, transitions.get(post_id, transition))
+
+    with _general_snapshot(section in _TEMPORAL_SECTIONS):
+        brands = sorted(general_open_brands(locale))
+        rows, _, _, _ = _ranked_general_posts(
+            section, brands, now, None, GENERAL_PAGE_SIZE,
+            observe_transition=observe_transition if section in _TEMPORAL_SECTIONS else None,
+        )
+        # Include off-page candidates, but ignore schedule records whose posts
+        # cannot enter this public section at the fixed cutoff.
+        valid_until = None
+        if transitions:
+            eligible_transitions = _eligible_general_posts(section, brands, transitions, now)
+            valid_until = min(
+                (transitions[pk] for pk in eligible_transitions.values_list("pk", flat=True)),
+                default=None,
+            )
+    return ComponentKey(kind, locale, tuple(brands)), {
+        "rows": rows[:GENERAL_PAGE_SIZE], "has_more": len(rows) > GENERAL_PAGE_SIZE,
+    }, valid_until
+
+
+def _prepared_rows(data, section):
+    rows = data.get("rows")
+    more = data.get("has_more")
+    width = 4 if section in _TEMPORAL_SECTIONS else 2
+    if (
+        type(more) is not bool or not isinstance(rows, list)
+        or len(rows) > GENERAL_PAGE_SIZE or (more and len(rows) != GENERAL_PAGE_SIZE)
+        or any(
+            not isinstance(row, list) or len(row) != width
+            or not isinstance(row[-1], str) or not row[-1]
+            or any((type(value) is not int and (type(value) is not float or not isfinite(value))) for value in row[:-1])
+            for row in rows
+        )
+        or rows != sorted(rows) or len({row[-1] for row in rows}) != len(rows)
+    ):
+        return None
+    return rows, more
+
+
+def _eligible_general_posts(section, brands, ids, at):
+    eligible = _section_signals(section, brands).filter(post_id__in=ids)
+    return public_posts().filter(pk__in=ids, fetched_at__lte=at).filter(pk__in=eligible.values("post_id"))
+
+
+def read_prepared_general(key: ComponentKey, record: PreparedRecord, *, now: datetime, limit: int = GENERAL_PAGE_SIZE):
+    """Hydrate current public cards from a prepared order, keeping its cursor clock."""
+    section = key.kind.removeprefix("general-")
+    if section not in SECTIONS or not 1 <= limit <= GENERAL_PAGE_SIZE:
+        raise ValueError("Unknown General component or display limit")
+    locale = "zh-cn" if key.locale == "zh-hans" else key.locale
+    if not record.cutoff <= record.published_at <= now < record.valid_until:
+        return None
+    prepared = _prepared_rows(record.data, section)
+    if prepared is None:
+        return None
+    rows, more = prepared
+    page = rows[:limit]
+    row_ids = [row[-1] for row in page]
+    brands = list(key.brands)
+    filters, at, _ = _traversal(section, locale, brands, None, record.cutoff)
+    temporal = section in _TEMPORAL_SECTIONS
+    with _general_snapshot(True):
+        posts = list(_eligible_general_posts(section, brands, row_ids, at))
+        if len(posts) != len(page):
+            return None
+        facts = temporal_facts(row_ids, section, as_of=now) if temporal else {}
+        timing = {pk: timing_anchor(values) for pk, values in facts.items()}
+        keys = {
+            str(post.pk): _rank_key(
+                post.pk, post.fetched_at, facts=facts.get(post.pk), timing=timing.get(post.pk)
+            )
+            for post in posts
+        }
+        if any(keys[row[-1]] != row for row in page):
+            return None
+        return _general_page(
+            section, locale, filters, at, now, page, more or len(rows) > limit, posts, facts, timing
+        )

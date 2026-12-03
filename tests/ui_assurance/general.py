@@ -43,6 +43,7 @@ def product_identity():
         ROOT / "uv.lock",
         ROOT / "monitor/general_readers.py",
         ROOT / "monitor/general_budget.py",
+        ROOT / "monitor/prepared_reader_components.py",
 
         ROOT / "monitor/general_views.py",
         ROOT / "monitor/original_content.py",

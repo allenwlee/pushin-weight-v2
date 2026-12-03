@@ -223,6 +223,8 @@
       } else {
         cards.replaceChildren(fragment.content);
         panel.node.querySelector('.feed-scroll').scrollTop = 0;
+        const cutoff = panel.node.querySelector('[data-feed-cutoff]');
+        if (cutoff) cutoff.dateTime = payload.as_of;
         clockBase = Date.parse(payload.as_of); clockStart = performance.now();
       }
       panel.feed = {next_cursor: payload.next_cursor};
@@ -244,6 +246,7 @@
       }
     }
   }
+  document.querySelectorAll('[data-feed-retry]').forEach(button => button.addEventListener('click', () => load(button.dataset.feedRetry)));
   document.querySelectorAll('[data-refresh]').forEach(button => button.addEventListener('click', () => load(button.dataset.refresh)));
   document.querySelectorAll('[data-more]').forEach(button => button.addEventListener('click', () => load(button.dataset.more, true)));
   document.querySelectorAll('[data-pref]').forEach(link => link.addEventListener('click', event => {
@@ -273,6 +276,12 @@
     const dateTime = new Intl.DateTimeFormat(state.locale, {
       dateStyle: 'medium', timeStyle: 'short',
       ...(state.timezone === 'ca' ? {timeZone: 'America/Los_Angeles'} : {}),
+    });
+    document.querySelectorAll('[data-feed-cutoff]').forEach(label => {
+      const cutoff = Date.parse(label.dateTime);
+      if (!Number.isFinite(cutoff)) return;
+      const text = dateTime.format(cutoff);
+      if (label.textContent !== text) label.textContent = text;
     });
     document.querySelectorAll('[data-published-at]').forEach(label => {
       const at = Date.parse(label.dataset.publishedAt);

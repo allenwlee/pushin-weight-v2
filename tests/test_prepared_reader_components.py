@@ -127,3 +127,23 @@ def test_store_outage_is_a_miss(monkeypatch, redis_clients):
 
     monkeypatch.setattr(writer, "mget", read)
     assert store.read_many([ComponentKey("home-feed", "ja", ("qwen",))], NOW) == {}
+
+
+@override_settings(PREPARED_READER_CACHE_URL="redis://isolated.test")
+def test_scheduled_prepare_yields_to_existing_counts_maintenance(monkeypatch):
+    from io import StringIO
+    from unittest.mock import Mock
+
+    from monitor.management.commands import refresh_home_counts as command_module
+    from monitor import prepared_reader_publisher
+
+    elapsed = iter([0, 835])
+    monkeypatch.setattr(command_module, "monotonic", lambda: next(elapsed))
+    monkeypatch.setattr(command_module.RefreshCommand, "handle", lambda command: command.stdout.write("counts"))
+    publish = Mock()
+    monkeypatch.setattr(prepared_reader_publisher, "publish_prepared_readers", publish)
+    stdout, stderr = StringIO(), StringIO()
+    command_module.Command(stdout=stdout, stderr=stderr).handle()
+    assert stdout.getvalue() == "counts\n"
+    assert stderr.getvalue() == '{"prepared_readers": {"status": "maintenance_budget"}}\n'
+    publish.assert_not_called()

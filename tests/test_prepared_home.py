@@ -246,5 +246,18 @@ def test_browser_default_poll_preserves_legacy_policy(chart_context, prepared, l
         page.wait_for_function("() => !!window.Chart?.getChart(document.querySelector('canvas.home-chart'))")
         assert page.locator('[data-pw-feed-row][data-tweet-id="prepared-browser-legacy"]').is_visible()
         assert all(filters.get("unsanctioned") == "any" for filters in browser_polls(page))
+
+        unavailable = views.EachChartUnavailable("simulated component deadline")
+        with (
+            patch.object(views, "_home_chart_component", side_effect=unavailable),
+            patch.object(views, "_home_feed_component", side_effect=unavailable),
+        ):
+            assert page.goto(origin + "/?locale=en").ok
+            assert page.locator("[data-pw-chart-retry]").is_visible()
+            assert page.locator("[data-pw-feed-retry]").is_visible()
+        page.locator("[data-pw-chart-retry]").click()
+        page.wait_for_function("() => !!window.Chart?.getChart(document.querySelector('canvas.home-chart'))")
+        page.locator("[data-pw-feed-retry]").click()
+        actual.wait_for(state="visible")
         context.close()
         browser.close()

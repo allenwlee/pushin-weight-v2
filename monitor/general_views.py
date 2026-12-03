@@ -7,8 +7,9 @@ from threading import BoundedSemaphore, Event
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.core import signing
-from django.db import connection, connections
+from django.db import OperationalError, connection, connections
 from django.http import Http404, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import render
 from django.template.loader import render_to_string
@@ -27,7 +28,8 @@ from monitor.general_budget import (
     GeneralReadTimeout,
     current_read_budget,
 )
-from monitor.general_readers import SECTIONS, general_feed
+from monitor.general_readers import GENERAL_PAGE_SIZE, SECTIONS, general_feed, read_prepared_general
+from monitor.prepared_reader_components import ComponentKey, reader_store
 from monitor.views import (
     _home_preferences_namespace,
     _live_brand_projection,
@@ -48,6 +50,7 @@ PANEL_GLYPHS = {
 }
 _GENERAL_FEED_MAX_READERS = 2
 _GENERAL_READ_BUDGET_SECONDS = 10
+_PREPARED_PANEL_BUDGET_SECONDS = 1.0
 _GENERAL_FEED_SLOTS = BoundedSemaphore(_GENERAL_FEED_MAX_READERS)
 
 
@@ -71,13 +74,23 @@ def _bounded_general_request(view):
     return bounded
 
 
-def _general_panel_read(section, options, budget, *, worker=False, failed=None):
-    if not _GENERAL_FEED_SLOTS.acquire(timeout=budget.remaining()):
+def _general_panel_read(section, options, budget, *, worker=False, failed=None, prepared=None, wait=True):
+    admitted = (
+        _GENERAL_FEED_SLOTS.acquire(timeout=budget.remaining()) if wait
+        else _GENERAL_FEED_SLOTS.acquire(blocking=False)
+    )
+    if not admitted:
         raise GeneralReadTimeout("General reader admission deadline exceeded")
     try:
         if failed is not None and failed.is_set():
             return None
         with budget.on_connection(), translation.override("zh-hans" if options["locale"] == "zh-cn" else options["locale"]):
+            if prepared is not None:
+                key, record = prepared
+                feed = read_prepared_general(key, record, now=options["as_of"])
+                if feed is not None:
+                    feed["prepared"] = True
+                    return feed
             return general_feed(section, **options)
     except BaseException:
         if failed is not None:
@@ -123,6 +136,49 @@ def _general_panel_feeds(*, locale, brands, as_of):
     else:
         executor.shutdown(wait=True)
         return {section: results[section] for section in SECTIONS}
+
+
+def _prepared_general_panels(request, state, now):
+    if (
+        not settings.PREPARED_READER_GENERAL_ENABLED or state["weights"] != "open"
+        or request.GET.getlist("brand")
+    ):
+        return None
+    store = reader_store()
+    if store is None:
+        return None
+    locale, brands = state["locale"], state["brands"]
+    keys = {section: ComponentKey(f"general-{section}", locale, tuple(brands)) for section in SECTIONS}
+    records = store.read_many(keys.values(), now)
+    options = {"locale": locale, "brands": brands, "as_of": now}
+    budget = GeneralReadBudget(_PREPARED_PANEL_BUDGET_SECONDS)
+    # Ready panels use the bounded readers before a missing panel attempts a live rank.
+    sections = sorted(SECTIONS, key=lambda section: keys[section] not in records)
+    threaded = connection.vendor == "postgresql" and not connection.in_atomic_block and connection.get_autocommit()
+
+    def read(section):
+        key = keys[section]
+        prepared = (key, records[key]) if key in records else None
+        try:
+            return _general_panel_read(section, options, budget, worker=threaded, prepared=prepared, wait=False)
+        except (GeneralReadTimeout, OperationalError):
+            return None
+
+    if not threaded:
+        return {section: read(section) for section in sections}
+    executor = ThreadPoolExecutor(max_workers=_GENERAL_FEED_MAX_READERS, thread_name_prefix="general-prepared")
+    reads = {executor.submit(read, section): section for section in sections}
+    feeds = {}
+    try:
+        for future in as_completed(reads, timeout=budget.remaining()):
+            feeds[reads[future]] = future.result()
+    except TimeoutError:
+        for future, section in reads.items():
+            if future.done():
+                feeds[section] = future.result()
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return feeds
 
 
 def editorial_panels(request, locale):
@@ -172,6 +228,13 @@ def editorial_panels(request, locale):
     return panels
 
 
+def general_open_brands(locale, *, inventory=None):
+    if inventory is None:
+        inventory = _live_brand_projection(locale)
+    opened, _ = _partition_home_brands(inventory)
+    return [row["nickname"] for row in opened]
+
+
 def selection(request):
     locale = content_locale(request)
     weights = request.GET.get("weights", "open")
@@ -187,14 +250,13 @@ def selection(request):
     if weights in {"closed", "both"}:
         weights = "open"
     inventory = _live_brand_projection(locale)
-    opened, _closed = _partition_home_brands(inventory)
     requested = request.GET.getlist("brand")
     if set(requested) - {row["nickname"] for row in inventory}:
         raise ValueError("Unknown brand")
     brands = [
-        row["nickname"]
-        for row in (opened if weights == "open" else [])
-        if not requested or row["nickname"] in requested
+        brand
+        for brand in (general_open_brands(locale, inventory=inventory) if weights == "open" else [])
+        if not requested or brand in requested
     ]
     return {
         "locale": locale,
@@ -213,8 +275,8 @@ def _duration(seconds):
     return _("%(count)s days") % {"count": int(seconds // 86400)}
 
 
-def present_feed(feed):
-    at = datetime.fromisoformat(feed["as_of"])
+def present_feed(feed, *, now=None):
+    at = now or datetime.fromisoformat(feed["as_of"])
     for item in feed["items"]:
         params = {"lang": feed["locale"]}
         if item["commentary"]["artifact_id"]:
@@ -313,10 +375,18 @@ def general(request):
     locale = state["locale"]
     now = timezone.now()
     with translation.override("zh-hans" if locale == "zh-cn" else locale):
-        feeds = _general_panel_feeds(locale=locale, brands=state["brands"], as_of=now)
+        feeds = _prepared_general_panels(request, state, now)
+        if feeds is None:
+            feeds = _general_panel_feeds(locale=locale, brands=state["brands"], as_of=now)
         panels = {}
         for section in SECTIONS:
-            feed = present_feed(feeds[section])
+            feed = feeds.get(section)
+            if feed is None:
+                feed = {"section": section, "items": [], "next_cursor": None, "unavailable": True}
+            else:
+                feed = present_feed(feed, now=now)
+                if feed.get("prepared"):
+                    feed["cutoff"] = datetime.fromisoformat(feed["as_of"])
             title = (
                 pgettext("General page", "Calendar")
                 if section == "calendar"
@@ -430,7 +500,7 @@ def feed(request):
                 _general_panel_read(
                     request.GET.get("section"),
                     {"locale": state["locale"], "brands": state["brands"],
-                     "cursor": request.GET.get("cursor"), "limit": int(request.GET.get("limit", 20))},
+                     "cursor": request.GET.get("cursor"), "limit": int(request.GET.get("limit", GENERAL_PAGE_SIZE))},
                     current_read_budget(),
                 )
             )

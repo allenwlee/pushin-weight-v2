@@ -9,13 +9,13 @@ from monitor.each_request_budget import EachRequestBudget
 from monitor.prepared_reader_components import MAX_AGE, reader_store
 
 HOME_KINDS = ("home-chart", "home-feed")
-GENERAL_KINDS = ()
+GENERAL_KINDS = ("general-calendar", "general-free", "general-jobs", "general-moving")
 READER_LOCALES = ("en", "zh_cn", "ja")
 PUBLISH_SECONDS = 90
 COMPONENT_SECONDS = 8
 
 
-def publish_prepared_readers(*, home_only=False):
+def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
     store = reader_store()
     if store is None:
         return {"status": "disabled"}
@@ -30,12 +30,12 @@ def publish_prepared_readers(*, home_only=False):
         from monitor.views import build_prepared_home
 
         builders = [(HOME_KINDS, build_prepared_home)]
-        if GENERAL_KINDS and not home_only:
+        if not home_only:
             from monitor.general_readers import build_prepared_general
 
             builders.append((GENERAL_KINDS, build_prepared_general))
         cutoff = timezone.now()
-        deadline = monotonic() + PUBLISH_SECONDS
+        deadline = monotonic() + min(seconds, PUBLISH_SECONDS)
         outcomes = {}
         for kinds, build in builders:
             for kind in kinds:

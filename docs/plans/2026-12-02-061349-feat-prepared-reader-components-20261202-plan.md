@@ -90,6 +90,8 @@ Before changing application code, capture the first-load baseline for every rout
 
 **Baseline artifacts** [Report](../analysis/2026-12-03-090000-prepared-reader-first-load-baseline/README.md), [200 navigation attempts](../analysis/2026-12-03-090000-prepared-reader-first-load-baseline/attempts.csv), and [measurement conditions](../analysis/2026-12-03-090000-prepared-reader-first-load-baseline/conditions.json).
 
+**Normal-load baseline** [Two-instance replay report and raw arrival and poll timings](../analysis/2026-12-03-191000-prepared-reader-normal-load-baseline/README.md). The sample checks fixture-level latency and containment under simultaneous arrivals, minute polling, a recorded harvest, and the existing maintenance cadence.
+
 ### U2. Publish and serve the homepage default components
 
 **Goal** Serve the default chart and first feed page without calculating them during page open or an equivalent automatic refresh. Covers R1–R4 and R6. Depends on U1.
@@ -111,6 +113,8 @@ The isolated homepage parity tests exercised the default route, the real browser
 **Approach** Reuse `general_feed` and panel presenters. General implementation can start after homepage parity and fallback are proven. Enable General prepared reads only after the homepage normal-load target passes. Serve available panels independently, retain signed pagination and true present-time countdowns, and use existing source-live explicit refresh. Keep editorial processing on its current published-data path.
 
 **Verification** Cover one delayed panel, stale data crossing an event boundary, deletion or policy change, incompatible cursor, post-publication update, and fast selection changes. Verify a successful panel stays usable when another panel fails.
+
+The four panel readers and the live Refresh and More paths passed 92 isolated PostgreSQL tests, including recovery in all three supported content locales. A separate Redis prime published all 18 homepage and General variants. The placement test preserves a smaller widget’s More boundary.
 
 ### U4. Prove portability and release behavior
 
