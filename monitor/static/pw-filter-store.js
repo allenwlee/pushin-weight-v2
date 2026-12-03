@@ -260,6 +260,23 @@
   var stored = readStoredPreferences();
   var state = storageEnabled ? clone(serverState) : hydrateFromControlPanel(clone(serverState));
   var urlFilterKeys = explicitFilterKeys();
+  var hasExplicitLegacyMode = urlFilterKeys.indexOf('unsanctioned') !== -1;
+
+  function readRequestFilters(filters) {
+    if (!body || body.getAttribute('data-pw-default-home-policy') !== 'true' || hasExplicitLegacyMode ||
+        Number(filters.window) !== 1 || filters.unsanctioned !== 'any' ||
+        filters.untracked_brand_promotions !== 'off' ||
+        !Array.isArray(serverState.brands) || !Array.isArray(filters.brands) ||
+        serverState.brands.length !== filters.brands.length ||
+        !serverState.brands.every(function (brand) { return filters.brands.indexOf(brand) !== -1; }) ||
+        MULTI_VALUE_KEYS.some(function (key) { return key !== 'brands' && filters[key] !== '__all__'; })) {
+      return filters;
+    }
+    var request = clone(filters);
+    delete request.unsanctioned;
+    return request;
+  }
+
   urlFilterKeys.forEach(function (key) { state[key] = clone(serverState[key]); });
   var pulseBrands = [];
   var lenses = normalizeLenses(stored && stored.lens);
@@ -372,6 +389,7 @@
   }
 
   function setFilter(key, value) {
+    if (key === 'unsanctioned') hasExplicitLegacyMode = true;
     if (key === 'window') value = Number(value);
     if (key === 'brands') pulseBrands = [];
     state[key] = clone(value);
@@ -380,6 +398,7 @@
   }
 
   function syncFromControls(group) {
+    if (group === 'unsanctioned') hasExplicitLegacyMode = true;
     var panel = getFilterPanel();
     if (!panel) return;
     var value = valueFromControls(panel, group);
@@ -474,6 +493,7 @@
 
   window.pwFilter = {
     get: function () { return clone(state); },
+    readRequestFilters: readRequestFilters,
     getPulseBrands: function () { return clone(pulseBrands); },
     getPreferences: function () { return preferencePayload(); },
     getPreference: function (key) { return preferencePayload()[key]; },

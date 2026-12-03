@@ -258,6 +258,11 @@ CACHES = {
     },
 }
 
+# The reader cache is independent of the headline queue and opt-in per page.
+PREPARED_READER_CACHE_URL = env("PREPARED_READER_CACHE_URL", default="")
+PREPARED_READER_HOME_ENABLED = env.bool("PREPARED_READER_HOME_ENABLED", default=False)
+PREPARED_READER_GENERAL_ENABLED = env.bool("PREPARED_READER_GENERAL_ENABLED", default=False)
+
 # ============================================================================
 # Celery
 # ============================================================================

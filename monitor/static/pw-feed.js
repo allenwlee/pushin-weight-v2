@@ -1560,6 +1560,9 @@
 
   function fetchBatch(filters, opts, signal) {
     opts = opts || {};
+    if (!freezeRange && window.pwFilter && window.pwFilter.readRequestFilters) {
+      filters = window.pwFilter.readRequestFilters(filters);
+    }
     var url = '/feed/?' + buildQuery(filters || {}, {
       cursor: Object.prototype.hasOwnProperty.call(opts, 'cursor') ? opts.cursor : state.cursor,
       sort: state.sort,
@@ -1832,7 +1835,8 @@
       state.total = initialRows.length;
       var root = getFeedRoot();
       state.cursor = root && root.getAttribute('data-pw-next-cursor') || null;
-      state.exhausted = root && root.getAttribute('data-pw-has-more') === 'false';
+      state.exhausted = root && !root.hasAttribute('data-pw-feed-unavailable') &&
+        root.getAttribute('data-pw-has-more') === 'false';
       if (state.exhausted) showEnd();
     }
     var initialFilters = (window.pwFilter && window.pwFilter.get) ? window.pwFilter.get() : {};
@@ -1841,6 +1845,10 @@
     // user never sees the raw Twitter-format string.
     // Click anywhere outside the expanded cell collapses it.
     document.addEventListener('click', function (e) {
+      if (e.target.closest('[data-pw-feed-retry]')) {
+        refreshFirstPage();
+        return;
+      }
       if (!e.target.closest('.feed-row .text[data-text-cycle]')) {
         $$('.text.is-expanded').forEach(collapseText);
       }

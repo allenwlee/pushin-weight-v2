@@ -1,0 +1,248 @@
+"""Prepared homepage parity through the public anonymous routes."""
+
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from django.test import override_settings
+
+from core.models import Post, PostBrand
+from monitor import views
+from tests.test_home_chart_materialization import NOW, _payload, _post, chart_context
+
+pytestmark = [pytest.mark.django_db, pytest.mark.requires_postgres]
+
+
+@pytest.fixture
+def prepared(monkeypatch):
+    records = {}
+
+    def publish(kind):
+        key, data, valid_until = views.build_prepared_home(kind, "en", NOW)
+        records[key] = SimpleNamespace(
+            cutoff=NOW, published_at=NOW,
+            valid_until=valid_until or NOW + timedelta(minutes=30), data=data,
+        )
+
+    def read_many(keys, now):
+        return {
+            key: records[key] for key in keys
+            if key in records and now < records[key].valid_until
+        }
+
+    monkeypatch.setattr(views, "reader_store", lambda: SimpleNamespace(read_many=read_many))
+    return publish
+
+
+def _query(brand, **options):
+    return {"locale": "en", "filters": json.dumps({"brands": [brand.pk], "window": 1}), **options}
+
+
+def test_chart_and_feed_parity_and_poll_cutoff(chart_context, prepared, monkeypatch):
+    client, brand = chart_context
+    _post(brand, "prepare-1", NOW - timedelta(minutes=15))
+    _post(brand, "prepare-2", NOW - timedelta(minutes=11))
+
+    with override_settings(PREPARED_READER_HOME_ENABLED=False):
+        expected = _payload(client.get("/chart.html", _query(brand), secure=True))
+        expected_feed = client.get("/feed/", _query(brand), secure=True).json()
+    prepared("home-chart")
+    prepared("home-feed")
+
+    live_chart = Mock(side_effect=AssertionError("prepared chart recomputed"))
+    live_feed = Mock(side_effect=AssertionError("prepared feed reselected"))
+    monkeypatch.setattr(views, "_build_home_chart_payload", live_chart)
+    monkeypatch.setattr(views, "_feed_page_wire", live_feed)
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        response = client.get("/", {"locale": "en"}, secure=True)
+        assert _payload(response)["series"] == expected["series"]
+        assert [row["row_key"] for row in response.context["feed"]["rows"]] == [
+            row["row_key"] for row in expected_feed["rows"]
+        ]
+        for minutes in (0, 5, 10):
+            monkeypatch.setattr(views, "_dashboard_now", lambda: NOW + timedelta(minutes=minutes))
+            actual = _payload(client.get("/chart.html", _query(brand), secure=True))
+            for key in ("series", "days", "computed_at", "fetched_at", "harvest_coverage", "pulse"):
+                assert actual[key] == expected[key]
+            feed = client.get("/feed/", _query(brand), secure=True).json()
+            assert [row["row_key"] for row in feed["rows"]] == [
+                row["row_key"] for row in expected_feed["rows"]
+            ]
+
+
+def test_source_correction_invalidates_chart_and_missing_feed_does_not_remove_chart(
+    chart_context, prepared,
+):
+    client, brand = chart_context
+    post = _post(brand, "prepare-delete", NOW - timedelta(minutes=15))
+    prepared("home-chart")
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        response = client.get("/", {"locale": "en"}, secure=True)
+        assert _payload(response)["totals"][brand.pk] == 1
+        assert response.context["feed"]["rows"][0]["row_key"] == f"p:{post.pk}"
+        post.delete()
+        assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 0
+
+
+def test_prepared_feed_continuation_preserves_first_window(chart_context, prepared, monkeypatch):
+    client, brand = chart_context
+    posts = [
+        Post(tweet_id=f"prepared-{index:02d}", created_at=NOW - timedelta(minutes=index + 15))
+        for index in range(50)
+    ]
+    trailing = Post(tweet_id="prepared-edge", created_at=NOW - timedelta(days=1))
+    Post.objects.bulk_create([*posts, trailing])
+    PostBrand.objects.bulk_create([PostBrand(post=post, brand=brand) for post in [*posts, trailing]])
+    prepared("home-feed")
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        first = client.get("/feed/", _query(brand), secure=True).json()
+        assert first["has_more"]
+        assert len(first["rows"]) == 50
+        monkeypatch.setattr(views, "_dashboard_now", lambda: NOW + timedelta(minutes=10))
+        more = client.get("/feed/", _query(brand, cursor=first["next_cursor"]), secure=True).json()
+        assert [row["row_key"] for row in more["rows"]] == ["p:prepared-edge"]
+
+
+@pytest.mark.parametrize("missing", ("chart", "feed"))
+def test_one_home_component_timeout_leaves_other_visible(chart_context, prepared, monkeypatch, missing):
+    client, brand = chart_context
+    _post(brand, "prepare-independent", NOW - timedelta(minutes=15))
+    prepared("home-feed" if missing == "chart" else "home-chart")
+    builder = "_build_home_chart_payload" if missing == "chart" else "_feed_page_wire"
+
+    def timed_out(*args, **kwargs):
+        raise views.EachChartUnavailable("fixture timeout")
+
+    monkeypatch.setattr(views, builder, timed_out)
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        response = client.get("/", {"locale": "en"}, secure=True)
+        assert response.status_code == 200
+        assert f'data-pw-{missing}-retry'.encode() in response.content
+        if missing == "chart":
+            assert len(response.context["feed"]["rows"]) == 1
+            assert client.get("/chart.html", _query(brand), secure=True).status_code == 503
+        else:
+            assert _payload(response)["totals"][brand.pk] == 1
+            assert client.get("/feed/", _query(brand), secure=True).status_code == 503
+
+
+def test_prepared_chart_demand_is_visible_only_and_coalesced(chart_context, prepared, monkeypatch):
+    from django.core.cache import cache
+    from monitor import trend_narrative_demand
+    from x_monitor import config
+
+    _, brand = chart_context
+    _post(brand, "prepare-demand", NOW - timedelta(minutes=15))
+    live_config = config.load_config(views.settings.BASE_DIR / "config.yaml")
+    enabled = live_config.headline_narrative.model_copy(update={"demand_shaping_enabled": True})
+    change = live_config.model_copy(update={"headline_narrative": enabled})
+    monkeypatch.setattr(config, "load_config", lambda path: change)
+    demand = Mock()
+    monkeypatch.setattr(trend_narrative_demand, "record_trend_narrative_demand", demand)
+    cache.clear()
+    prepared("home-chart")
+    demand.assert_not_called()
+    client, _ = chart_context
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        for _ in range(3):
+            payload = _payload(client.get("/chart/", _query(brand), secure=True))
+            assert payload["totals"][brand.pk] == 1
+        demand.assert_called_once()
+
+
+def test_job_closure_stays_live_without_rebuilding_chart(chart_context, prepared, monkeypatch):
+    from core.models import Brand, JobListing
+
+    client, _ = chart_context
+    brand = Brand.objects.create(nickname="qwen", display_name="Qwen")
+    monkeypatch.setattr(views, "_tracked_home_brand_nicknames", lambda: ("qwen",))
+    at = NOW - timedelta(minutes=20)
+    job = JobListing.objects.create(
+        brand=brand, hiring_organization="Qwen", source_key="qwen",
+        source_name="Qwen", source_listing_id="prepare-job",
+        canonical_url="https://talent.quark.cn/job/prepare-job",
+        title="Opening from the official careers site",
+        first_seen_at=at, last_seen_at=at, posted_at=at, status="open",
+        listing_identity="a" * 64,
+    )
+    prepared("home-chart")
+    prepared("home-feed")
+    monkeypatch.setattr(views, "_build_home_chart_payload", Mock(side_effect=AssertionError("chart rebuilt")))
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        response = client.get("/", {"locale": "en"}, secure=True)
+        assert _payload(response)["totals"][brand.pk] == 1
+        assert [row["title"] for row in response.context["feed"]["rows"]] == [job.title]
+        job.status = "closed"
+        job.save(update_fields=["status"])
+        response = client.get("/", {"locale": "en"}, secure=True)
+        assert _payload(response)["totals"][brand.pk] == 0
+        assert response.context["feed"]["rows"] == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_browser_default_poll_preserves_legacy_policy(chart_context, prepared, live_server):
+    from urllib.parse import parse_qs, urlsplit
+
+    from playwright.sync_api import sync_playwright
+    from core.models import PostUnsanctionedFlag
+    from tests.ui_assurance.local_preview import PINNED_ASSETS, load_pinned_assets
+
+    _, brand = chart_context
+    unflagged = _post(brand, "prepared-browser-visible", NOW - timedelta(minutes=15))
+    Post.objects.filter(pk=unflagged.pk).update(text="Prepared story is visible", lang_detected="en")
+    flagged = _post(brand, "prepared-browser-legacy", NOW - timedelta(minutes=10))
+    Post.objects.filter(pk=flagged.pk).update(text="Explicit legacy story is visible", lang_detected="en")
+    PostUnsanctionedFlag.objects.create(post=flagged, flags='["spam"]', flag_set=["spam"])
+    prepared("home-chart")
+    prepared("home-feed")
+    payloads = load_pinned_assets()
+    served = {asset.source_url: payloads[asset.local_path] for asset in PINNED_ASSETS}
+    origin = live_server.url
+
+    def route(network):
+        url = network.request.url
+        if url in served:
+            network.fulfill(content_type="application/javascript", body=served[url])
+        elif url.startswith(origin + "/"):
+            network.continue_(headers={**network.request.headers, "x-forwarded-proto": "https"})
+        else:
+            network.abort()
+
+    def browser_polls(page):
+        with (
+            page.expect_response(lambda response: urlsplit(response.url).path == "/chart.html") as chart,
+            page.expect_response(lambda response: urlsplit(response.url).path == "/feed/") as feed,
+        ):
+            page.clock.fast_forward(61_000)
+        responses = (chart.value, feed.value)
+        assert all(response.ok for response in responses)
+        return [
+            json.loads(parse_qs(urlsplit(response.url).query)["filters"][0])
+            for response in responses
+        ]
+
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True, SECURE_SSL_REDIRECT=False),
+        sync_playwright() as playwright,
+    ):
+        browser = playwright.chromium.launch()
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, timezone_id="Asia/Tokyo")
+        context.route("**/*", route)
+        page = context.new_page()
+        page.clock.install(time=NOW)
+        assert page.goto(origin + "/?locale=en").ok
+        page.wait_for_function("() => !!window.Chart?.getChart(document.querySelector('canvas.home-chart'))")
+        actual = page.locator('[data-pw-feed-row][data-tweet-id="prepared-browser-visible"]')
+        assert actual.is_visible(), page.locator('[data-pw-feed-body]').inner_text()
+        assert page.locator('[data-pw-feed-row][data-tweet-id="prepared-browser-legacy"]').count() == 0
+        automatic = browser_polls(page)
+        assert all("unsanctioned" not in filters for filters in automatic)
+
+        assert page.goto(origin + "/?locale=en&unsanctioned=any&untracked_brand_promotions=off").ok
+        page.wait_for_function("() => !!window.Chart?.getChart(document.querySelector('canvas.home-chart'))")
+        assert page.locator('[data-pw-feed-row][data-tweet-id="prepared-browser-legacy"]').is_visible()
+        assert all(filters.get("unsanctioned") == "any" for filters in browser_polls(page))
+        context.close()
+        browser.close()

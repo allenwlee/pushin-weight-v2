@@ -12,6 +12,15 @@ services:
     maxmemoryPolicy: noeviction
     persistenceMode: journal-snapshot
 
+  # Derived public results use their own store, independent of queue health.
+  - type: keyvalue
+    name: pushinweight-prepared-readers
+    region: oregon
+    plan: starter
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+    persistenceMode: journal-snapshot
+
   # --------------------------------------------------------------------------
   # Django web service
   # --------------------------------------------------------------------------
@@ -26,6 +35,11 @@ services:
       # Keep serving assets and health checks while a request waits on PostgreSQL.
       - key: WEB_CONCURRENCY
         value: "2"
+      - key: PREPARED_READER_CACHE_URL
+        fromService:
+          type: keyvalue
+          name: pushinweight-prepared-readers
+          property: connectionString
       - key: PULSE_CONTROL_R2_BUCKET
         value: pushinweight-media-production
       - key: X_MONITOR_CLASSIFIER_PIPELINE
@@ -697,6 +711,11 @@ services:
     buildCommand: ./build.sh
     startCommand: python manage.py refresh_home_counts
     envVars:
+      - key: PREPARED_READER_CACHE_URL
+        fromService:
+          type: keyvalue
+          name: pushinweight-prepared-readers
+          property: connectionString
       - key: PYTHON_VERSION
         value: 3.12.0
       - key: DEBUG

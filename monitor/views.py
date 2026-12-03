@@ -29,11 +29,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
-from monitor.each_request_budget import EachRequestBudget, bounded_each_request, current_budget
+from monitor.each_request_budget import (
+    EachChartUnavailable, EachRequestBudget, bounded_each_request, current_budget,
+)
 from monitor.filter_constants import NO_PRODUCT_SIGNAL, UNCLASSIFIED
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
-from django.core.signing import salted_hmac
+from django.core.signing import BadSignature, dumps, loads, salted_hmac
 from django.db import DatabaseError, connection, connections, transaction
 from django.db.models import (
     Case,
@@ -95,6 +97,7 @@ from core.models import (
     GeolocationPolicy,
     GeopoliticalModeLabel,
     JobListing,
+    MaterializationState,
     NationalismLabel,
     NationalStanceLabel,
     Post,
@@ -122,6 +125,7 @@ from core.product_vocabulary import product_type_choices
 from core.u18a_activation import enabled_audience_topics
 from core.u18a_activation import is_enabled as u18a_enabled
 from monitor.country_flags import COUNTRY_FLAG_CODES, country_flag_symbol_id
+from monitor.prepared_reader_components import ComponentKey, reader_store
 from x_monitor.translator import SOURCE_SCRIPT_TAGS, TRUSTED_SOURCE_LANGS, normalize_display_language, post_source_language
 
 log = logging.getLogger(__name__)
@@ -3508,6 +3512,8 @@ def _home_chart_sidecars(
     locale: str,
     now: datetime,
     computed_at: str,
+    *,
+    coalesce_demand: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read the headline and compatibility voice projection without chart series."""
     from monitor.trend_narrative_projection import project_trend_narrative
@@ -3515,6 +3521,7 @@ def _home_chart_sidecars(
     selected_narrative_brands = normalized_filters.get("brands")
     if selected_narrative_brands in (None, "__all__"):
         selected_narrative_brands = None
+    demand_cache_key = None
     try:
         from pathlib import Path
 
@@ -3522,15 +3529,25 @@ def _home_chart_sidecars(
         from x_monitor.config import load_config
 
         headline_config = load_config(Path("config.yaml")).headline_narrative
-        if headline_config.demand_shaping_enabled:
+        demand_brands = selected_narrative_brands or brand_nicknames
+        if headline_config.demand_shaping_enabled and coalesce_demand:
+            digest = salted_hmac(
+                "home.visible-demand", ",".join(sorted(demand_brands)),
+            ).hexdigest()
+            key = f"home:visible-demand:{window_days}:{digest}"
+            if cache.add(key, True, timeout=_HOME_PULSE_CACHE_TTL_SECONDS):
+                demand_cache_key = key
+        if headline_config.demand_shaping_enabled and (not coalesce_demand or demand_cache_key):
             record_trend_narrative_demand(
-                brand_keys=selected_narrative_brands or brand_nicknames,
+                brand_keys=demand_brands,
                 window_days=window_days,
                 reason="visible",
                 config=headline_config,
                 now=now,
             )
     except Exception:
+        if demand_cache_key:
+            cache.delete(demand_cache_key)
         log.exception("unable to record trend narrative demand")
     trend_narrative = project_trend_narrative(
         window_days,
@@ -3564,6 +3581,38 @@ def _background_home_pulse(window_days, requested_at, tracked_brands, deadline=N
             _HOME_PULSE_WORKER_SLOT.release()
 
 
+def _add_home_chart_jobs(
+    series, totals, *, window_days, normalized, start, end, days, bucket_tzinfo,
+):
+    """Overlay source-live direct jobs at the chart's actual window."""
+    if not days or not _direct_jobs_enabled(normalized):
+        return
+
+    from django.db.models.functions import TruncDate, TruncMinute
+
+    jobs = _direct_jobs_queryset(
+        window_days=window_days, normalized=normalized, now=end,
+        created_at_start=start, created_at_end=end,
+    )
+    if window_days == 1:
+        expression = TruncMinute("_feed_created_at")
+    else:
+        expression = TruncDate("_feed_created_at", tzinfo=bucket_tzinfo)
+    positions = {day: index for index, day in enumerate(days)}
+    rows = jobs.annotate(bucket=expression).values("brand_id", "bucket").annotate(count=Count("pk"))
+    for row in rows:
+        brand, bucket = row["brand_id"], row["bucket"]
+        if brand not in series or bucket is None:
+            continue
+        if window_days == 1:
+            index = max(0, int((bucket - start).total_seconds() // 300))
+        else:
+            index = positions.get(bucket.isoformat(), -1)
+        if 0 <= index < len(days):
+            series[brand][index] = (series[brand][index] or 0) + row["count"]
+            totals[brand] += row["count"]
+
+
 def _build_home_chart_payload(
     window_days: int,
     filters: dict[str, Any],
@@ -3573,6 +3622,8 @@ def _build_home_chart_payload(
     brand_projection: list[dict[str, Any]] | None = None,
     bucket_timezone: str = "UTC",
     tracked_only: bool = False,
+    prepare: bool = False,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Build multi-brand chart payload dict — shared by chart_json and chart_html.
 
@@ -3647,6 +3698,7 @@ def _build_home_chart_payload(
     else:
         pulse = _build_home_pulse_payload(
             window_days, now=requested_at, brand_nicknames=tracked_brands,
+            **({"fresh": True} if prepare or fresh else {}),
         )
     now = chart_end
     local_today = now.astimezone(bucket_tzinfo).date()
@@ -3871,41 +3923,11 @@ def _build_home_chart_payload(
                 series[brand][idx] += count
                 totals[brand] += count
 
-    if _direct_jobs_enabled(normalized_filters):
-        job_rows = _direct_jobs_queryset(
-            window_days=window_days,
-            normalized=normalized_filters,
-            now=now,
-            created_at_start=window_start,
-            created_at_end=now,
+    if not prepare:
+        _add_home_chart_jobs(
+            series, totals, window_days=window_days, normalized=normalized_filters,
+            start=window_start, end=now, days=days, bucket_tzinfo=bucket_tzinfo,
         )
-        if window_days == 1:
-            job_aggregates = (
-                job_rows.annotate(bucket=TruncMinute("_feed_created_at"))
-                .values("brand_id", "bucket")
-                .annotate(count=Count("pk"))
-            )
-            for row in job_aggregates:
-                bucket = row["bucket"]
-                if bucket is None:
-                    continue
-                index = max(0, int((bucket - cutoff).total_seconds() // 300))
-                brand = row["brand_id"]
-                if brand in series and 0 <= index < bucket_count:
-                    series[brand][index] += row["count"]
-                    totals[brand] += row["count"]
-        else:
-            job_aggregates = (
-                job_rows.annotate(day=TruncDate("_feed_created_at", tzinfo=bucket_tzinfo))
-                .values("brand_id", "day")
-                .annotate(count=Count("pk"))
-            )
-            for row in job_aggregates:
-                brand = row["brand_id"]
-                day_str = row["day"].isoformat() if row["day"] else None
-                if brand in series and day_str in day_index:
-                    series[brand][day_index[day_str]] += row["count"]
-                    totals[brand] += row["count"]
 
     partial_buckets = []
     if window_days == 1:
@@ -3919,9 +3941,6 @@ def _build_home_chart_payload(
     if pulse_future is not None:
         pulse = pulse_future.result()
     computed_at = pulse["computed_at"]
-    trend_narrative, top_voices = _home_chart_sidecars(
-        window_days, normalized_filters, brand_nicknames, locale, requested_at, computed_at,
-    )
     payload = {
         "days": days,
         "series": series,
@@ -3936,9 +3955,12 @@ def _build_home_chart_payload(
         "harvest_coverage": coverage,
         "partial_buckets": partial_buckets,
         "pulse": pulse,
-        "trend_narrative": trend_narrative,
-        "top_voices": top_voices,
     }
+    if not prepare:
+        payload["trend_narrative"], payload["top_voices"] = _home_chart_sidecars(
+            window_days, normalized_filters, brand_nicknames, locale, requested_at, computed_at,
+            coalesce_demand=fresh,
+        )
     if cache_key is not None:
         with _HOME_PULSE_CACHE_LOCK:
             cache_timestamp = monotonic()
@@ -3976,6 +3998,7 @@ def _build_home_pulse_payload(
     *,
     now: datetime | None = None,
     brand_nicknames: tuple[str, ...] | None = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Count both equal windows together, retaining brands with no posts."""
     if window_days not in ALLOWED_HOME_WINDOWS:
@@ -3998,7 +4021,7 @@ def _build_home_pulse_payload(
     else:
         token = None
     with _HOME_PULSE_CACHE_LOCK:
-        cached = _HOME_PULSE_CACHE.get(cache_key)
+        cached = None if fresh else _HOME_PULSE_CACHE.get(cache_key)
         if (cached and cache_now - cached[0] < _HOME_PULSE_CACHE_TTL_SECONDS
                 and cached[1].get("_count_token") == token
                 and (window_days in (1, 7) or cached[1].get("comparison_as_of") == comparison_end.isoformat())):
@@ -4064,8 +4087,9 @@ def _build_home_pulse_payload(
         "window_days": window_days, "computed_at": now.isoformat(),
         "comparison_as_of": comparison_end.isoformat(), "entries": entries,
     }
-    with _HOME_PULSE_CACHE_LOCK:
-        _HOME_PULSE_CACHE[cache_key] = (cache_now, {**deepcopy(payload), "_count_token": token})
+    if not fresh:
+        with _HOME_PULSE_CACHE_LOCK:
+            _HOME_PULSE_CACHE[cache_key] = (cache_now, {**deepcopy(payload), "_count_token": token})
     return payload
 
 
@@ -4177,6 +4201,150 @@ def _home_canonical_url(
     return urlunsplit((split.scheme, split.netloc, split.path, urlencode(params, doseq=True), split.fragment))
 
 
+_HOME_MISS_SECONDS = 1.0
+_HOME_CHART_MISS_SLOT = BoundedSemaphore()
+_HOME_FEED_MISS_SLOT = BoundedSemaphore()
+_PREPARED_HOME_KINDS = ("home-chart", "home-feed")
+
+
+def _open_home_brand_keys(brands):
+    open_brands, _ = _partition_home_brands(brands)
+    return [brand["nickname"] for brand in open_brands]
+
+
+def _default_home_promotion():
+    return "off" if u18a_enabled("untracked_brand_promotions") else "any"
+
+
+def _prepared_home_scope(filters, window_days, locale, *, brands=None):
+    """Match the open lens and only inputs with the same data semantics."""
+    if not settings.PREPARED_READER_HOME_ENABLED or window_days != HOME_WINDOW_DEFAULT:
+        return None
+    chosen = filters.get("brands")
+    if not isinstance(chosen, (list, tuple)):
+        return None
+    normalized = _normalize_home_filters(filters)
+    promotion = _default_home_promotion()
+    if (
+        normalized["_unavailable_filters"]
+        or normalized[_HOME_PROMOTION_FILTER] != promotion
+        or normalized.get("unsanctioned") not in (None, promotion)
+        or any(
+            normalized.get(axis) not in (None, "__all__")
+            for axis in _HOME_MULTI_VALUE_FILTERS if axis != "brands"
+        )
+    ):
+        return None
+    if brands is None:
+        brands = _build_brands_context(locale, tracked_only=True)
+    if set(normalized["brands"]) != set(_open_home_brand_keys(brands)):
+        return None
+    return tuple(normalized["brands"]), brands, normalized
+
+
+def _home_chart_generation():
+    from monitor.home_count_summary import HOME_COUNTS
+
+    return MaterializationState.objects.filter(pk=HOME_COUNTS.dataset_key).values_list(
+        "source_generation", flat=True,
+    ).first()
+
+
+def build_prepared_home(kind, locale, now):
+    """Build one open-lens component without recording visitor demand."""
+    brands = _build_brands_context(locale, tracked_only=True)
+    open_keys = _open_home_brand_keys(brands)
+    filters = {"brands": open_keys, "window": HOME_WINDOW_DEFAULT}
+    key = ComponentKey(kind, locale, tuple(open_keys))
+    promotion = _default_home_promotion()
+    if kind == "home-chart":
+        generation = _home_chart_generation()
+        if generation is None:
+            raise EachChartUnavailable("Homepage chart source generation is unavailable")
+        chart = _build_home_chart_payload(
+            HOME_WINDOW_DEFAULT, filters, now=now, locale=locale,
+            brand_projection=brands, tracked_only=True, prepare=True,
+        )
+        if _home_chart_generation() != generation:
+            raise EachChartUnavailable("Homepage chart sources changed during preparation")
+        data = {"chart": chart, "generation": generation, "brands": brands}
+    elif kind == "home-feed":
+        rows, _, has_more, _ = _feed_page_wire(
+            locale=locale, window_days=HOME_WINDOW_DEFAULT, filters=filters,
+            now=now, include_geography=True,
+        )
+        data = {"refs": [[row["row_key"], row["created_at"]] for row in rows], "has_more": has_more}
+    else:
+        raise ValueError(f"Unsupported prepared homepage component {kind}")
+    return key, {**data, "promotion": promotion}, None
+
+
+def _restore_prepared_home_chart(record, brands, normalized, locale, now):
+    if record is None:
+        return None
+    data = record.data
+    chart = data.get("chart")
+    if (
+        not isinstance(chart, dict)
+        or data.get("brands") != brands
+        or data.get("promotion") != normalized[_HOME_PROMOTION_FILTER]
+        or data.get("generation") is None
+        or data["generation"] != _home_chart_generation()
+    ):
+        return None
+    payload = deepcopy(chart)
+    try:
+        days = payload["days"]
+        start = datetime.fromisoformat(days[0])
+        end = datetime.fromisoformat(days[-1]) + timedelta(minutes=5)
+        series, totals, computed_at = payload["series"], payload["totals"], payload["computed_at"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    _add_home_chart_jobs(
+        series, totals, window_days=HOME_WINDOW_DEFAULT, normalized=normalized,
+        start=start, end=end, days=days, bucket_tzinfo=UTC,
+    )
+    payload["trend_narrative"], payload["top_voices"] = _home_chart_sidecars(
+        HOME_WINDOW_DEFAULT, normalized, list(series), locale, now, computed_at,
+        coalesce_demand=True,
+    )
+    return payload
+
+
+def _home_chart_component(window_days, filters, locale, *, scope=None, record=None,
+                          now=None, brands=None, bucket_timezone="UTC"):
+    if scope is None:
+        return _build_home_chart_payload(
+            window_days, filters, locale=locale, brand_projection=brands,
+            bucket_timezone=bucket_timezone, tracked_only=True,
+        )
+    _, brands, normalized = scope
+    with transaction.atomic(), EachRequestBudget(seconds=_HOME_MISS_SECONDS) as budget, budget.query_scope():
+        cached = _restore_prepared_home_chart(record, brands, normalized, locale, now)
+        if cached is not None:
+            return cached
+        if not _HOME_CHART_MISS_SLOT.acquire(blocking=False):
+            raise EachChartUnavailable("Homepage chart live reader is busy")
+        try:
+            return _build_home_chart_payload(
+                window_days, filters, now=now, locale=locale, brand_projection=brands,
+                tracked_only=True, fresh=True,
+            )
+        finally:
+            _HOME_CHART_MISS_SLOT.release()
+
+
+def _home_chart_endpoint(window_days, filters, requested_filters, locale, *, bucket_timezone="UTC"):
+    scope = _prepared_home_scope(requested_filters, window_days, locale)
+    store = reader_store() if scope is not None else None
+    if store is None:
+        return _home_chart_component(window_days, filters, locale, bucket_timezone=bucket_timezone)
+    now = _dashboard_now()
+    key = ComponentKey("home-chart", locale, scope[0])
+    record = store.read_many([key], now).get(key)
+    return _home_chart_component(window_days, filters, locale, scope=scope, record=record, now=now)
+
+
 @ensure_csrf_cookie
 @bounded_each_request(seconds=10, html=True)
 def home(request: HttpRequest) -> HttpResponse:
@@ -4206,22 +4374,44 @@ def home(request: HttpRequest) -> HttpResponse:
         # Keep all server projections on the same already-resolved window.
         initial_filters["window"] = window_days
 
-    feed_rows, feed_cursor, feed_has_more, _normalized_feed_filters = _feed_page_wire(
-        locale=locale,
-        window_days=window_days,
-        filters=initial_filters,
-        include_geography=True,
-    )
+    scope = _prepared_home_scope(initial_filters, window_days, locale, brands=brands_data)
+    store = reader_store() if scope is not None else None
+    chart_failed = feed_failed = False
+    if store is None:
+        feed_rows, feed_cursor, feed_has_more, _ = _feed_page_wire(
+            locale=locale, window_days=window_days, filters=initial_filters, include_geography=True,
+        )
+        initial_chart_payload = _home_chart_component(
+            window_days, initial_filters, locale, brands=brands_data,
+        )
+        feed_now = initial_chart_payload["computed_at"]
+    else:
+        now = _dashboard_now()
+        chart_key, feed_key = (
+            ComponentKey(kind, locale, scope[0]) for kind in _PREPARED_HOME_KINDS
+        )
+        records = store.read_many([chart_key, feed_key], now)
+        try:
+            initial_chart_payload = _home_chart_component(
+                window_days, initial_filters, locale, scope=scope, record=records.get(chart_key), now=now,
+            )
+        except EachChartUnavailable:
+            log.warning("Homepage chart did not complete within its serving allowance")
+            initial_chart_payload = None
+            chart_failed = True
+        try:
+            feed_rows, feed_cursor, feed_has_more, _ = _home_feed_component(
+                window_days, initial_filters, locale, scope, records.get(feed_key), now,
+            )
+        except EachChartUnavailable:
+            log.warning("Homepage feed did not complete within its serving allowance")
+            feed_rows, feed_cursor, feed_has_more = [], None, False
+            feed_failed = True
+        feed_now = now.isoformat()
 
-    # Initial chart payload so the canvas renders on first load (no placeholder flash)
-    initial_chart_payload = _build_home_chart_payload(
-        window_days,
-        initial_filters,
-        locale=locale,
-        brand_projection=brands_data,
-        tracked_only=True,
-    )
-    initial_chart_payload["applied_filters"] = initial_filters
+    if initial_chart_payload is not None:
+        initial_chart_payload["applied_filters"] = initial_filters
+    chart_context = initial_chart_payload or {}
     sentiment_keys = list(
         SentimentKey.objects.order_by("key").values_list("key", flat=True)
     )
@@ -4231,8 +4421,8 @@ def home(request: HttpRequest) -> HttpResponse:
         "brands": brands_data,
         "open_brands": open_brands,
         "closed_brands": closed_brands,
-        "top_voices": initial_chart_payload["top_voices"]["entries"],
-        "trend_narrative": initial_chart_payload["trend_narrative"],
+        "top_voices": chart_context.get("top_voices", {}).get("entries", []),
+        "trend_narrative": chart_context.get("trend_narrative", {}),
         "brand_count": len(brands_data),
         "brand_nicknames_json": json.dumps(brand_nicknames),
         "applied_filters_json": json.dumps(initial_filters),
@@ -4240,12 +4430,18 @@ def home(request: HttpRequest) -> HttpResponse:
             "rows": feed_rows,
             "next_cursor": feed_cursor,
             "has_more": feed_has_more,
+            "unavailable": feed_failed,
         },
+        "chart_unavailable": chart_failed,
+        "prepared_default_policy": (
+            store is not None and "unsanctioned" not in requested_filters
+            and "unsanctioned" not in initial_filters
+        ),
         "active_locale": locale,
         "is_zh_chrome": _is_zh_locale(locale),
         "is_ja_chrome": _is_ja_locale(locale),
         "home_window_days": window_days,
-        "feed_now_iso": initial_chart_payload["computed_at"],
+        "feed_now_iso": feed_now,
         "allowed_home_windows": list(ALLOWED_HOME_WINDOWS),
         "app_name_zh": APP_DISPLAY_NAME_ZH,
         "app_name_en": APP_DISPLAY_NAME_EN,
@@ -4260,7 +4456,7 @@ def home(request: HttpRequest) -> HttpResponse:
         ),
         "country_flag_codes_json": json.dumps(sorted(COUNTRY_FLAG_CODES)),
         **filter_entries,
-        "pulse": initial_chart_payload["pulse"],
+        "pulse": chart_context.get("pulse", {}),
         "payload": json.dumps(initial_chart_payload),
     }
     return render(request, "monitor/home.html", context)
@@ -5053,6 +5249,12 @@ def _cursor_tie_condition(
     return Q() if prefix_matches else Q(pk__isnull=True)
 
 
+def _feed_posts_for_serving(queryset):
+    return queryset.select_related("author").prefetch_related(
+        Prefetch("brands", queryset=PostBrand.objects.select_related("brand"))
+    )
+
+
 def _feed_page_posts(
     *,
     window_days: int,
@@ -5112,11 +5314,9 @@ def _feed_page_posts(
     prefix = "-" if order == "desc" else ""
     bounded = max(1, min(int(limit), FEED_REQUEST_MAX))
     page_with_lookahead = list(
-        queryset.select_related("author")
-        .prefetch_related(
-            Prefetch("brands", queryset=PostBrand.objects.select_related("brand"))
-        )
-        .order_by(f"{prefix}{sort_field}", f"{prefix}tweet_id")[: bounded + 1]
+        _feed_posts_for_serving(queryset).order_by(
+            f"{prefix}{sort_field}", f"{prefix}tweet_id",
+        )[: bounded + 1]
     )
     has_more = len(page_with_lookahead) > bounded
     page = page_with_lookahead[:bounded]
@@ -5313,34 +5513,54 @@ def _serialize_direct_job(
     }
 
 
-def _feed_page_wire(
-    *,
-    locale: str,
-    window_days: int,
-    filters: dict[str, Any],
-    sort: str = _FEED_DEFAULT_SORT,
-    order: str = _FEED_DEFAULT_ORDER,
-    cursor: str | None = None,
-    limit: int = FEED_DEFAULT_LIMIT,
-    brand_nickname: str | None = None,
-    include_geography: bool = False,
-    created_at_start: datetime | None = None,
-    created_at_end: datetime | None = None,
-) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
-    bounded = max(1, min(int(limit), FEED_REQUEST_MAX))
-    current = _dashboard_now()
-    posts, _post_cursor, post_has_more, normalized = _feed_page_posts(
-        window_days=window_days,
-        filters=filters,
-        sort=sort,
-        order=order,
-        cursor=cursor,
-        limit=bounded + 1,
-        brand_nickname=brand_nickname,
-        created_at_start=created_at_start,
-        created_at_end=created_at_end,
-        now=current,
-    )
+_PREPARED_FEED_CURSOR_SALT = "homepage.prepared-feed.v4"
+
+
+def _prepared_feed_cursor_scope(normalized, locale):
+    brands = normalized.get("brands")
+    promotion = normalized.get(_HOME_PROMOTION_FILTER)
+    if (
+        not isinstance(brands, list)
+        or not isinstance(promotion, str)
+        or normalized.get("unsanctioned") not in (None, promotion)
+        or any(
+            normalized.get(axis) not in (None, "__all__")
+            for axis in _HOME_MULTI_VALUE_FILTERS if axis != "brands"
+        )
+    ):
+        return None
+    key = ComponentKey("home-feed", locale, tuple(brands))
+    return [*key.identity, promotion]
+
+
+def _prepared_feed_cursor(cutoff, value, row_key, scope):
+    return dumps({
+        "cutoff": cutoff.isoformat(), "scope": scope,
+        "next": _encode_feed_cursor_values(
+            value, row_key, sort=_FEED_DEFAULT_SORT, order=_FEED_DEFAULT_ORDER,
+        ),
+    }, salt=_PREPARED_FEED_CURSOR_SALT)
+
+
+def _decode_prepared_feed_cursor(cursor, normalized, locale, now):
+    if not cursor or ":" not in cursor:
+        return None
+    try:
+        payload = loads(cursor, salt=_PREPARED_FEED_CURSOR_SALT, max_age=timedelta(days=2))
+        cutoff = parse_datetime(payload["cutoff"])
+        boundary = _decode_feed_cursor(payload["next"], sort=_FEED_DEFAULT_SORT, order=_FEED_DEFAULT_ORDER)
+    except (BadSignature, KeyError, TypeError, ValueError):
+        return None
+    scope = _prepared_feed_cursor_scope(normalized, locale)
+    if (
+        scope is None or payload.get("scope") != scope or boundary is None
+        or cutoff is None or not django_timezone.is_aware(cutoff) or cutoff > now
+    ):
+        return None
+    return cutoff, payload["next"], scope
+
+
+def _feed_post_rows(posts, locale, normalized, sort, *, now, brand_nickname=None, include_geography=False):
     enriched = _enrich_posts_with_classifications(
         posts,
         brand_nickname=brand_nickname,
@@ -5354,7 +5574,7 @@ def _feed_page_wire(
             locale,
             active_brand_scope=normalized.get("brands", "__all__"),
             include_geography=include_geography,
-            now=current,
+            now=now,
         )
         row["row_key"] = _feed_row_key("x_post", post.tweet_id)
         row["source_kind"] = "x_post"
@@ -5363,6 +5583,54 @@ def _feed_page_wire(
             int(post.like_count or 0) if sort == "like_count" else post.created_at
         )
         rows.append(row)
+
+    return rows
+
+
+def _feed_page_wire(
+    *,
+    locale: str,
+    window_days: int,
+    filters: dict[str, Any],
+    sort: str = _FEED_DEFAULT_SORT,
+    order: str = _FEED_DEFAULT_ORDER,
+    cursor: str | None = None,
+    limit: int = FEED_DEFAULT_LIMIT,
+    brand_nickname: str | None = None,
+    include_geography: bool = False,
+    created_at_start: datetime | None = None,
+    created_at_end: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any]]:
+    bounded = max(1, min(int(limit), FEED_REQUEST_MAX))
+    current = now or _dashboard_now()
+    anchor = None
+    if (
+        cursor and ":" in cursor and window_days == HOME_WINDOW_DEFAULT
+        and sort == _FEED_DEFAULT_SORT and order == _FEED_DEFAULT_ORDER
+        and brand_nickname is None and created_at_start is None and created_at_end is None
+    ):
+        normalized = _normalize_home_filters(filters)
+        anchor = _decode_prepared_feed_cursor(cursor, normalized, locale, current)
+        if anchor is not None:
+            cutoff, cursor, _ = anchor
+            created_at_start, created_at_end = cutoff - timedelta(days=window_days), cutoff
+    posts, _post_cursor, post_has_more, normalized = _feed_page_posts(
+        window_days=window_days,
+        filters=filters,
+        sort=sort,
+        order=order,
+        cursor=cursor,
+        limit=bounded + 1,
+        brand_nickname=brand_nickname,
+        created_at_start=created_at_start,
+        created_at_end=created_at_end,
+        now=current,
+    )
+    rows = _feed_post_rows(
+        posts, locale, normalized, sort, now=current, brand_nickname=brand_nickname,
+        include_geography=include_geography,
+    )
 
     if _direct_jobs_enabled(normalized):
         job_queryset = _direct_jobs_queryset(
@@ -5420,15 +5688,90 @@ def _feed_page_wire(
             if sort == "like_count"
             else last["_sort_value"].isoformat()
         )
-        next_cursor = _encode_feed_cursor_values(
-            cursor_value,
-            last["row_key"],
-            sort=sort,
-            order=order,
-        )
+        if anchor is not None:
+            cutoff, _, cursor_scope = anchor
+            next_cursor = _prepared_feed_cursor(cutoff, cursor_value, last["row_key"], cursor_scope)
+        else:
+            next_cursor = _encode_feed_cursor_values(
+                cursor_value, last["row_key"], sort=sort, order=order,
+            )
     for row in rows:
         row.pop("_sort_value", None)
     return rows, next_cursor, has_more, normalized
+
+
+def _restore_prepared_home_feed(record, normalized, locale, now):
+    if record is None:
+        return None
+    data = record.data
+    refs = data.get("refs")
+    has_more = data.get("has_more")
+    if (
+        data.get("promotion") != normalized[_HOME_PROMOTION_FILTER]
+        or not isinstance(has_more, bool)
+        or not isinstance(refs, list) or len(refs) > FEED_DEFAULT_LIMIT
+        or (has_more and not refs)
+    ):
+        return None
+
+    post_ids, job_ids = [], []
+    for ref in refs:
+        if (
+            not isinstance(ref, list) or len(ref) != 2
+            or not isinstance(ref[0], str) or not isinstance(ref[1], str)
+        ):
+            return None
+        kind, _, pk = ref[0].partition(":")
+        if kind == "p" and pk:
+            post_ids.append(pk)
+        elif kind == "j" and re.fullmatch(r"[0-9]{20}", pk) and 0 < int(pk) < 2**63:
+            job_ids.append(int(pk))
+        else:
+            return None
+    if len(set(post_ids)) + len(set(job_ids)) != len(refs):
+        return None
+
+    cutoff = record.cutoff
+    start = cutoff - timedelta(days=HOME_WINDOW_DEFAULT)
+    posts = _feed_posts_for_serving(_filter_home_posts_queryset(
+        HOME_WINDOW_DEFAULT, normalized, now=now, queryset=Post.objects.filter(pk__in=post_ids),
+        created_at_start=start, created_at_end=cutoff, deduplicate=False,
+    ))
+    rows = _feed_post_rows(posts, locale, normalized, _FEED_DEFAULT_SORT, now=now, include_geography=True)
+    for row in rows:
+        row.pop("_sort_value")
+    if job_ids:
+        jobs = _direct_jobs_queryset(
+            window_days=HOME_WINDOW_DEFAULT, normalized=normalized, now=now,
+            created_at_start=start, created_at_end=cutoff,
+        ).filter(pk__in=job_ids).select_related("brand")
+        rows.extend(_serialize_direct_job(job, locale, now=now) for job in jobs)
+
+    by_key = {row["row_key"]: row for row in rows}
+    if any(key not in by_key or by_key[key]["created_at"] != stamp for key, stamp in refs):
+        return None
+    ordered = [by_key[key] for key, _ in refs]
+    next_cursor = None
+    if has_more:
+        key, stamp = refs[-1]
+        scope = _prepared_feed_cursor_scope(normalized, locale)
+        next_cursor = _prepared_feed_cursor(cutoff, stamp, key, scope)
+    return ordered, next_cursor, has_more, normalized
+
+
+def _home_feed_component(window_days, filters, locale, scope, record, now):
+    with transaction.atomic(), EachRequestBudget(seconds=_HOME_MISS_SECONDS) as budget, budget.query_scope():
+        prepared = _restore_prepared_home_feed(record, scope[2], locale, now)
+        if prepared is not None:
+            return prepared
+        if not _HOME_FEED_MISS_SLOT.acquire(blocking=False):
+            raise EachChartUnavailable("Homepage feed live reader is busy")
+        try:
+            return _feed_page_wire(
+                locale=locale, window_days=window_days, filters=filters, now=now, include_geography=True,
+            )
+        finally:
+            _HOME_FEED_MISS_SLOT.release()
 
 
 def home_feed_json(request: HttpRequest) -> JsonResponse:
@@ -5472,19 +5815,38 @@ def home_feed_json(request: HttpRequest) -> JsonResponse:
     if order not in ("asc", "desc"):
         order = _FEED_DEFAULT_ORDER
 
-    rows, next_cursor, has_more, normalized = _feed_page_wire(
-        locale=locale,
-        window_days=window_days,
-        filters=filters,
-        brand_nickname=brand_nickname,
-        cursor=cursor,
-        sort=sort,
-        order=order,
-        limit=limit,
-        include_geography=True,
-        created_at_start=freeze_range[0] if freeze_range is not None else None,
-        created_at_end=freeze_range[1] if freeze_range is not None else None,
-    )
+    scope = None
+    if (
+        not cursor and not brand_nickname and freeze_range is None
+        and sort == _FEED_DEFAULT_SORT and order == _FEED_DEFAULT_ORDER
+        and limit == FEED_DEFAULT_LIMIT
+    ):
+        scope = _prepared_home_scope(filters, window_days, locale)
+    store = reader_store() if scope is not None else None
+    if store is None:
+        rows, next_cursor, has_more, normalized = _feed_page_wire(
+            locale=locale,
+            window_days=window_days,
+            filters=filters,
+            brand_nickname=brand_nickname,
+            cursor=cursor,
+            sort=sort,
+            order=order,
+            limit=limit,
+            include_geography=True,
+            created_at_start=freeze_range[0] if freeze_range is not None else None,
+            created_at_end=freeze_range[1] if freeze_range is not None else None,
+        )
+    else:
+        now = _dashboard_now()
+        key = ComponentKey("home-feed", locale, scope[0])
+        record = store.read_many([key], now).get(key)
+        try:
+            rows, next_cursor, has_more, normalized = _home_feed_component(
+                window_days, filters, locale, scope, record, now,
+            )
+        except EachChartUnavailable:
+            return JsonResponse({"error": "feed_timeout"}, status=503)
 
     return JsonResponse({
         "rows": rows,
@@ -5803,12 +6165,9 @@ def chart_json(request: HttpRequest) -> JsonResponse:
     requested_filters = _parse_filters_from_request(request)
     filters = _normalize_home_filters(requested_filters)
     locale = _resolve_locale(request)
-    payload = _build_home_chart_payload(
-        window_days,
-        filters,
-        locale=locale,
+    payload = _home_chart_endpoint(
+        window_days, filters, requested_filters, locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
-        tracked_only=True,
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {
@@ -5831,12 +6190,9 @@ def chart_html(request: HttpRequest) -> HttpResponse:
     locale = _resolve_locale(request)
     requested_filters = _parse_filters_from_request(request)
     filters = _normalize_home_filters(requested_filters)
-    payload = _build_home_chart_payload(
-        window_days,
-        filters,
-        locale=locale,
+    payload = _home_chart_endpoint(
+        window_days, filters, requested_filters, locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
-        tracked_only=True,
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {

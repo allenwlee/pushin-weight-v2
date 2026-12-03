@@ -100,6 +100,8 @@ Before changing application code, capture the first-load baseline for every rout
 
 **Verification** Pin cache hit, cold miss, older completion, expired key, store outage, source delay, a missing or partial harvest ledger, late correction, two independent processes, and exact output at build cutoff. Prove that a default minute poll reuses the matching data through two five-minute boundaries before the next publication. Cover cold automatic refresh and preserve existing nondefault selection and More semantics.
 
+The isolated homepage parity tests exercised the default route, the real browser's chart and feed polls, the anchored feed continuation, source deletion, retained freshness, and independent timeout states. The shared Redis prime produced all six homepage variants from the same recorded fixture cutoff. The load rehearsal selects the homepage only before enabling General for its own acceptance run.
+
 ### U3. Prepare General panel first pages
 
 **Goal** Give each panel a reusable first-page result and independent failure state. Covers R1–R4 and R6. Depends on U2.

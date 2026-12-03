@@ -1691,6 +1691,11 @@
       reconcileFocus(payload);
       renderOne(canvas);
       renderLegend(region, payload);
+      if (isPublicHomeRegion(region) && !region._pwFocusWired) {
+        wireFocus(region);
+        watchMotionAndVisibility(region);
+        startBeaconLoop();
+      }
       paintFocus();
       restoreLegendFocus(region, keyboardBrand);
       renderPulse(region, payload.pulse);
@@ -1759,6 +1764,9 @@
       }
     }, REQUEST_TIMEOUT_MS);
     var filters = filtersForEvent(event);
+    if (window.pwFilter && window.pwFilter.readRequestFilters) {
+      filters = window.pwFilter.readRequestFilters(filters);
+    }
     var url = '/chart.html?filters=' + encodeURIComponent(JSON.stringify(filters)) +
       '&window=' + encodeURIComponent(filters.window || 1) +
       '&locale=' + encodeURIComponent(currentLocale(region)) +
@@ -1842,6 +1850,10 @@
   }
 
   document.addEventListener('click', function (event) {
+    if (event.target.closest && event.target.closest('[data-pw-chart-retry]')) {
+      requestChart();
+      return;
+    }
     if (!frozenPoint || event.target === frozenPoint.canvas) return;
     endHoverFreeze();
   }, true);

@@ -4,4 +4,9 @@
           aria-label="{% trans "Daily total posts per brand" %}"
           data-home='{{ payload }}'></canvas>
 </div>
-<p class="chart-state muted" data-pw-chart-status hidden></p>
+{% if chart_unavailable %}
+<p class="chart-state muted" data-pw-chart-status>
+  {% if is_zh_chrome %}暂时无法加载图表。{% elif is_ja_chrome %}現在グラフを読み込めません。{% else %}The chart is temporarily unavailable.{% endif %}
+</p>
+<button type="button" data-pw-chart-retry>{% if is_zh_chrome %}重试{% elif is_ja_chrome %}再試行{% else %}Retry{% endif %}</button>
+{% else %}<p class="chart-state muted" data-pw-chart-status hidden></p>{% endif %}
