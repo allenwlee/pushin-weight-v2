@@ -11,7 +11,7 @@ Current packed policies
 -----------------------
 Policies with query_pools use whole brand blocks and explicitly named family
 groups. Each pool has an independent call budget; the shared renderer measures
-its queries including scheduled author exclusions and time bounds.
+its queries including time bounds.
 
 Legacy flat policies
 --------------------

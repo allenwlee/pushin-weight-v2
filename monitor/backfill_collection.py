@@ -166,7 +166,7 @@ def validate_scope(job, cfg):
         require(planned == set(scope.get("required_call_ids", [])), "required collection route omitted")
         from monitor.cycle import plan_calls_for_cycle
         with _brand_scope(scope["brands"]):
-            expected = {c.call_id for c in plan_calls_for_cycle(cfg, scheduled_exclusions=True)}
+            expected = {c.call_id for c in plan_calls_for_cycle(cfg)}
         if "selected_call_ids" in scope:
             selected = scope["selected_call_ids"]
             require(isinstance(selected, list) and bool(selected)
@@ -190,7 +190,7 @@ def plan_job_definition(*, cfg, since_epoch, until_epoch, brands, requests, mode
     selected = brands or list(cfg.enabled_models)
     require(set(selected) <= set(cfg.enabled_models), "unknown collection brands")
     with _brand_scope(selected):
-        calls = plan_calls_for_cycle(cfg, scheduled_exclusions=True)
+        calls = plan_calls_for_cycle(cfg)
     require(bool(calls) and any(c.call_id == "A" for c in calls), "required Call A missing")
     require(all(call.call_id in CURRENT_POLICY_CALL_IDS for call in calls),
             "enabled discovery route lacks historical adapter")

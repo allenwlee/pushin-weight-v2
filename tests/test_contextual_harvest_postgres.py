@@ -72,7 +72,7 @@ def test_scheduled_cycle_persists_context_and_deduplicates_packed_calls(monkeypa
     cfg = load_config(Path("config.yaml"))
     cfg.discovery.rare_types.enabled = False
     cfg.discovery.rare_types.targeted_extraction_enabled = False
-    calls = cycle.plan_calls_for_cycle(cfg, scheduled_exclusions=True)
+    calls = cycle.plan_calls_for_cycle(cfg)
     by_query = {c.query_string: c.call_id for c in calls}
     texts = {"B3": [("81001", "Qwen Code 海螺贝壳"), ("81002", "Qwen 混元太極拳"),
                     ("81003", "海螺H3 视频"), ("81004", "腾讯混元"),

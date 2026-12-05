@@ -2539,7 +2539,7 @@ def _repair_result_matches_manifest(
 
 
 def plan_calls_for_cycle(
-    cfg: Config | None = None, *, scheduled_exclusions: bool = False,
+    cfg: Config | None = None,
 ) -> list[PlannedCall]:
     """Plan harvest calls from settings — shared by CycleRunner and backfill.
 
@@ -2565,7 +2565,7 @@ def plan_calls_for_cycle(
         )
         return []
 
-    from x_monitor.harvest_policy import active_excluded_author_handles, load_policy
+    from x_monitor.harvest_policy import load_policy
     from x_monitor.specs_from_policy import (
         primary_keywords_from_policy,
         specs_from_policy,
@@ -2599,9 +2599,6 @@ def plan_calls_for_cycle(
         list_id,
         x_query_specs,
         primary_keywords=primary_keywords,
-        excluded_author_handles=(
-            active_excluded_author_handles(policy) if scheduled_exclusions else ()
-        ),
     )
     calls.extend(plan_discovery_calls(cfg, list_id=int(list_id)))
     return calls
@@ -2923,11 +2920,7 @@ class CycleRunner:
                     call_kind="account" if selected[0] == "A" else "brand_wide",
                     brand_id="*", bucket=None, query_string=query, query_length=len(query))]
         try:
-            calls = plan_calls_for_cycle(
-                self.cfg, scheduled_exclusions=(self.cycle_kind == "scheduled" or bool(
-                    self._backfill_context and self._backfill_context.match_scheduled_policy
-                )),
-            )
+            calls = plan_calls_for_cycle(self.cfg)
         except (TypeError, ValueError) as exc:
             logger.warning("CycleRunner._plan_calls: plan_calls failed: %s", exc)
             self._errors.append(f"plan: {exc}")
