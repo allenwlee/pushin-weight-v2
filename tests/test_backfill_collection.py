@@ -459,19 +459,22 @@ def test_blocked_page_retains_valid_post_evidence_without_advancing_cursor(pipel
 
 
 def test_current_policy_job_command_plans_all_routes_without_provider(pipeline, monkeypatch, tmp_path):
+    from tests.test_harvest_query_exhibit import CURRENT_QUERY_EXHIBIT
     from tests.test_rare_type_cycle import _enable
+
     cfg = load_config(Path("config.yaml"))
     _enable(cfg, tmp_path)
     monkeypatch.setattr("monitor.management.commands.backfill.load_config", lambda path: cfg)
     output = StringIO()
     call_command("backfill", plan_collection_job="history-test", since="2026-08-09",
                  until="2026-08-10", dry_run=True, stdout=output)
-    import json
     definition = json.loads(output.getvalue())["definition"]
     scope = definition["scope"]
-    assert {unit["ownership"]["call_id"] for unit in scope["units"]} == {
-        "A", "B1", "B2", "B3", "C1", "C2", "C3", "C4", "RARE_EXTRA",
+    queries = {
+        unit["ownership"]["call_id"]: unit["ownership"]["query"] for unit in scope["units"]
     }
+    assert set(queries) == {*CURRENT_QUERY_EXHIBIT, "RARE_EXTRA"}
+    assert {call_id: queries[call_id] for call_id in CURRENT_QUERY_EXHIBIT} == CURRENT_QUERY_EXHIBIT
     assert scope["author_scope"]["historical_membership_reconstructed"] is False
     assert scope["maximum_model_requests"] > 0
     assert not pipeline.requests and not CollectionRun.objects.exists()
