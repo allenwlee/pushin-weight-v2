@@ -3511,48 +3511,22 @@ def _home_chart_sidecars(
     now: datetime,
     computed_at: str,
     *,
-    coalesce_demand: bool = False,
+    hourly: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Read the headline and compatibility voice projection without chart series."""
+    """Read the saved headline separately from cached chart series."""
     from monitor.trend_narrative_projection import project_trend_narrative
 
     selected_narrative_brands = normalized_filters.get("brands")
     if selected_narrative_brands in (None, "__all__"):
         selected_narrative_brands = None
-    demand_cache_key = None
-    try:
-        from pathlib import Path
-
-        from monitor.trend_narrative_demand import record_trend_narrative_demand
-        from x_monitor.config import load_config
-
-        headline_config = load_config(Path("config.yaml")).headline_narrative
-        demand_brands = selected_narrative_brands or brand_nicknames
-        if headline_config.demand_shaping_enabled and coalesce_demand:
-            digest = salted_hmac(
-                "home.visible-demand", ",".join(sorted(demand_brands)),
-            ).hexdigest()
-            key = f"home:visible-demand:{window_days}:{digest}"
-            if cache.add(key, True, timeout=_HOME_PULSE_CACHE_TTL_SECONDS):
-                demand_cache_key = key
-        if headline_config.demand_shaping_enabled and (not coalesce_demand or demand_cache_key):
-            record_trend_narrative_demand(
-                brand_keys=demand_brands,
-                window_days=window_days,
-                reason="visible",
-                config=headline_config,
-                now=now,
-            )
-    except Exception:
-        if demand_cache_key:
-            cache.delete(demand_cache_key)
-        log.exception("unable to record trend narrative demand")
+    projection_scope = {"hourly_roster": brand_nicknames} if hourly else {}
     trend_narrative = project_trend_narrative(
         window_days,
         locale=locale,
         selected_brand_keys=selected_narrative_brands,
         now=now,
         computed_at=computed_at,
+        **projection_scope,
     )
     top_voices = {
         "window_days": window_days,
@@ -3676,7 +3650,8 @@ def _build_home_chart_payload(
             stamp = requested_at.isoformat()
             result["computed_at"] = result["fetched_at"] = stamp
             for name in ("pulse", "trend_narrative", "top_voices"):
-                result[name]["computed_at"] = stamp
+                if name in result:
+                    result[name]["computed_at"] = stamp
             return result
 
     pulse_future = None
@@ -3954,10 +3929,9 @@ def _build_home_chart_payload(
         "partial_buckets": partial_buckets,
         "pulse": pulse,
     }
-    if not prepare:
+    if not prepare and not tracked_only:
         payload["trend_narrative"], payload["top_voices"] = _home_chart_sidecars(
             window_days, normalized_filters, brand_nicknames, locale, requested_at, computed_at,
-            coalesce_demand=fresh,
         )
     if cache_key is not None:
         with _HOME_PULSE_CACHE_LOCK:
@@ -4336,17 +4310,13 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now, genera
         series, totals, window_days=HOME_WINDOW_DEFAULT, normalized=normalized,
         start=start, end=end, days=days, bucket_tzinfo=UTC,
     )
-    payload["trend_narrative"], payload["top_voices"] = _home_chart_sidecars(
-        HOME_WINDOW_DEFAULT, normalized, list(series), locale, now, computed_at,
-        coalesce_demand=True,
-    )
     return payload
 
 
 
 def _live_home_chart_data(filters, locale, brands, now):
-    # Chart series and Pulse read the same source snapshot. The published
-    # sidecars and their visible-demand writes run after this transaction.
+    # Chart series and Pulse read the same source snapshot. Saved summaries
+    # are read independently of the chart materialization.
     owns_snapshot = (
         connection.vendor == "postgresql"
         and not connection.in_atomic_block
@@ -4417,18 +4387,28 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
             _HOME_CHART_MISS_SLOT.release()
 
 
-def _home_chart_endpoint(window_days, filters, requested_filters, locale, *, bucket_timezone="UTC"):
-    scope = _prepared_home_scope(requested_filters, window_days, locale, normalized=filters)
+def _home_chart_endpoint(window_days, filters, requested_filters, locale, *, bucket_timezone="UTC",
+                         default_summary=False):
+    brands = _build_brands_context(locale, tracked_only=True)
+    scope = _prepared_home_scope(requested_filters, window_days, locale, brands=brands, normalized=filters)
     store = reader_store() if scope is not None else None
-    if store is None:
-        return _home_chart_component(window_days, filters, locale, bucket_timezone=bucket_timezone)
     now = _dashboard_now()
-    key = ComponentKey("home-chart", locale, scope[0])
-    record = store.read_many([key], now).get(key)
-    return _home_chart_component(
-        window_days, filters, locale, scope=scope, record=record, now=now,
-        fallback_seconds=_HOME_CHART_LIVE_MISS_SECONDS,
+    if store is None:
+        payload = _home_chart_component(
+            window_days, filters, locale, brands=brands, bucket_timezone=bucket_timezone,
+        )
+    else:
+        key = ComponentKey("home-chart", locale, scope[0])
+        record = store.read_many([key], now).get(key)
+        payload = _home_chart_component(
+            window_days, filters, locale, scope=scope, record=record, now=now,
+            fallback_seconds=_HOME_CHART_LIVE_MISS_SECONDS,
+        )
+    payload["trend_narrative"], payload["top_voices"] = _home_chart_sidecars(
+        window_days, {} if default_summary else filters, [brand["nickname"] for brand in brands],
+        locale, now, payload["computed_at"], hourly=True,
     )
+    return payload
 
 
 @ensure_csrf_cookie
@@ -4494,8 +4474,16 @@ def home(request: HttpRequest) -> HttpResponse:
             feed_failed = True
         feed_now = now.isoformat()
 
+    summary_now = _dashboard_now()
+    trend_narrative, top_voices = _home_chart_sidecars(
+        window_days, normalized_requested_filters, brand_nicknames, locale, summary_now,
+        initial_chart_payload["computed_at"] if initial_chart_payload is not None else summary_now.isoformat(),
+        hourly=True,
+    )
     if initial_chart_payload is not None:
         initial_chart_payload["applied_filters"] = initial_filters
+        initial_chart_payload["trend_narrative"] = trend_narrative
+        initial_chart_payload["top_voices"] = top_voices
     chart_context = initial_chart_payload or {}
     sentiment_keys = list(
         SentimentKey.objects.order_by("key").values_list("key", flat=True)
@@ -4506,8 +4494,8 @@ def home(request: HttpRequest) -> HttpResponse:
         "brands": brands_data,
         "open_brands": open_brands,
         "closed_brands": closed_brands,
-        "top_voices": chart_context.get("top_voices", {}).get("entries", []),
-        "trend_narrative": chart_context.get("trend_narrative", {}),
+        "top_voices": top_voices["entries"],
+        "trend_narrative": trend_narrative,
         "brand_count": len(brands_data),
         "brand_nicknames_json": json.dumps(brand_nicknames),
         "applied_filters_json": json.dumps(initial_filters),
@@ -6253,6 +6241,7 @@ def chart_json(request: HttpRequest) -> JsonResponse:
     payload = _home_chart_endpoint(
         window_days, filters, requested_filters, locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
+        default_summary=request.GET.get("summary") == "all",
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {
@@ -6278,6 +6267,7 @@ def chart_html(request: HttpRequest) -> HttpResponse:
     payload = _home_chart_endpoint(
         window_days, filters, requested_filters, locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
+        default_summary=request.GET.get("summary") == "all",
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {

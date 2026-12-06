@@ -1,0 +1,253 @@
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from core.models import (
+    TrendNarrativeRun,
+    TrendNarrativeVisibleRun,
+    TrendNarrativeWorkSlot,
+)
+from monitor import trend_narrative_tasks as tasks
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
+from monitor.trend_narrative_lifecycle import activate_trend_narrative_run
+from monitor.trend_narrative_tasks import reconcile_hourly_finance_summary
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_hourly_reconciliation_owns_four_windows_with_one_frozen_cutoff(monkeypatch):
+    from monitor import trend_narrative_coverage
+
+    slot = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    observed_at = slot + timedelta(minutes=10)
+    cutoff = slot - timedelta(minutes=5)
+    tasks_enqueued = []
+    reads = []
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr(tasks, "_load_config", lambda: SimpleNamespace(
+        provider_calls_active=True, lease_seconds=120,
+    ))
+
+    def receipt(at):
+        reads.append(at)
+        return cutoff
+
+    def enqueue(kind, **values):
+        tasks_enqueued.append((kind, values))
+
+    monkeypatch.setattr(trend_narrative_coverage, "latest_trend_facts_cutoff", receipt)
+    assert reconcile_hourly_finance_summary(slot, now=observed_at, enqueue=enqueue)["scheduled"] == 4
+    assert reconcile_hourly_finance_summary(slot, now=observed_at, enqueue=enqueue)["scheduled"] == 0
+    assert reads == [observed_at, observed_at]
+    assert [data["window_days"] for _, data in tasks_enqueued] == [1, 7, 30, 365]
+    assert {data["facts_as_of"] for _, data in tasks_enqueued} == {cutoff.isoformat()}
+    assert len({data["source_cycle_id"] for _, data in tasks_enqueued}) == 1
+    assert TrendNarrativeWorkSlot.objects.count() == 4
+    assert reconcile_hourly_finance_summary(slot, now=slot + timedelta(hours=1), enqueue=enqueue)["status"] == "expired"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_equal_cutoff_publication_can_advance_by_hour_but_never_go_back():
+    cutoff = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    runs = []
+    for hour in (0, 1, 2):
+        runs.append(TrendNarrativeRun.objects.create(
+            window_days=7, source_cycle_id=f"fixture-hour:{hour}", workflow_key=HOURLY_WORKFLOW,
+            interval=cutoff + timedelta(hours=hour), facts_as_of=cutoff,
+            packet_schema_version=3, snapshot={},
+        ))
+    assert activate_trend_narrative_run(runs[0].pk, now=cutoff)
+    assert activate_trend_narrative_run(runs[2].pk, now=cutoff + timedelta(hours=2))
+    assert not activate_trend_narrative_run(runs[1].pk, now=cutoff + timedelta(hours=3))
+    assert TrendNarrativeVisibleRun.objects.get(window_days=7).run_id == runs[2].pk
+
+
+def test_hourly_cron_enqueues_without_running_provider(monkeypatch):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    from monitor.management.commands import enqueue_finance_trend_summary as command
+
+    slot = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    queued = []
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr(command.timezone, "now", lambda: slot + timedelta(minutes=10))
+    monkeypatch.setattr(command, "_load_config", lambda: SimpleNamespace(enqueue_active=True))
+
+    def enqueue(**kwargs):
+        queued.append(kwargs)
+        return SimpleNamespace(id="fixture")
+
+    monkeypatch.setattr(command.refresh_hourly_finance_trend_summary, "apply_async", enqueue)
+    call_command("enqueue_finance_trend_summary", stdout=StringIO())
+    assert queued == [{"kwargs": {"slot": slot.isoformat()}, "queue": "trend-narratives", "expires": 3000}]
+
+
+def test_24_hour_focus_uses_an_observed_multi_bucket_rise():
+    from monitor.trend_narrative_hourly_snapshot import _focus_window
+
+    end = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    start = end - timedelta(hours=2)
+    counts = [4, 5, 7, 6, 6, 8, 19, 24]
+    rows = [{
+        "start_at": (start + timedelta(minutes=15 * i)).isoformat(),
+        "end_at": (start + timedelta(minutes=15 * (i + 1))).isoformat(),
+        "post_count": count,
+    } for i, count in enumerate(counts)]
+    peak = {
+        "fact_id": "activity:peak", "metric": "peak_post_rate",
+        "fact_scope": {"start_at": start.isoformat(), "end_at": end.isoformat()},
+    }
+    finance = {"shape_status": {"state": "available"}, "facts": [peak]}
+    focus = _focus_window(finance, {"fine": rows}, window_days=1)
+    assert focus["start_at"] == rows[5]["start_at"]
+    assert focus["end_at"] == rows[7]["end_at"]
+    assert finance["facts"][-1]["source_value"] == "96"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_short_annual_history_does_not_read_posts_or_admit_writes(monkeypatch):
+    from monitor import trend_narrative_coverage, trend_narrative_hourly_snapshot, views
+
+    cutoff = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    keys = [f"brand-{i}" for i in range(21)]
+    monkeypatch.setattr(views, "_live_brand_projection", lambda **kwargs: [{"nickname": key} for key in keys])
+    monkeypatch.setattr(trend_narrative_coverage, "brand_window_coverage", lambda keys, **kwargs: {
+        key: {"state": "insufficient", "reason": "insufficient_history"} for key in keys
+    })
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("annual coverage must be checked before reading posts")
+
+    monkeypatch.setattr(trend_narrative_hourly_snapshot, "fetch_finance_observations", unexpected)
+    monkeypatch.setattr(trend_narrative_hourly_snapshot, "_fetch_evidence_rows", unexpected)
+    snapshot = trend_narrative_hourly_snapshot.build_hourly_snapshot(
+        365, as_of=cutoff, observed_at=cutoff + timedelta(minutes=10),
+        thresholds=tasks.TrendFactThresholds(), evidence_policy=tasks.EvidenceSelectionPolicy(),
+    )
+    assert [d["brand_key"] for d in snapshot["dossiers"]] == keys
+    assert {d["outcome"] for d in snapshot["dossiers"]} == {"data_quality_unavailable"}
+    assert tasks.build_editor_batches(snapshot) == []
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(monkeypatch):
+    from core.models import Brand, Post, PostBrand, TrendNarrativeProviderCall
+    from monitor import trend_narrative_coverage, views
+    from monitor.trend_narrative_generation import PerBrandProviderResponse
+
+    slot = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    observed_at = slot + timedelta(minutes=10)
+    cutoff = slot - timedelta(minutes=5)
+    brand = Brand.objects.create(nickname="trend-test-brand", display_name_en="Trend Test Brand")
+    arrivals = [
+        Post(tweet_id="within-cutoff", text="Trend Test Brand has local inference",
+             created_at=cutoff - timedelta(minutes=1)),
+        Post(tweet_id="too-late", text="Trend Test Brand later backfill",
+             created_at=cutoff - timedelta(minutes=2)),
+    ]
+    Post.objects.bulk_create(arrivals)
+    PostBrand.objects.bulk_create([PostBrand(post=p, brand=brand) for p in arrivals])
+    Post.objects.filter(pk=arrivals[0].pk).update(fetched_at=observed_at)
+    Post.objects.filter(pk=arrivals[1].pk).update(fetched_at=observed_at + timedelta(minutes=1))
+    monkeypatch.setattr(views, "_live_brand_projection", lambda **kwargs: [{"nickname": brand.pk}])
+    monkeypatch.setattr(trend_narrative_coverage, "brand_window_coverage", lambda keys, **kwargs: {
+        key: {"state": "sufficient", "reason": "covered"} for key in keys
+    })
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    config = tasks._load_config().model_copy(update={
+        "provider_calls_enabled": True, "activation_state": "owner_override",
+    })
+    monkeypatch.setattr(tasks, "_load_config", lambda: config)
+    monkeypatch.setenv("ORIGINAL_CONTENT_STORAGE", "shared")
+    monkeypatch.setattr(tasks.timezone, "now", lambda: observed_at)
+    queued = []
+
+    def enqueue(kind, **data):
+        queued.append((kind, data))
+
+    monkeypatch.setattr(tasks, "_enqueue_per_brand_stage", enqueue)
+
+    def execute(request, config, *, telemetry_context):
+        stage = telemetry_context["stage"]
+        body = request["messages"][0]["content"]
+        envelope = json.loads(body.split("request_envelope=", 1)[1]
+                              if stage == "editor" else body.split("\n", 1)[1])
+        result = {field: envelope[field] for field in ("packet_hash", "batch_key")}
+        result[f"{stage}_response_schema_version"] = 3
+        if stage == "editor":
+            d = envelope["analysis_packet"]["dossiers"][0]
+            focus = d["finance_context"]["focus_window"]
+            headline = f"Posting rose during {focus['period_pt']}."
+            detail = "One post was collected in the selected window."
+            narrative = {"brand_key": brand.pk, "narrative_kind": "content_shift", "confidence": "medium",
+                         "headline_proposition_ids": ["h"], "secondary_proposition_ids": ["s"],
+                         "events": [], "propositions": []}
+            for key, section, copy, ref in (("h", "headline", headline, focus["fact_ids"][0]),
+                                             ("s", "secondary", detail, d["facts"][0]["fact_id"])):
+                fact = next(row for row in d["facts"] if row["fact_id"] == ref)
+                for locale in ("en", "zh_cn", "ja"):
+                    narrative[f"{section}_{locale}"] = copy
+                narrative["propositions"].append({
+                    "proposition_id": key, "output_section": section, "claim_type": "quantity",
+                    "claim_en": copy, "claim_zh_cn": copy, "claim_ja": copy,
+                    "fact_ids": [ref], "evidence_ids": focus["evidence_ids"][:1] if key == "h" else [],
+                    "measurements": [{field: fact[field] for field in ("fact_id", "value", "unit", "scope_ref")}],
+                })
+            result["brands"] = [narrative]
+        else:
+            result["decisions"] = [
+                {"brand_key": brand.pk, "decision": "approve", "hold_code": None,
+                 "narrative": envelope["review_bundles"][0]["draft"]},
+            ]
+        return PerBrandProviderResponse(raw_text=json.dumps(result), input_tokens=100,
+                                       output_tokens=100, latency_ms=1)
+
+    monkeypatch.setattr(tasks, "execute_per_brand_provider_request", execute)
+    run = tasks.initialize_per_brand_snapshot(
+        source_cycle_id=f"hourly-finance:{int(slot.timestamp())}", window_days=1, facts_as_of=cutoff,
+        now=observed_at, enqueue=enqueue,
+    )
+    assert run.workflow_key == HOURLY_WORKFLOW
+    assert run.interval == slot
+    assert run.facts_as_of == cutoff
+    assert run.brand_manifest == [brand.pk]
+    dossier = run.snapshot["dossiers"][0]
+    assert dossier["enrichment_coverage"]["total_post_count"] == 1
+    assert {source["post_id"] for source in dossier["evidence"]} == {arrivals[0].pk}
+    call = TrendNarrativeProviderCall.objects.get(run=run)
+    assert call.stage == "editor" and call.state == "reserved"
+    assert call.request_packet["envelope"]["analysis_packet"]["finance_summary"]
+    assert [kind for kind, _ in queued] == ["stage"]
+    while queued:
+        kind, data = queued.pop(0)
+        if kind == "stage":
+            assert tasks.execute_per_brand_stage(**data, now=observed_at)["status"] == "completed"
+        else:
+            assert kind == "finalize"
+            assert tasks.finalize_per_brand_run(**data, now=observed_at)
+    assert TrendNarrativeVisibleRun.objects.get(window_days=1).run_id == run.pk
+    assert run.brand_narratives.get().status == "approved"
+    assert list(run.provider_calls.order_by("pk").values_list("stage", flat=True)) == ["editor", "critic"]
+    outcome = run.brand_narratives.get()
+    assert outcome.localized_texts.filter(sources__post=arrivals[0]).exists()
+
+    # With the same data cutoff and no newly observed or enriched source, the next
+    # hour saves another outcome without spending a second provider call.
+    next_slot = slot + timedelta(hours=1)
+    later = next_slot + timedelta(minutes=10)
+    Post.objects.filter(pk=arrivals[1].pk).update(fetched_at=later + timedelta(minutes=1))
+    later_run = tasks.initialize_per_brand_snapshot(
+        source_cycle_id=f"hourly-finance:{int(next_slot.timestamp())}", window_days=1,
+        facts_as_of=cutoff, now=later, enqueue=enqueue,
+    )
+    assert not later_run.provider_calls.exists()
+    assert later_run.brand_narratives.get().provenance["reused_from_content_id"] == outcome.pk
+    assert [kind for kind, _ in queued] == ["finalize"]
+    assert later_run.brand_narratives.get().localized_texts.filter(sources__post=arrivals[0]).exists()

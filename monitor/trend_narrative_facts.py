@@ -287,11 +287,24 @@ def build_finance_context(
     enough = sum(row[3] for row in complete) >= thresholds.min_posts
     middle = median(rates)
     bursts = [index for index in range(1, len(rates) - 1)
-              if middle > 0 and rates[index] >= middle * thresholds.episode_peak_ratio
+              if middle > 0 and rates[index] >= middle * Decimal("1.5")
               and rates[index] > rates[index - 1] and rates[index] > rates[index + 1]]
+    # The observed window maximum may sit at an edge, where a fall on both
+    # sides cannot yet be established. Keep it distinct from interior peaks.
+    peaks = sorted(set(bursts) | {peak_index})
+    if enough and bursts and len(peaks) >= 2:
+        strongest = sorted(sorted(peaks, key=lambda index: (-rates[index], index))[:2])
+        context["peak_windows"] = []
+        for index in strongest:
+            lower, upper, rate, _ = complete[index]
+            fact_id = peak_id if index == peak_index else add(
+                "secondary_peak_post_rate", rate, "posts_per_hour", lower, upper,
+                basis="local_peak_at_least_1_5x_window_median_rate",
+            )
+            context["peak_windows"].append(phase("peak", index, index, [fact_id]))
     if enough and len(bursts) >= 2:
         burst_id = add("separated_peak_count", len(bursts), "peaks", start, end,
-                       basis="local_peaks_at_least_3x_window_median_rate")
+                       basis="local_peaks_at_least_1_5x_window_median_rate")
         context["phases"].append(phase("repeated_bursts", bursts[0], bursts[-1], [burst_id]))
     elif enough and peak_index > 0 and rates[0] > 0 and peak / rates[0] >= thresholds.episode_peak_ratio:
         context["phases"].append(phase("buildup", 0, peak_index - 1, [peak_id]))
@@ -314,6 +327,8 @@ def build_finance_context(
 
 def fetch_finance_observations(
     brand_keys: Sequence[str], *, window_days: int, as_of: datetime,
+    observed_at: datetime | None = None,
+    include_fine: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """One bounded aggregate read; never infer historical collection receipts.
 
@@ -335,7 +350,13 @@ def fetch_finance_observations(
          min(cutoff, start + timedelta(seconds=schedule.coarse_bucket_seconds * (index + 1))),
          "current") for index in range(schedule.coarse_bucket_count)
     ]
-    if window_days in {1, 7}:
+    if include_fine and window_days == 1:
+        bounds += [
+            (start + timedelta(seconds=schedule.fine_bucket_seconds * index),
+             start + timedelta(seconds=schedule.fine_bucket_seconds * (index + 1)), "fine")
+            for index in range(schedule.fine_bucket_count)
+        ]
+    if not observed_at and window_days in {1, 7}:
         bounds += [(start - timedelta(weeks=week), cutoff - timedelta(weeks=week), "history")
                    for week in range(1, 9)]
     # No raw post text escapes this aggregation. Quotations sharing a parent
@@ -370,7 +391,7 @@ def fetch_finance_observations(
             cursor.execute("SELECT current_setting('statement_timeout')")
             original_timeout = cursor.fetchone()[0]
             cursor.execute("SELECT set_config('statement_timeout', '10000', true)")
-            cursor.execute(sql, [[row[0] for row in bounds], [row[1] for row in bounds], cutoff, keys])
+            cursor.execute(sql, [[row[0] for row in bounds], [row[1] for row in bounds], _as_utc(observed_at) if observed_at else cutoff, keys])
             rows = cursor.fetchall()
             cursor.execute("SELECT set_config('statement_timeout', %s, true)", [original_timeout])
     except OperationalError as exc:
@@ -386,6 +407,8 @@ def fetch_finance_observations(
             row = {"start_at": _iso_utc(lower), "end_at": _iso_utc(upper), "post_count": count}
             if kind == "current":
                 result[key]["series"].append(row)
+            elif kind == "fine":
+                result[key].setdefault("fine", []).append(row)
             elif kind == "history":
                 # These are observed counts, not evidence of coverage or scope
                 # stability. Neither CallState nor AppliedConfigSnapshot keeps
@@ -834,7 +857,7 @@ def _fetch_trend_candidate_series(
                     "coverage_counts": [0] * schedule.coarse_bucket_count,
                     "labels": {},
                 }
-                for family in _METADATA_FAMILY_KEYS
+                for family in (*_METADATA_FAMILY_KEYS, "audience_topic", "geopolitics")
             },
         }
         for key in normalized_keys
@@ -1076,10 +1099,11 @@ def _metadata_series_rows(
     window_start: datetime,
     as_of: datetime,
     schedule: TrendWindowSchedule,
+    observed_at: datetime | None = None,
 ) -> list[dict[str, Any]]:
     post_type_crosswalk = taxonomy_crosswalk_rows("post_type")
     product_crosswalk = taxonomy_crosswalk_rows("product_label")
-    sql = """
+    sql = f"""
         WITH post_type_crosswalk AS (
             SELECT * FROM unnest(%s::text[], %s::text[])
                 AS mapping(source_key, canonical_key)
@@ -1108,6 +1132,7 @@ def _metadata_series_rows(
             JOIN posts p ON p.tweet_id = pb.post_id
             WHERE p.created_at >= %s::timestamptz
               AND p.created_at < %s::timestamptz
+              {"AND p.fetched_at <= %s::timestamptz" if observed_at else ""}
         ),
         all_states AS (
             SELECT b.*, state.contract_version, state.taxonomy_version
@@ -1218,6 +1243,19 @@ def _metadata_series_rows(
               ON mapping.source_key = product.product_label_key::text
             WHERE state.outcome = 'classified'
             UNION ALL
+            SELECT b.position, b.brand_key, b.tweet_id, b.bucket_index,
+                   'audience_topic'::text, topic.key
+            FROM base b
+            JOIN posts_brands_audience_topics assignment
+              ON assignment.post_id = b.tweet_id AND assignment.brand_id = b.brand_id
+            JOIN audience_topic_concepts topic ON topic.id = assignment.concept_id
+            UNION ALL
+            SELECT b.position, b.brand_key, b.tweet_id, b.bucket_index,
+                   'geopolitics'::text, assignment.geopolitical_mode_key
+            FROM base b
+            JOIN posts_brands_geopolitical_modes assignment
+              ON assignment.post_id = b.tweet_id AND assignment.brand_id = b.brand_id
+            UNION ALL
             SELECT DISTINCT scalar.position, scalar.brand_key, scalar.tweet_id,
                             scalar.bucket_index, scalar.family, scalar.label_key
             FROM scalar_labels scalar
@@ -1266,6 +1304,7 @@ def _metadata_series_rows(
         schedule.coarse_bucket_seconds,
         window_start,
         as_of,
+        *([observed_at] if observed_at else []),
         CONTRACT_VERSION,
         list(COMPATIBLE_TAXONOMY_VERSIONS),
     ]

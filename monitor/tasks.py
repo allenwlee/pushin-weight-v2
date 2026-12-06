@@ -144,6 +144,10 @@ def refresh_trend_narratives(
     envelope: dict[str, object],
 ) -> dict[str, object]:
     """Consume one committed harvest envelope on the headline-only queue."""
+    from monitor.trend_narrative_constants import hourly_runtime_enabled
+
+    if hourly_runtime_enabled():
+        return {"status": "legacy_retired"}
     from monitor.trend_narrative_queue import coalesce_envelope
     from monitor.trend_narrative_tasks import (
         reconcile_per_brand_trend_narratives,
@@ -161,6 +165,22 @@ def refresh_trend_narratives(
             "errors": [],
         }
     return reconcile_per_brand_trend_narratives(newest)
+
+
+@shared_task(
+    name="monitor.tasks.refresh_hourly_finance_trend_summary",
+    ignore_result=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    soft_time_limit=11 * 60,
+    time_limit=12 * 60,
+)
+def refresh_hourly_finance_trend_summary(*, slot: str) -> dict[str, object]:
+    from datetime import datetime
+
+    from monitor.trend_narrative_tasks import reconcile_hourly_finance_summary
+
+    return reconcile_hourly_finance_summary(datetime.fromisoformat(slot))
 
 
 @shared_task(

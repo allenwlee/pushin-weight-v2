@@ -20,10 +20,37 @@ first-party activity, language, Untracked Brand Promotions, or the content of th
 posts. The post content supplies the explanation; quantitative facts supply
 context and support.
 
-## Production flow
+## Hourly Finance Trend Summary
 
-One committed harvest completion envelope enters the queue-isolated headline
-worker. The production path is:
+When the hourly workflow is active, the homepage Trend Summary shows one
+saved result per tracked pill in pill order. Active brand filters narrow the
+list. The individual dashboard reads the same outcome for its own brand and
+chart window. Homepage and dashboard reads do not enqueue work.
+
+A dedicated hourly Render cron submits the slot to the existing
+`trend-narratives` queue. The worker reads the committed collection boundary and
+builds the saved 1-, 7-, 30-, and 365-day results. A window with insufficient
+coverage shows its availability state. Eligible brands use bounded editor and
+critic batches in canonical order. The worker does not rank brands for
+display.
+
+Finance measures the observed curve and selects bounded evidence for significant
+moves. For two qualifying peaks, the headline gives the peak intervals in
+Pacific Time in chronological order and binds each claim to its interval's
+own facts and excerpts. An official launch attribution uses the cited post's
+account and original Pacific timestamp. A secondary line reports supported
+category count changes with their scopes. Provider calls use the explicit
+DeepInfra route in `config.yaml`. [Render controls and activation](../deploy/render.md#hourly-finance-trend-summary)
+
+The remaining reference sections describe the retained packet, provider and
+persistence contracts for historical per-brand runs. Where they refer to the
+harvest-triggered producer, rank, default two-item display or browse-time
+demand, those paths apply to the historical workflow.
+
+## Historical per-brand flow
+
+The historical harvest completion envelope entered the queue-isolated headline
+worker with the following contract:
 
 1. Python opens a PostgreSQL `REPEATABLE READ, READ ONLY` transaction and
    builds one immutable all-brand snapshot for the window.

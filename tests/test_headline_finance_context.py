@@ -159,3 +159,118 @@ def test_repeated_bursts_do_not_get_mislabeled_as_one_continuous_buildup():
     assert packet["phases"][0]["kind"] == "repeated_bursts"
     assert len(packet["phases"]) <= 3
     assert all(row["kind"] not in {"return_to_usual", "sustained_elevated"} for row in packet["phases"])
+
+
+def test_november_local_peak_is_kept_alongside_the_december_window_maximum():
+    counts = [2712, 3666, 7219, 4655, 4980, 3914, 3072, 4904, 4587, 9729]
+    rows = series(counts, hours=72)
+    packet = facts.build_finance_context(
+        "minimax", rows, as_of=AS_OF, window_days=30, bucket_seconds=72 * 3600,
+        selected_coverage={"state": "sufficient", "known_backlog_overlap": False},
+    )
+
+    earlier, latest = packet["peak_windows"]
+    assert earlier["start_at"] == rows[2]["start_at"].replace("+00:00", "Z")
+    assert earlier["end_at"] == rows[2]["end_at"].replace("+00:00", "Z")
+    assert earlier["fact_ids"] == ["f:minimax:activity:secondary_peak_post_rate"]
+    assert latest["start_at"] == rows[-1]["start_at"].replace("+00:00", "Z")
+    assert latest["provisional"]
+
+
+def test_snapshot_requests_sources_from_each_peak(monkeypatch):
+    from monitor import trend_narrative_candidates as candidates
+    from monitor.trend_narrative_packet import project_dossier
+
+    rows = series([20, 46, 30, 30, 70])
+    finance = context(rows)
+    dossier = {
+        "brand_key": "alpha", "outcome": "narrative_eligible", "evidence": [],
+        "finance_context": finance, "evidence_allocation": {},
+        "source_row_provenance": {"candidate_id": "alpha:window"},
+    }
+    requests = []
+
+    def fetch(bounds, **kwargs):
+        requests.extend(bounds)
+        return []
+
+    def pools(*args, **kwargs):
+        return {
+            row["candidate_id"]: [{
+                "post_id": str(i), "evidence_id": f"e_{i}",
+                "excerpt": f"Source from peak {i}", "created_at": row["start_at"],
+            }]
+            for i, row in enumerate(requests)
+        }
+
+    monkeypatch.setattr(candidates, "_fetch_evidence_rows", fetch)
+    monkeypatch.setattr(candidates, "_prepare_evidence_pools", pools)
+    candidates._attach_peak_evidence(
+        {"window_days": 1, "dossiers": [dossier]}, as_of=AS_OF,
+        policy=candidates.DEFAULT_EVIDENCE_SELECTION_POLICY, brand_aliases={},
+    )
+
+    assert [(r["start_at"], r["end_at"]) for r in requests] == [
+        (peak["start_at"], peak["end_at"]) for peak in finance["peak_windows"]
+    ]
+    projected = project_dossier(dossier)
+    assert [peak["evidence_ids"] for peak in projected["finance_context"]["peak_windows"]] == [
+        ["e_0"], ["e_1"],
+    ]
+
+
+def test_peak_category_counts_require_coverage_and_choose_a_scoped_change():
+    from monitor.trend_narrative_candidates import _peak_category_facts
+    from monitor.trend_narrative_packet import project_dossier
+
+    rows = series([20, 46, 30, 30, 70])
+    for row in rows:
+        for field in ("start_at", "end_at"):
+            row[field] = row[field].replace("+00:00", "Z")
+    finance = context(rows)
+    counts = _peak_category_facts("alpha", finance, {
+        "coarse_series": rows,
+        "metadata_series": {
+            "post_type": {"coverage_counts": [0, 0, 0, 20, 60],
+                          "labels": {"releases_updates": [0, 0, 0, 2, 45], "other": [0, 0, 0, 5, 6]}},
+            "sentiment": {"coverage_counts": [0, 0, 0, 0, 60], "labels": {"positive": [0, 0, 0, 0, 40]}},
+        },
+    })
+    assert [row["source_value"] for row in counts] == ["2", "45"]
+    assert [row["fact_scope"]["coverage"]["covered_post_count"] for row in counts] == [20, 60]
+    projected = project_dossier({"brand_key": "alpha", "facts": counts, "finance_context": finance})
+    assert "release/update posts rose from 2 to 45" in projected["finance_context"]["category_comparison"]["text_en"]
+
+
+def test_peak_recap_requires_separate_ordered_sources_dates_and_measured_categories():
+    from copy import deepcopy
+    from monitor.trend_narrative_generation import HeadlineGenerationError, _validate_peak_recap
+
+    announcement = {"evidence_id": "official", "posted_pt": "Dec 3 at 7:15 AM PST", "handle": "@Alpha"}
+    peaks = [
+        {"claim_start_en": "Posting peaked Nov 10–13", "fact_ids": ["f1"], "evidence_ids": ["early"]},
+        {"claim_start_en": "Volume hit its high Dec 1–4. On Dec 3 at 7:15 AM PST, @Alpha",
+         "fact_ids": ["f2"], "evidence_ids": ["official"], "announcement": announcement},
+    ]
+    dossier = {"finance_context": {"peak_windows": peaks, "category_comparison": {
+        "fact_ids": ["before", "after"], "text_en": "Benchmark posts rose from 2 to 8."}}}
+    one, two = peaks[0]["claim_start_en"] + " as posts compared image models.", peaks[1]["claim_start_en"] + " announced a model."
+    def claim(key, section, text, facts, sources):
+        return dict(proposition_id=key, output_section=section, claim_en=text, fact_ids=facts, evidence_ids=sources)
+    secondary = dossier["finance_context"]["category_comparison"]["text_en"]
+    narrative = {
+        "propositions": [claim("a", "headline", one, ["f1"], ["early"]), claim("b", "headline", two, ["f2"], ["official"]),
+                         claim("c", "secondary", secondary, ["before", "after"], [])],
+        "headline_proposition_ids": ["a", "b"], "secondary_proposition_ids": ["c"],
+        "headline_en": one + " " + two, "secondary_en": secondary,
+    }
+    _validate_peak_recap(narrative, dossier)
+    for key, value in (("fact_ids", []), ("evidence_ids", ["official"]), ("claim_en", "Posts discussed models.")):
+        broken = deepcopy(narrative)
+        broken["propositions"][0][key] = value
+        with pytest.raises(HeadlineGenerationError, match="peak_scope_invalid"):
+            _validate_peak_recap(broken, dossier)
+    for key, value in (("headline_proposition_ids", ["b", "a"]), ("headline_en", "Topic-only headline"),
+                       ("secondary_en", "Categories changed.")):
+        with pytest.raises(HeadlineGenerationError, match="peak_"):
+            _validate_peak_recap({**narrative, key: value}, dossier)

@@ -8,7 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STAGING_DATABASE = "pushinweight-staging-db"
 STAGING_BROKER = "pushinweight-staging-headlines-broker"
 DORMANT_SCHEDULE = "0 0 31 2 *"
-HEADLINE_CONTROL_REVISION = "staging-v24-integrated-ja-demand-20260911"
+HEADLINE_CONTROL_REVISION = "staging-finance-trend-summary-v1"
 
 
 def _blueprint() -> dict:
@@ -42,6 +42,7 @@ def test_staging_blueprint_declares_one_resource_for_each_owned_role() -> None:
         "pushinweight-staging-enrichment": "worker",
         "pushinweight-staging-harvest": "cron",
         "pushinweight-staging-jobs": "cron",
+        "pushinweight-staging-finance-trend-summary": "cron",
     }
     assert [database["name"] for database in blueprint["databases"]] == [
         STAGING_DATABASE
@@ -116,19 +117,9 @@ def test_staging_harvester_is_dormant_guarded_and_hard_scoped() -> None:
     )
     assert environment["X_MONITOR_HEADLINE_ENQUEUE_ENABLED"]["value"] == "False"
     assert environment["X_MONITOR_LITERAL_TRANSLATION_V2_ENABLED"]["value"] == "True"
-    assert environment["X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED"]["value"] == "False"
-    assert (
-        environment["X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED"]["value"]
-        == "False"
-    )
-    assert (
-        environment["X_MONITOR_HEADLINE_ACTIVATION_STATE"]["value"] == "owner_override"
-    )
     assert "X_MONITOR_HEADLINE_SERVING_ENABLED" not in environment
-    assert (
-        environment["X_MONITOR_HEADLINE_CONTROL_REVISION"]["value"]
-        == HEADLINE_CONTROL_REVISION
-    )
+    assert "X_MONITOR_HOURLY_FINANCE_SUMMARY" not in environment
+    assert "X_MONITOR_HEADLINE_CONTROL_REVISION" not in environment
     assert "OLLIJA_STAGING_MODE" not in environment
     assert environment["TWITTERAPI_IO_SCHEDULED_API_KEY"]["sync"] is False
     assert environment["TWITTERAPI_IO_ON_DEMAND_API_KEY"]["sync"] is False

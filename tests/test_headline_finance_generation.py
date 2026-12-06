@@ -158,6 +158,9 @@ def test_real_snapshot_to_durable_stages_and_trilingual_serving(monkeypatch, pro
         "per_brand_output_usd_per_million": "0.27", "per_brand_worker_concurrency": 3,
     })
     now = datetime(2026, 9, 24, tzinfo=UTC)
+    # This one-brand provider fixture may run immediately after seed migrations.
+    # Keep the seeded roster out of the test's snapshot and mocked response manifest.
+    Brand.objects.update(is_sentinel=True)
     brand = Brand.objects.create(nickname="alpha", display_name_en="Alpha")
     post = Post.objects.create(tweet_id="finance-regnet", text="Alpha has useful local inference tools.",
                                created_at=now - timedelta(hours=2), lang="en")

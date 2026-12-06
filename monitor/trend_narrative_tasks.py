@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,12 @@ from monitor.trend_narrative_candidates import (
     build_editor_batches,
     build_trend_analysis_snapshot,
     project_provider_packet,
+)
+from monitor.trend_narrative_constants import (
+    HOUR_SOURCE_PREFIX,
+    HOURLY_WORKFLOW,
+    hourly_runtime_enabled,
+    hourly_source_slot,
 )
 from monitor.trend_narrative_demand import (
     eligible_demand_exists,
@@ -162,6 +168,32 @@ def reconcile_per_brand_trend_narratives(
     }
 
 
+def reconcile_hourly_finance_summary(slot, *, now=None, enqueue=None):
+    from monitor.trend_narrative_coverage import latest_trend_facts_cutoff
+
+    current = now or timezone.now()
+    if slot.tzinfo is None or slot.minute or slot.second or slot.microsecond:
+        raise ValueError("hourly Finance slot must be a timezone-aware hour")
+    observed_at = slot + timedelta(minutes=10)
+    if not observed_at <= current < slot + timedelta(hours=1):
+        return {"status": "expired", "scheduled": 0}
+    config = _load_config()
+    if not hourly_runtime_enabled() or not config.provider_calls_active:
+        return {"status": "provider_disabled", "scheduled": 0}
+    cutoff = latest_trend_facts_cutoff(observed_at)
+    if cutoff is None:
+        return {"status": "no_collection_receipt", "scheduled": 0}
+    source = f"{HOUR_SOURCE_PREFIX}{int(slot.timestamp())}"
+    scheduled = sum(
+        _coalesce_window_envelope(
+            window_days=window, source_cycle_id=source, facts_as_of=cutoff,
+            config=config, now=current, enqueue=enqueue or _enqueue_per_brand_stage,
+        )
+        for window in sorted(ALLOWED_TREND_WINDOWS)
+    )
+    return {"status": "reconciled", "scheduled": scheduled}
+
+
 def initialize_per_brand_snapshot(
     *,
     source_cycle_id: str,
@@ -174,6 +206,11 @@ def initialize_per_brand_snapshot(
 ) -> TrendNarrativeRun | None:
     """Create one immutable run and resolve no-content/data-quality rows."""
     current = now or timezone.now()
+    slot_time = hourly_source_slot(source_cycle_id)
+    if hourly_runtime_enabled() != (slot_time is not None):
+        return None
+    if slot_time and current >= slot_time + timedelta(hours=1):
+        return None
     if not _owns_snapshot_slot(
         window_days=window_days,
         source_cycle_id=source_cycle_id,
@@ -196,15 +233,21 @@ def initialize_per_brand_snapshot(
         )
         return existing
     config = _load_config()
-    snapshot = build_trend_analysis_snapshot(
-        window_days,
-        as_of=facts_as_of,
-        thresholds=_thresholds(config),
-        evidence_policy=_evidence_policy(config),
-        brand_cap=config.per_brand_expected_max_brands,
-    )
-    if config.demand_shaping_enabled:
-        snapshot = select_demanded_snapshot(snapshot, config=config, now=current)
+    snapshot_options = {"thresholds": _thresholds(config), "evidence_policy": _evidence_policy(config)}
+    if slot_time:
+        from monitor.trend_narrative_hourly_snapshot import build_hourly_snapshot
+
+        snapshot = build_hourly_snapshot(
+            window_days, as_of=facts_as_of, observed_at=slot_time + timedelta(minutes=10),
+            **snapshot_options,
+        )
+    else:
+        snapshot = build_trend_analysis_snapshot(
+            window_days, as_of=facts_as_of, brand_cap=config.per_brand_expected_max_brands,
+            **snapshot_options,
+        )
+        if config.demand_shaping_enabled:
+            snapshot = select_demanded_snapshot(snapshot, config=config, now=current)
     dossiers = list(snapshot.get("dossiers") or [])
     manifest = [str(row["brand_key"]) for row in dossiers]
     with transaction.atomic():
@@ -212,9 +255,10 @@ def initialize_per_brand_snapshot(
             source_cycle_id=source_cycle_id,
             window_days=window_days,
             defaults={
-                "workflow_key": "brand-window",
+                "workflow_key": HOURLY_WORKFLOW if slot_time else "brand-window",
+                "interval": slot_time,
                 "workflow_version": hashlib.sha256(config.model_dump_json().encode()).hexdigest(),
-                "scope_key": f"trend-window:{window_days}",
+                "scope_key": f"{HOURLY_WORKFLOW if slot_time else 'trend-window'}:{window_days}",
                 "config_snapshot": config.model_dump(mode="json"),
                 "facts_as_of": facts_as_of,
                 "packet_schema_version": int(
@@ -222,9 +266,7 @@ def initialize_per_brand_snapshot(
                 ),
                 "snapshot": snapshot,
                 "brand_manifest": manifest,
-                "internal_order": sorted(
-                    manifest, key=lambda key: (key.casefold(), key)
-                ),
+                "internal_order": manifest if slot_time else sorted(manifest, key=str.casefold),
             },
         )
         slot = TrendNarrativeWorkSlot.objects.select_for_update().get(
@@ -252,17 +294,7 @@ def initialize_per_brand_snapshot(
         )
     if not created:
         return run
-    for dossier in dossiers:
-        outcome = str(dossier.get("outcome") or "data_quality_unavailable")
-        if outcome == "narrative_eligible":
-            continue
-        status = (
-            BrandTrendNarrative.Status.NO_CONTENT
-            if outcome == "no_content"
-            else BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE
-        )
-        _prepare_outcome(run, dossier, status=status, now=current, error_code=outcome)
-    expected_calls = 1 + 2 * (
+    expected_calls = (0 if slot_time else 1) + 2 * (
         (
             len([d for d in dossiers if d.get("outcome") == "narrative_eligible"])
             + config.per_brand_batch_size
@@ -270,7 +302,7 @@ def initialize_per_brand_snapshot(
         )
         // config.per_brand_batch_size
     )
-    if expected_calls > config.per_brand_call_cap:
+    if not slot_time and expected_calls > config.per_brand_call_cap:
         _suspend_run(
             run,
             reason="call_cap",
@@ -295,6 +327,7 @@ def _coalesce_window_envelope(
     enqueue,
 ) -> int:
     """Keep one active cutoff and replace only the one newer queued cutoff."""
+    hourly = hourly_source_slot(source_cycle_id)
     snapshot_job: dict[str, Any] | None = None
     active_run: TrendNarrativeRun | None = None
     with transaction.atomic():
@@ -310,6 +343,15 @@ def _coalesce_window_envelope(
             TrendNarrativeRun.Status.SUSPENDED,
         }:
             _promote_or_clear_slot(slot)
+        if hourly:
+            active_hour = hourly_source_slot(slot.active_source_cycle_id)
+            if slot.queued_source_cycle_id and hourly_source_slot(slot.queued_source_cycle_id) is None:
+                slot.queued_source_cycle_id = ""
+                slot.queued_facts_as_of = None
+            if slot.active_source_cycle_id and (
+                active_hour is None or (active_hour < hourly and slot.active_run_id is None)
+            ):
+                _promote_or_clear_slot(slot)
         same_active_source = (
             slot.active_source_cycle_id == source_cycle_id
             and slot.active_facts_as_of == facts_as_of
@@ -319,7 +361,7 @@ def _coalesce_window_envelope(
             and slot.queued_facts_as_of == facts_as_of
         )
         cadence_suppressed = False
-        if not same_active_source and not same_queued_source:
+        if not hourly and not same_active_source and not same_queued_source:
             cutoffs = [
                 cutoff
                 for cutoff in (slot.active_facts_as_of, slot.queued_facts_as_of)
@@ -343,10 +385,12 @@ def _coalesce_window_envelope(
                 slot.active_facts_as_of = facts_as_of
             elif (
                 source_cycle_id != slot.active_source_cycle_id
-                and facts_as_of > slot.active_facts_as_of
                 and (
-                    slot.queued_facts_as_of is None
-                    or facts_as_of > slot.queued_facts_as_of
+                    hourly > hourly_source_slot(slot.active_source_cycle_id)
+                    and (not slot.queued_source_cycle_id or hourly > hourly_source_slot(slot.queued_source_cycle_id))
+                    if hourly else facts_as_of > slot.active_facts_as_of and (
+                        slot.queued_facts_as_of is None or facts_as_of > slot.queued_facts_as_of
+                    )
                 )
             ):
                 slot.queued_source_cycle_id = source_cycle_id
@@ -522,6 +566,20 @@ def _suspend_run(
     enqueue,
 ) -> None:
     """Persist a pre-send budget stop and release the window for newer work."""
+    if run.workflow_key == HOURLY_WORKFLOW:
+        with transaction.atomic():
+            locked = TrendNarrativeRun.objects.select_for_update().get(pk=run.pk)
+            if locked.status != TrendNarrativeRun.Status.PREPARING:
+                return
+            for dossier in locked.snapshot["dossiers"]:
+                _prepare_outcome(locked, dossier, status=(
+                    BrandTrendNarrative.Status.HELD if dossier["outcome"] == "narrative_eligible"
+                    else BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE
+                ), now=now, error_code=reason)
+            locked.status = TrendNarrativeRun.Status.TERMINAL
+            locked.save(update_fields=["status", "updated_at"])
+        enqueue("finalize", run_id=run.pk)
+        return
     with transaction.atomic():
         locked = TrendNarrativeRun.objects.select_for_update().get(pk=run.pk)
         if locked.status != TrendNarrativeRun.Status.PREPARING:
@@ -539,6 +597,12 @@ def execute_per_brand_stage(
     current = now or timezone.now()
     config = _load_config()
     call = TrendNarrativeProviderCall.objects.select_related("run").get(pk=call_id)
+    if hourly_runtime_enabled() != (call.run.workflow_key == HOURLY_WORKFLOW):
+        _terminalize_expired_sent(call, now=current)
+        return {"status": "workflow_inactive", "call_id": call_id}
+    if call.run.workflow_key == HOURLY_WORKFLOW and current >= call.run.interval + timedelta(minutes=55):
+        _reconcile_run(call.run, config=config, now=current, enqueue=_enqueue_per_brand_stage)
+        return {"status": "expired", "call_id": call_id}
     if not config.provider_calls_active:
         return {"status": "provider_disabled", "call_id": call_id}
     if owner and fence:
@@ -635,14 +699,19 @@ def execute_per_brand_stage(
 
 def finalize_per_brand_run(run_id: int, *, now: datetime | None = None) -> bool:
     current = now or timezone.now()
-    activated = activate_trend_narrative_run(run_id, now=current)
     run = TrendNarrativeRun.objects.get(pk=run_id)
+    if hourly_runtime_enabled() != (run.workflow_key == HOURLY_WORKFLOW):
+        return False
+    activated = activate_trend_narrative_run(run_id, now=current)
     completed = activated
     if not activated:
         visible = TrendNarrativeVisibleRun.objects.filter(
             window_days=run.window_days,
             facts_as_of__gte=run.facts_as_of,
-        ).first()
+        )
+        if run.workflow_key == HOURLY_WORKFLOW:
+            visible = visible.filter(run__workflow_key=HOURLY_WORKFLOW, run__interval__gte=run.interval)
+        visible = visible.first()
         if visible is not None:
             with transaction.atomic():
                 locked = TrendNarrativeRun.objects.select_for_update().get(pk=run_id)
@@ -655,7 +724,7 @@ def finalize_per_brand_run(run_id: int, *, now: datetime | None = None) -> bool:
                     locked.save(update_fields=["status", "activated_at", "updated_at"])
             completed = True
     if completed:
-        if activated:
+        if activated and run.workflow_key != HOURLY_WORKFLOW:
             mark_run_demands_satisfied(run, now=current)
         _complete_work_slot(
             run,
@@ -666,6 +735,57 @@ def finalize_per_brand_run(run_id: int, *, now: datetime | None = None) -> bool:
     return completed
 
 
+def _prepare_nonwriter_outcomes(run, *, now):
+    done = set(run.brand_narratives.values_list("brand_key_snapshot", flat=True))
+    for dossier in run.snapshot.get("dossiers", []):
+        outcome = dossier.get("outcome")
+        if dossier["brand_key"] in done or outcome == "narrative_eligible":
+            continue
+        status = (BrandTrendNarrative.Status.NO_CONTENT if outcome == "no_content"
+                  else BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE)
+        _prepare_outcome(run, dossier, status=status, now=now,
+                         error_code=dossier.get("outcome_reason") or outcome or status)
+
+
+def _reuse_hourly_outcomes(run, *, now):
+    """Carry identical same-cutoff copy and its original citations into a new slot."""
+    from monitor.trend_narrative_packet import project_dossier
+
+    visible = TrendNarrativeVisibleRun.objects.select_related("run").filter(
+        window_days=run.window_days, facts_as_of=run.facts_as_of,
+        run__workflow_key=HOURLY_WORKFLOW, run__workflow_version=run.workflow_version,
+        run__interval__lt=run.interval,
+    ).first()
+    if visible is None:
+        return
+    previous = {d["brand_key"]: d for d in visible.run.snapshot["dossiers"]}
+    current = {d["brand_key"]: d for d in run.snapshot["dossiers"] if d["outcome"] == "narrative_eligible"}
+    prior_outcomes = visible.run.brand_narratives.filter(
+        brand_key_snapshot__in=current, status=BrandTrendNarrative.Status.APPROVED,
+    ).prefetch_related("localized_texts__producing_call")
+    for outcome in prior_outcomes:
+        key = outcome.brand_key_snapshot
+        dossier = current[key]
+        if key not in previous or project_dossier(dossier) != project_dossier(previous[key]):
+            continue
+        texts = {text.locale: text for text in outcome.localized_texts.all()}
+        japanese = texts.get("ja")
+        producer = next((text.producing_call for text in texts.values() if text.producing_call_id), None)
+        prepare_brand_trend_narrative(
+            run=run, brand_key=key, brand_name_en=dossier["display_name_en"],
+            brand_name_zh_cn=dossier["display_name_zh_cn"], status=outcome.status,
+            attempted_at=now, verified_at=now, headline_en=outcome.headline_en,
+            secondary_en=outcome.secondary_en, headline_zh_cn=outcome.headline_zh_cn,
+            secondary_zh_cn=outcome.secondary_zh_cn, headline_ja=japanese.headline if japanese else "",
+            secondary_ja=japanese.secondary if japanese else "", critic_decision=outcome.critic_decision,
+            critic_review_state=outcome.critic_review_state, narrative_kind=outcome.narrative_kind,
+            confidence=outcome.confidence, propositions=outcome.propositions, events=outcome.events,
+            cited_fact_ids=outcome.cited_fact_ids, cited_evidence_ids=outcome.cited_evidence_ids,
+            selected_evidence_packet=dossier["evidence"], final_critic_payload=outcome.final_critic_payload,
+            producing_call=producer, reused_from=outcome,
+        )
+
+
 def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) -> int:
     """Materialize successors after durable terminal state, then enqueue them."""
     run.refresh_from_db()
@@ -674,10 +794,14 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
         return 1
     if run.status != TrendNarrativeRun.Status.PREPARING:
         return 0
+    _prepare_nonwriter_outcomes(run, now=now)
+    hourly = run.workflow_key == HOURLY_WORKFLOW
+    if hourly and not run.provider_calls.exists() and not run.batch_manifest:
+        _reuse_hourly_outcomes(run, now=now)
+    done = set(run.brand_narratives.values_list("brand_key_snapshot", flat=True)) if hourly else set()
     eligible = [
-        d
-        for d in run.snapshot.get("dossiers", [])
-        if d.get("outcome") == "narrative_eligible"
+        d for d in run.snapshot.get("dossiers", [])
+        if d.get("outcome") == "narrative_eligible" and d["brand_key"] not in done
     ]
     if not eligible:
         TrendNarrativeRun.objects.filter(
@@ -685,31 +809,51 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
         ).update(status=TrendNarrativeRun.Status.TERMINAL)
         enqueue("finalize", run_id=run.pk)
         return 1
-    try:
-        rank = _ensure_call(
-            run,
-            "rank",
-            "rank",
-            config=config,
-            packet=project_provider_packet(run.snapshot),
-            now=now,
-        )
-    except _PerBrandBudgetExceeded as exc:
-        _suspend_run(
-            run,
-            reason=exc.reason,
-            config=config,
-            now=now,
-            enqueue=enqueue,
-        )
-        return 0
-    if rank.state == TrendNarrativeProviderCall.State.RESERVED:
-        _claim_and_enqueue(rank, config=config, now=now, enqueue=enqueue)
-        return 1
-    rank = _terminalize_expired_sent(rank, now=now)
-    if rank.state == TrendNarrativeProviderCall.State.SENT:
-        return 0
-    batches = _resolved_batches(run, rank, config=config)
+    if hourly:
+        if now >= run.interval + timedelta(minutes=55):
+            _suspend_run(run, reason="hourly_deadline", config=config, now=now, enqueue=enqueue)
+            return 1
+        if not run.batch_manifest:
+            with transaction.atomic():
+                locked = TrendNarrativeRun.objects.select_for_update().get(pk=run.pk)
+                if not locked.batch_manifest:
+                    snapshot = {**locked.snapshot, "dossiers": eligible}
+                    locked.batch_manifest = [
+                        {"batch_key": batch["batch_key"], "brand_keys": batch["manifest_brand_keys"]}
+                        for batch in _batches_for_order(snapshot, list(run.internal_order), config=config)
+                    ]
+                    locked.save(update_fields=["batch_manifest", "updated_at"])
+                run.batch_manifest = locked.batch_manifest
+        keys = {key for batch in run.batch_manifest for key in batch["brand_keys"]}
+        batches = _batches_for_order({**run.snapshot, "dossiers": [
+            dossier for dossier in run.snapshot["dossiers"] if dossier["brand_key"] in keys
+        ]}, list(run.internal_order), config=config)
+    else:
+        try:
+            rank = _ensure_call(
+                run,
+                "rank",
+                "rank",
+                config=config,
+                packet=project_provider_packet(run.snapshot),
+                now=now,
+            )
+        except _PerBrandBudgetExceeded as exc:
+            _suspend_run(
+                run,
+                reason=exc.reason,
+                config=config,
+                now=now,
+                enqueue=enqueue,
+            )
+            return 0
+        if rank.state == TrendNarrativeProviderCall.State.RESERVED:
+            _claim_and_enqueue(rank, config=config, now=now, enqueue=enqueue)
+            return 1
+        rank = _terminalize_expired_sent(rank, now=now)
+        if rank.state == TrendNarrativeProviderCall.State.SENT:
+            return 0
+        batches = _resolved_batches(run, rank, config=config)
     scheduled = 0
     for batch in batches:
         key = str(batch["batch_key"])
@@ -728,8 +872,9 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
             return scheduled
         editor = _terminalize_expired_sent(editor, now=now)
         if editor.state == TrendNarrativeProviderCall.State.RESERVED:
-            _claim_and_enqueue(editor, config=config, now=now, enqueue=enqueue)
-            scheduled += 1
+            scheduled += int(_claim_and_enqueue(editor, config=config, now=now, enqueue=enqueue))
+            if hourly:
+                return scheduled
             continue
         if editor.state in {
             TrendNarrativeProviderCall.State.AMBIGUOUS,
@@ -745,6 +890,8 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
                 )
             continue
         if editor.state != TrendNarrativeProviderCall.State.COMPLETED:
+            if hourly:
+                return scheduled
             continue
         raw = str((editor.response_payload or {}).get("raw_text") or "")
         parse = _parse_editor(raw, editor.request_packet["envelope"])
@@ -806,8 +953,9 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
             return scheduled
         critic = _terminalize_expired_sent(critic, now=now)
         if critic.state == TrendNarrativeProviderCall.State.RESERVED:
-            _claim_and_enqueue(critic, config=config, now=now, enqueue=enqueue)
-            scheduled += 1
+            scheduled += int(_claim_and_enqueue(critic, config=config, now=now, enqueue=enqueue))
+            if hourly:
+                return scheduled
         elif critic.state in {
             TrendNarrativeProviderCall.State.AMBIGUOUS,
             TrendNarrativeProviderCall.State.FAILED,
@@ -822,6 +970,8 @@ def _reconcile_run(run: TrendNarrativeRun, *, config, now: datetime, enqueue) ->
                 )
         elif critic.state == TrendNarrativeProviderCall.State.COMPLETED:
             _apply_critic(run, batch, critic, now=now)
+        elif hourly:
+            return scheduled
     if set(run.brand_narratives.values_list("brand_key_snapshot", flat=True)) == set(
         run.brand_manifest
     ):
@@ -955,6 +1105,12 @@ def _ensure_call(
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     identity = f"tnr:{run.pk}:{stage}:{batch_key}:{digest[:24]}"[:128]
     with transaction.atomic():
+        if run.workflow_key == HOURLY_WORKFLOW:
+            from django.db import connection
+
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)",
+                               [145941, int(run.interval.timestamp() // 3600)])
         locked_run = TrendNarrativeRun.objects.select_for_update().get(pk=run.pk)
         existing = TrendNarrativeProviderCall.objects.filter(
             run=locked_run, stage=stage, batch_key=batch_key
@@ -966,12 +1122,21 @@ def _ensure_call(
         )
         if budget_reason:
             raise _PerBrandBudgetExceeded(budget_reason)
+        reservation = Decimal(0)
+        if run.workflow_key == HOURLY_WORKFLOW:
+            input_tokens, output_tokens = _estimate_request_tokens(
+                provider_request_for_budget(request, config, stage)
+            )
+            reservation = _token_cost(input_tokens, output_tokens, config).quantize(
+                Decimal("0.000001"), rounding=ROUND_UP,
+            )
         reserved = reserve_trend_narrative_provider_call(
             run=locked_run,
             stage=stage,
             batch_key=batch_key,
             request_identity=identity,
             request_hash=digest,
+            reserved_usd=reservation,
             request_packet={
                 "envelope": envelope,
                 "provider_request": request,
@@ -992,8 +1157,10 @@ def _provider_budget_reason(
     next_stage: str = "editor",
 ) -> str:
     """Return a closed pre-send budget reason, including reserved work."""
+    portfolio = (TrendNarrativeProviderCall.objects.filter(run__workflow_key=HOURLY_WORKFLOW, run__interval=run.interval)
+                 if run.workflow_key == HOURLY_WORKFLOW else run.provider_calls.all())
     calls = list(
-        run.provider_calls.only(
+        portfolio.only(
             "state",
             "input_tokens",
             "output_tokens",
@@ -1027,13 +1194,16 @@ def _provider_budget_reason(
         return "input_token_cap"
     if output_tokens > config.per_brand_output_token_cap:
         return "output_token_cap"
-    cost = (
+    if _token_cost(input_tokens, output_tokens, config) > config.per_brand_cost_cap_usd:
+        return "dollar_cap"
+    return ""
+
+
+def _token_cost(input_tokens, output_tokens, config):
+    return (
         Decimal(input_tokens) * config.per_brand_input_usd_per_million
         + Decimal(output_tokens) * config.per_brand_output_usd_per_million
     ) / Decimal(1_000_000)
-    if cost > config.per_brand_cost_cap_usd:
-        return "dollar_cap"
-    return ""
 
 
 def _estimate_request_tokens(request: dict[str, Any]) -> tuple[int, int]:
@@ -1079,6 +1249,11 @@ def _critic_risk_reasons(
     )
     audit_eligible = bucket < config.critic_audit_percent
     reasons: set[str] = set()
+    if any(
+        (dossier.get("finance_context") or {}).get("peak_windows")
+        for dossier in batch.get("dossiers", [])
+    ):
+        reasons.add("fact_alignment")
     if parsed_editor is None:
         reasons.add("editor_invalid")
     else:

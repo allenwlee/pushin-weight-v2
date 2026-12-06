@@ -87,20 +87,12 @@ def test_production_harvest_dispatch_reaches_g2_when_legacy_headlines_are_off(
         dispatch, "load_editorial_config", lambda: active_config(pictures={})
     )
     monkeypatch.setattr(dispatch, "editorial_task", lambda: task)
-    monkeypatch.setattr(
-        "monitor.trend_narrative_dispatch.load_config",
-        lambda _: type(
-            "Config",
-            (),
-            {"headline_narrative": type("Legacy", (), {"enqueue_active": False})()},
-        )(),
-    )
     stats = {
         "run_id": "cycle",
         "finished_at": timezone.now().isoformat(),
         "status": "completed",
     }
-    assert dispatch_harvest_completion(stats, dry_run=False).status == "disabled"
+    assert dispatch_harvest_completion(stats, dry_run=False).status == "retired"
     assert task.apply_async.call_count == 1
     assert task.apply_async.call_args.kwargs["queue"] == "trend-narratives"
     dispatch_harvest_completion(stats, dry_run=True)

@@ -299,6 +299,7 @@ CELERY_TASK_ROUTES = {
     "monitor.tasks.refresh_editorial": {"queue": "trend-narratives"},
     "monitor.tasks.poll_editorial_picture": {"queue": "trend-narratives"},
     "monitor.tasks.edit_content_picture": {"queue": "trend-narratives"},
+    "monitor.tasks.refresh_hourly_finance_trend_summary": {"queue": "trend-narratives"},
     "monitor.tasks.refresh_trend_narratives": {
         "queue": "trend-narratives",
     },
