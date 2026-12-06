@@ -57,7 +57,6 @@ from monitor.backfill_enrichment import (
     execute_enrichment,
     policy_snapshot,
 )
-from monitor.cycle import plan_calls_for_cycle
 from scripts.backfill_targeted import advance_targeted
 from scripts.backfill_verify import verify_collection_window, verify_window
 from x_monitor.deepinfra import DEEPINFRA_ON_DEMAND_KEY_ENV, resolve_api_key
@@ -109,6 +108,7 @@ def manifest(
     windows,
     campaign_name,
     supplemental_queries=(),
+    call_ids=None,
     deadline=None,
     expected_revision=None,
     direct_concurrency=32,
@@ -126,19 +126,15 @@ def manifest(
         validate_staging(storage_scope)
     validate_concurrency(direct_concurrency)
     deadline = deadline or timezone.now() + timedelta(hours=72)
-    planned = plan_calls_for_cycle(cfg)
-    admitted = CURRENT_POLICY_CALL_IDS
-    if not planned or not any(c.call_id == "A" for c in planned) or any(
-        c.call_id not in admitted for c in planned
-    ):
-        raise ValueError("current_collection_route_missing_or_unsupported")
-    queries = [(c.call_id, c.query_string) for c in planned]
+    supplemental_queries = tuple(supplemental_queries)
+    if call_ids is not None and any(call not in call_ids for call, _ in supplemental_queries):
+        raise ValueError("supplemental query is outside the selected collection routes")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", campaign_name):
         raise ValueError("invalid_campaign_name")
-    queries.extend(supplemental_queries)
     inputs = list(windows)
     if not inputs:
         raise ValueError("campaign_windows_required")
+    queries = []
     output_windows = []
     previous_upper = None
     for index, (since, until) in enumerate(inputs, start=1):
@@ -146,14 +142,6 @@ def manifest(
         if lower >= upper or (previous_upper is not None and lower < previous_upper):
             raise ValueError("windows_must_be_ordered_and_nonoverlapping")
         previous_upper = upper
-        if any(
-            call not in admitted
-            or not isinstance(query, str)
-            or not query.strip()
-            or query_size_bytes(f"{query} since_time:{lower} until_time:{upper}") > 512
-            for call, query in queries
-        ):
-            raise ValueError("invalid_frozen_query")
         ceiling = max(
             Decimal(5),
             (Decimal(upper - lower) / Decimal(86400) * Decimal(25)).quantize(
@@ -179,6 +167,7 @@ def manifest(
             requests=200, model_requests=500, seconds=300,
             maximum_requests=window["maximum_api_requests"],
             maximum_models=window["maximum_model_requests"],
+            call_ids=call_ids,
         )
         definition["scope"]["deadline"] = deadline.isoformat()
         if response_storage in {"staging", "database"}:
@@ -189,6 +178,20 @@ def manifest(
                 "ownership": {"call_id": call, "query": query,
                               "since_epoch": lower, "until_epoch": upper},
             })
+        window_queries = [
+            (unit["ownership"]["call_id"], unit["ownership"]["query"])
+            for unit in definition["scope"]["units"]
+        ]
+        if any(
+            call not in CURRENT_POLICY_CALL_IDS
+            or not isinstance(query, str)
+            or not query.strip()
+            or query_size_bytes(f"{query} since_time:{lower} until_time:{upper}") > 512
+            for call, query in window_queries
+        ):
+            raise ValueError("invalid_frozen_query")
+        if not queries:
+            queries = window_queries
         window["collection_definition"] = definition
         output_windows.append(window)
     return {
