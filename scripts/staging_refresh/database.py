@@ -1516,7 +1516,6 @@ class CandidateProcessor:
                 "DEBUG": "False",
                 "OLLIJA_STAGING_MODE": "False",
                 "XMONITOR_DRY_RUN": "True",
-                "X_MONITOR_HOURLY_FINANCE_SUMMARY": "False",
                 "X_MONITOR_HEADLINE_SERVING_ENABLED": "False",
                 "X_MONITOR_HEADLINE_ENQUEUE_ENABLED": "False",
                 "X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED": "False",
