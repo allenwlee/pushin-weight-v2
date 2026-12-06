@@ -514,6 +514,44 @@ class PublicTrackedBrandsBrowserTests(StaticLiveServerTestCase):
             PostBrand.objects.create(post=post, brand_id=nickname)
         _clear_home_pulse_cache()
 
+    def test_trend_summary_follows_the_visible_pills_and_preserves_default_scope(self):
+        _record_current_harvest()
+        expected = [key for key in _live_brand_nicknames() if key in self.tracked]
+        if "stepfun" in expected and "step" in expected:
+            expected.remove("step")
+        assert len(expected) == 21
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page(viewport=VIEWPORTS["mobile"], timezone_id="Asia/Tokyo")
+            try:
+                page.goto(f"{self.live_server_url}/?locale=en", wait_until="networkidle")
+                cards = page.locator("[data-pw-headline-item]")
+                expect(cards).to_have_count(21)
+                assert cards.evaluate_all("nodes => nodes.map(n => n.dataset.pwBrandKey)") == expected
+
+                cards.last.scroll_into_view_if_needed()
+                box = cards.last.bounding_box()
+                assert box and box["height"] > 0 and 0 <= box["y"] < VIEWPORTS["mobile"]["height"]
+
+                with page.expect_response(lambda r: "/chart.html?" in r.url):
+                    page.locator('[data-pw-window-btn="7"]').click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", "7")
+                expect(cards).to_have_count(21)
+
+                last = page.locator(f'[data-pw-pulse-entry="{expected[-1]}"]')
+                first = page.locator(f'[data-pw-pulse-entry="{expected[0]}"]')
+                last.click()
+                expect(cards).to_have_count(1)
+                expect(cards.first).to_have_attribute("data-pw-brand-key", expected[-1])
+                first.click()
+                expect(cards).to_have_count(2)
+                assert cards.evaluate_all("nodes => nodes.map(n => n.dataset.pwBrandKey)") == [
+                    expected[0], expected[-1],
+                ]
+            finally:
+                browser.close()
+
     def test_one_meta_deselection_recovers_from_script_and_chart_gateway_errors(self):
         _record_current_harvest()
         with sync_playwright() as playwright:
@@ -2941,8 +2979,9 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                 browser.close()
 
     def test_per_brand_narratives_render_bilingually_as_semantic_cards(self) -> None:
-        """The active DTO v3 paints two readable cards on desktop and mobile."""
+        """An explicit two-brand filter reads hourly cards on desktop and mobile."""
         from core.models import Brand, BrandTrendNarrative, TrendNarrativeRun
+        from monitor.trend_narrative_constants import HOURLY_WORKFLOW
         from monitor.trend_narrative_lifecycle import (
             activate_trend_narrative_run,
             prepare_brand_trend_narrative,
@@ -2963,6 +3002,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
             brands.append(brand)
         run = TrendNarrativeRun.objects.create(
             source_cycle_id="browser-u6-per-brand",
+            workflow_key=HOURLY_WORKFLOW,
             window_days=1,
             facts_as_of=now,
             packet_schema_version=3,
@@ -3051,7 +3091,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                         page = context.new_page()
                         try:
                             response = page.goto(
-                                self.live_server_url,
+                                f"{self.live_server_url}/?brands=minimax,deepseek",
                                 wait_until="networkidle",
                             )
                             self.assertIsNotNone(response)
@@ -3154,19 +3194,14 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                             refreshed_secondary = cards.nth(0).locator(
                                 "[data-pw-headline-item-secondary]"
                             )
-                            self.assertTrue(refreshed_secondary.is_hidden())
-                            self.assertEqual(
-                                cards.nth(0)
-                                .locator("[data-pw-headline-detail]")
-                                .get_attribute("aria-expanded"),
-                                "false",
+                            self.assertTrue(refreshed_secondary.is_visible())
+                            refreshed_detail = cards.nth(0).locator("[data-pw-headline-detail]")
+                            self.assertEqual(refreshed_detail.get_attribute("aria-expanded"), "true")
+                            self.assertEqual(refreshed_detail.inner_text(), expected_less)
+                            self.assertTrue(
+                                refreshed_detail.evaluate("node => document.activeElement === node")
                             )
-                            self.assertEqual(
-                                cards.nth(0)
-                                .locator("[data-pw-headline-detail]")
-                                .inner_text(),
-                                expected_more,
-                            )
+                            self.assertEqual(sibling_detail.get_attribute("aria-expanded"), "false")
                             for index in range(2):
                                 bounds = cards.nth(index).bounding_box()
                                 self.assertIsNotNone(bounds)

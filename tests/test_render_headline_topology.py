@@ -21,6 +21,7 @@ def test_headline_blueprint_is_queue_isolated_with_owner_override_activation():
         "pushinweight-synthesis",
         "pushinweight-enrichment",
         "pushinweight-harvest",
+        "pushinweight-finance-trend-summary",
         "pushinweight-jobs",
         "pushinweight-home-counts",
         "pushinweight-provider-announcements",
@@ -46,7 +47,6 @@ def test_headline_blueprint_is_queue_isolated_with_owner_override_activation():
     expected_controls = {
         "pushinweight-web": "X_MONITOR_HEADLINE_SERVING_ENABLED",
         "pushinweight-headlines": "X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED",
-        "pushinweight-harvest": "X_MONITOR_HEADLINE_ENQUEUE_ENABLED",
     }
     for service_name, control in expected_controls.items():
         environment = {
@@ -55,9 +55,11 @@ def test_headline_blueprint_is_queue_isolated_with_owner_override_activation():
             if "key" in entry
         }
         assert environment[control] == "True"
+        assert environment["X_MONITOR_HOURLY_FINANCE_SUMMARY"] == "True"
+        assert environment["X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED"] == "False"
         assert environment["X_MONITOR_HEADLINE_ACTIVATION_STATE"] == "owner_override"
         assert environment["X_MONITOR_HEADLINE_CONTROL_REVISION"] == (
-            "v24-integrated-ja-demand-20260911"
+            "finance-trend-summary-v1"
         )
         database = next(entry for entry in services[service_name]["envVars"]
                         if entry.get("key") == "DATABASE_URL")
@@ -107,6 +109,10 @@ def test_render_crons_keep_harvest_as_the_only_cycle_scheduler():
         "pushinweight-harvest": (
             "*/15 * * * *",
             "python manage.py run_cycle --scheduled",
+        ),
+        "pushinweight-finance-trend-summary": (
+            "10 * * * *",
+            "python manage.py enqueue_finance_trend_summary",
         ),
         "pushinweight-home-counts": (
             "7,22,37,52 * * * *",
@@ -237,3 +243,35 @@ def test_enrichment_activation_survives_later_blueprint_sync(monkeypatch):
                 if "value" in row:
                     env.setenv(row["key"], str(row["value"]))
             assert load_config(Path("config.yaml")).harvest.enrichment.provider_calls_active is True
+
+
+def test_finance_summary_producers_are_queue_only_and_isolated():
+    for path, env, prefix, schedule, enabled in (
+        ("render.yaml", "production", "pushinweight", "10 * * * *", "True"),
+        ("render-staging.yaml", "staging", "pushinweight-staging", "0 0 31 2 *", "False"),
+    ):
+        blueprint = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        services = {service["name"]: service for service in blueprint["services"]}
+        cron = services[f"{prefix}-finance-trend-summary"]
+        environment = {entry["key"]: entry for entry in cron["envVars"]}
+        assert cron["type"] == "cron"
+        assert cron["schedule"] == schedule
+        assert cron["startCommand"] == "python manage.py enqueue_finance_trend_summary"
+        assert set(environment) == {
+            "PYTHON_VERSION", "DEBUG", "DJANGO_SECRET_KEY",
+            "X_MONITOR_DEPLOYMENT_ENVIRONMENT", "CELERY_BROKER_URL",
+            "X_MONITOR_HOURLY_FINANCE_SUMMARY", "X_MONITOR_HEADLINE_ENQUEUE_ENABLED",
+            "X_MONITOR_HEADLINE_ACTIVATION_STATE", "X_MONITOR_HEADLINE_CONTROL_REVISION",
+        }
+        assert environment["X_MONITOR_DEPLOYMENT_ENVIRONMENT"]["value"] == env
+        assert environment["CELERY_BROKER_URL"]["fromService"]["name"] == f"{prefix}-headlines-broker"
+        assert environment["X_MONITOR_HOURLY_FINANCE_SUMMARY"]["value"] == "True"
+        assert environment["X_MONITOR_HEADLINE_ENQUEUE_ENABLED"]["value"] == enabled
+        harvest_environment = {
+            row["key"]: row for row in services[f"{prefix}-harvest"]["envVars"] if "key" in row
+        }
+        assert harvest_environment["X_MONITOR_HEADLINE_ENQUEUE_ENABLED"]["value"] == "False"
+        assert "X_MONITOR_HOURLY_FINANCE_SUMMARY" not in harvest_environment
+        if env == "staging":
+            assert cron["branch"] == "staging"
+            assert cron["autoDeployTrigger"] == "off"

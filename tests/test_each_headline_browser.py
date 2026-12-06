@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from time import monotonic
-from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -62,7 +61,7 @@ def saved_narrative(_window_days, *, selected_brand_keys, **_kwargs):
         "computed_at": timezone.now().isoformat(), "state_label": "Saved fixture",
         "selection": {}, "items": [{
             "brand": {"key": brand, "display_name": brand, "url": ""},
-            "state": "ready", "state_label": "Saved fixture", "freshness": {},
+            "state": "available", "state_label": "Saved fixture", "freshness": {},
             "headline": f"Saved headline for {brand}",
             "secondary": f"Saved detail for {brand}",
         }],
@@ -125,14 +124,8 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
         self.headline_projection = patch(
             "monitor.each_headline.project_trend_narrative", side_effect=saved_narrative,
         )
-        self.headline_config = patch(
-            "monitor.each_headline.load_config", return_value=SimpleNamespace(
-                headline_narrative=SimpleNamespace(demand_shaping_enabled=False)),
-        )
         self.headline_projection.start()
-        self.headline_config.start()
         self.addCleanup(self.headline_projection.stop)
-        self.addCleanup(self.headline_config.stop)
 
     @contextmanager
     def page(self, *, ignore_abort=False, controlled_clock=False):
@@ -194,12 +187,12 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
             expect(notice).to_be_hidden()
             expect(notice).to_have_text("")
 
-    def assert_old_notice(self, page, brand, *, failed=False):
-        notice = page.locator("[data-pw-headline-status]")
-        expect(notice).to_be_visible()
-        name = {"deepseek": "DeepSeek", "qwen": "Qwen", "minimax": "MiniMax"}[brand]
-        expect(notice).to_contain_text(f"Showing previous result ({name}, 7d)")
-        expect(notice).to_contain_text("Headline refresh failed" if failed else "Loading")
+    def assert_previous_headline_hidden(self, page, brand, *, failed=False):
+        self.assert_headline(page, brand, notice_visible=True)
+        expect(page.locator("[data-pw-headline-item]")).to_be_hidden()
+        expect(page.locator("[data-pw-headline-status]")).to_contain_text(
+            "Headline refresh failed" if failed else "Loading"
+        )
 
     def test_latest_success_survives_out_of_order_success_and_tab_change_while_pending(self):
         with self.page(ignore_abort=True) as (page, pending):
@@ -207,15 +200,13 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
             pending.wait(1)
             self.select(page, "qwen")
             pending.wait(2)
-            self.assert_headline(page, "deepseek", notice_visible=True)
-            self.assert_old_notice(page, "deepseek")
+            self.assert_previous_headline_hidden(page, "deepseek")
             self.assertTrue(page.evaluate("() => window.__eachHeadlineSignals[0].signal.aborted"))
 
             page.locator('[data-each-tab="lang"]').click()
             self.wait_chart(page, "qwen", "lang")
             self.assertEqual(len(pending.pending), 2, "A chart tab requested another headline")
-            self.assert_headline(page, "deepseek", notice_visible=True)
-            self.assert_old_notice(page, "deepseek")
+            self.assert_previous_headline_hidden(page, "deepseek")
 
             pending.deliver(1)
             self.assert_headline(page, "qwen", notice_visible=False)
@@ -224,7 +215,7 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
             self.wait_chart(page, "qwen", "lang")
             self.assertEqual(len(pending.pending), 2)
 
-    def test_obsolete_failure_is_ignored_and_current_failure_retains_latest_saved_fragment(self):
+    def test_obsolete_failure_is_ignored_and_current_failure_hides_old_scope(self):
         with self.page(ignore_abort=True) as (page, pending):
             self.select(page, "minimax")
             pending.wait(1)
@@ -239,12 +230,11 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
             self.select(page, "deepseek")
             pending.wait(3)
             pending.deliver(2, status=503)
-            self.assert_headline(page, "qwen", notice_visible=True)
-            self.assert_old_notice(page, "qwen", failed=True)
+            self.assert_previous_headline_hidden(page, "qwen", failed=True)
             self.wait_chart(page, "deepseek", "sentiment")
             self.assertEqual(len(pending.pending), 3)
 
-    def test_timeout_retains_saved_fragment_and_new_selection_recovers(self):
+    def test_timeout_hides_old_scope_and_new_selection_recovers(self):
         with self.page(controlled_clock=True) as (page, pending):
             self.select(page, "minimax")
             pending.wait(1)
@@ -256,8 +246,7 @@ class EachHeadlineRaceBrowserTests(StaticLiveServerTestCase):
             pending.wait(2)
             self.wait_chart(page, "qwen", "sentiment")
             page.clock.fast_forward(4001)
-            self.assert_headline(page, "minimax", notice_visible=True)
-            self.assert_old_notice(page, "minimax", failed=True)
+            self.assert_previous_headline_hidden(page, "minimax", failed=True)
 
             self.select(page, "deepseek")
             pending.wait(3)

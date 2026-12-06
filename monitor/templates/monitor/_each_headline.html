@@ -6,6 +6,7 @@
           <span class="pulse" aria-hidden="true"></span>
           <span>{% trans "Trend summary" %}</span>
           <span class="headline-state" data-pw-headline-state>{{ trend_narrative.state_label }}</span>
+          <time class="headline-state" data-pw-headline-cutoff datetime="{{ trend_narrative.facts_as_of|default:'' }}"{% if not trend_narrative.facts_as_of_label %} hidden{% endif %}>{{ trend_narrative.facts_as_of_label }}</time>
         </div>
         <p class="headline-selection muted" data-pw-headline-selection{% if not trend_narrative.selection.summary %} hidden{% endif %}>{{ trend_narrative.selection.summary }}</p>
         <div class="headline-items" data-pw-headline-items{% if trend_narrative.schema_version != 3 %} hidden{% endif %}>
@@ -19,8 +20,8 @@
                       {% if item.freshness.absolute %}title="{{ item.freshness.absolute }}"{% endif %}
                       aria-label="{{ item.state_label }}{% if item.freshness.absolute %}. {{ item.freshness.absolute }}{% endif %}">{{ item.state_label }}</span>
               </div>
-              <h2 class="headline-item-title" data-pw-headline-item-title id="trend-narrative-{{ forloop.counter }}">{{ item.headline }} <button type="button" class="headline-disclosure" data-pw-headline-detail aria-controls="trend-narrative-{{ forloop.counter }}-detail" aria-expanded="false">{% if is_zh_chrome %}更多{% elif is_ja_chrome %}詳細{% else %}more{% endif %}</button></h2>
-              <div class="headline-item-secondary" data-pw-headline-item-secondary id="trend-narrative-{{ forloop.counter }}-detail" hidden><span data-pw-headline-secondary-copy>{{ item.secondary }}</span></div>
+              <h2 class="headline-item-title" data-pw-headline-item-title id="trend-narrative-{{ forloop.counter }}">{{ item.headline }}{% if item.state == "available" or item.state == "stale" %} <button type="button" class="headline-disclosure" data-pw-headline-detail aria-controls="trend-narrative-{{ forloop.counter }}-detail" aria-expanded="false">{% if is_zh_chrome %}更多{% elif is_ja_chrome %}詳細{% else %}more{% endif %}</button>{% endif %}</h2>
+              <div class="headline-item-secondary" data-pw-headline-item-secondary id="trend-narrative-{{ forloop.counter }}-detail"{% if item.state == "available" or item.state == "stale" %} hidden{% endif %}><span data-pw-headline-secondary-copy>{{ item.secondary }}</span>{% for source in item.sources %} <a class="headline-source" href="{{ source.url }}"{% if source.published_pt %} title="{{ source.published_pt }}" aria-label="{{ source.label }} · {{ source.published_pt }}"{% endif %}>{{ source.label }}</a>{% endfor %}</div>
             </article>
           {% empty %}
             <p class="headline-empty" data-pw-headline-empty>{{ trend_narrative.body }}</p>

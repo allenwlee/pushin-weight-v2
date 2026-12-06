@@ -3480,36 +3480,23 @@ def _home_chart_sidecars(
     locale: str,
     now: datetime,
     computed_at: str,
+    *,
+    hourly: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Read the headline and compatibility voice projection without chart series."""
+    """Read the saved headline separately from cached chart series."""
     from monitor.trend_narrative_projection import project_trend_narrative
 
     selected_narrative_brands = normalized_filters.get("brands")
     if selected_narrative_brands in (None, "__all__"):
         selected_narrative_brands = None
-    try:
-        from pathlib import Path
-
-        from monitor.trend_narrative_demand import record_trend_narrative_demand
-        from x_monitor.config import load_config
-
-        headline_config = load_config(Path("config.yaml")).headline_narrative
-        if headline_config.demand_shaping_enabled:
-            record_trend_narrative_demand(
-                brand_keys=selected_narrative_brands or brand_nicknames,
-                window_days=window_days,
-                reason="visible",
-                config=headline_config,
-                now=now,
-            )
-    except Exception:
-        log.exception("unable to record trend narrative demand")
+    projection_scope = {"hourly_roster": brand_nicknames} if hourly else {}
     trend_narrative = project_trend_narrative(
         window_days,
         locale=locale,
         selected_brand_keys=selected_narrative_brands,
         now=now,
         computed_at=computed_at,
+        **projection_scope,
     )
     top_voices = {
         "window_days": window_days,
@@ -3517,6 +3504,55 @@ def _home_chart_sidecars(
         "entries": [],
     }
     return trend_narrative, top_voices
+
+
+def _background_home_pulse(window_days, requested_at, tracked_brands, deadline=None):
+    try:
+        if deadline is None:
+            return _build_home_pulse_payload(
+                window_days, now=requested_at, brand_nicknames=tracked_brands,
+            )
+        with EachRequestBudget(seconds=deadline - monotonic()) as budget, budget.query_scope():
+            return _build_home_pulse_payload(
+                window_days, now=requested_at, brand_nicknames=tracked_brands,
+            )
+    finally:
+        try:
+            connections.close_all()
+        finally:
+            _HOME_PULSE_WORKER_SLOT.release()
+
+
+def _add_home_chart_jobs(
+    series, totals, *, window_days, normalized, start, end, days, bucket_tzinfo,
+):
+    """Overlay source-live direct jobs at the chart's actual window."""
+    if not days or not _direct_jobs_enabled(normalized):
+        return
+
+    from django.db.models.functions import TruncDate, TruncMinute
+
+    jobs = _direct_jobs_queryset(
+        window_days=window_days, normalized=normalized, now=end,
+        created_at_start=start, created_at_end=end,
+    )
+    if window_days == 1:
+        expression = TruncMinute("_feed_created_at")
+    else:
+        expression = TruncDate("_feed_created_at", tzinfo=bucket_tzinfo)
+    positions = {day: index for index, day in enumerate(days)}
+    rows = jobs.annotate(bucket=expression).values("brand_id", "bucket").annotate(count=Count("pk"))
+    for row in rows:
+        brand, bucket = row["brand_id"], row["bucket"]
+        if brand not in series or bucket is None:
+            continue
+        if window_days == 1:
+            index = max(0, int((bucket - start).total_seconds() // 300))
+        else:
+            index = positions.get(bucket.isoformat(), -1)
+        if 0 <= index < len(days):
+            series[brand][index] = (series[brand][index] or 0) + row["count"]
+            totals[brand] += row["count"]
 
 
 def _build_home_chart_payload(
@@ -3528,6 +3564,7 @@ def _build_home_chart_payload(
     brand_projection: list[dict[str, Any]] | None = None,
     bucket_timezone: str = "UTC",
     tracked_only: bool = False,
+    default_summary: bool = False,
 ) -> dict[str, Any]:
     """Build multi-brand chart payload dict — shared by chart_json and chart_html.
 
@@ -3559,6 +3596,15 @@ def _build_home_chart_payload(
 
     count_token = home_count_cache_token() if window_days > 1 else None
     cache_key = None
+    def attach_summary(result):
+        roster = [row["nickname"] for row in _live_brand_projection(locale, tracked_only=True)] if tracked_only else []
+        summary_filters = {} if default_summary else normalized_filters
+        result["trend_narrative"], result["top_voices"] = _home_chart_sidecars(
+            window_days, summary_filters, roster, locale, requested_at,
+            result["computed_at"], hourly=tracked_only,
+        )
+        return result
+
     cached_payload = None
     if now is None:
         cache_key = _home_chart_cache_key(
@@ -3581,9 +3627,8 @@ def _build_home_chart_payload(
             result = deepcopy(cached_payload)
             stamp = requested_at.isoformat()
             result["computed_at"] = result["fetched_at"] = stamp
-            for name in ("pulse", "trend_narrative", "top_voices"):
-                result[name]["computed_at"] = stamp
-            return result
+            result["pulse"]["computed_at"] = stamp
+            return attach_summary(result)
 
     pulse = _build_home_pulse_payload(
         window_days, now=requested_at, brand_nicknames=tracked_brands,
@@ -3804,9 +3849,6 @@ def _build_home_chart_payload(
                     values[index] = None
 
     computed_at = pulse["computed_at"]
-    trend_narrative, top_voices = _home_chart_sidecars(
-        window_days, normalized_filters, brand_nicknames, locale, requested_at, computed_at,
-    )
     payload = {
         "days": days,
         "series": series,
@@ -3821,8 +3863,6 @@ def _build_home_chart_payload(
         "harvest_coverage": coverage,
         "partial_buckets": partial_buckets,
         "pulse": pulse,
-        "trend_narrative": trend_narrative,
-        "top_voices": top_voices,
     }
     if cache_key is not None:
         with _HOME_PULSE_CACHE_LOCK:
@@ -3831,7 +3871,7 @@ def _build_home_chart_payload(
             _HOME_CHART_CACHE.move_to_end(cache_key)
             while len(_HOME_CHART_CACHE) > _HOME_CHART_CACHE_MAX_ENTRIES:
                 _HOME_CHART_CACHE.popitem(last=False)
-    return payload
+    return attach_summary(payload)
 
 
 # ============================================================================
@@ -4095,6 +4135,7 @@ def home(request: HttpRequest) -> HttpResponse:
         locale=locale,
         brand_projection=brands_data,
         tracked_only=True,
+        default_summary="brands" not in requested_filters,
     )
     initial_chart_payload["applied_filters"] = initial_filters
     sentiment_keys = list(
@@ -5677,6 +5718,7 @@ def chart_json(request: HttpRequest) -> JsonResponse:
         locale=locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
         tracked_only=True,
+        default_summary=request.GET.get("summary") == "all",
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {
@@ -5704,6 +5746,7 @@ def chart_html(request: HttpRequest) -> HttpResponse:
         locale=locale,
         bucket_timezone=request.GET.get("timezone", "UTC"),
         tracked_only=True,
+        default_summary=request.GET.get("summary") == "all",
     )
     payload["applied_filters"] = _applied_home_filters(requested_filters, filters)
     payload["classification_unavailable"] = {

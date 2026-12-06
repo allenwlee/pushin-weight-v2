@@ -320,6 +320,45 @@ def _bound_headline_format(profile_name: str, messages: list[dict[str, Any]]) ->
                 )
             }
             proposition_schema["required"] = list(proposition_schema["properties"])
+            peaks = dossier.get("finance_context", {}).get("peak_windows", [])
+            if len(peaks) == 2 and all("claim_start_en" in peak for peak in peaks) and profile_name in {"headline_editor_v4", "headline_critic_v4"}:
+                props["events"]["maxItems"] = 0
+                for lang, limit in (("en", 320), ("zh_cn", 180), ("ja", 240)):
+                    props["headline_" + lang]["maxLength"] = limit
+                props["headline_proposition_ids"]["enum"] = [["peak1", "peak2"]]
+                props["secondary_proposition_ids"]["enum"] = [["detail"]]
+                comparison = dossier["finance_context"].get("category_comparison", {})
+                variants = []
+                for index, part in enumerate([*peaks, comparison]):
+                    variant = deepcopy(proposition_schema)
+                    fields = variant["properties"]
+                    fields["proposition_id"]["enum"] = [("peak1", "peak2", "detail")[index]]
+                    fields["output_section"]["enum"] = ["headline" if index < 2 else "secondary"]
+                    if part:
+                        refs = part["fact_ids"]
+                        fields["fact_ids"]["enum"] = [refs]
+                        fields["measurements"] = {"type": "array", "enum": [[
+                            {key: str(fact[key]) for key in ("fact_id", "value", "unit", "scope_ref")}
+                            for ref in refs for fact in dossier["facts"] if fact["fact_id"] == ref
+                        ]]}
+                    if index < 2:
+                        prefix = part["claim_start_en"]
+                        # Keep both full clauses inside the existing 320-character headline.
+                        literal = re.sub(r"([.^$*+?{}\[\]\\|()])", r"\\\1", prefix)
+                        fields["claim_en"]["pattern"] = "^" + literal + r".{0," + str(max(0, 159 - len(prefix))) + "}$"
+                        allowed = part.get("evidence_ids", [])
+                        if part.get("announcement"):
+                            fields["evidence_ids"]["enum"] = [[part["announcement"]["evidence_id"]]]
+                        elif allowed:
+                            fields["evidence_ids"].update(minItems=1, items={"type": "string", "enum": allowed})
+                        else:
+                            fields["evidence_ids"]["maxItems"] = 0
+                    elif comparison:
+                        fields["evidence_ids"]["maxItems"] = 0
+                        fields["claim_en"]["enum"] = [comparison["text_en"]]
+                        props["secondary_en"]["enum"] = [comparison["text_en"]]
+                    variants.append(variant)
+                props["propositions"].update(minItems=3, maxItems=3, items={"anyOf": variants})
             if profile_name == "headline_critic_v6":
                 proposition_schema["properties"]["evidence_ids"]["maxItems"] = 1
                 if any(tag in envelope.get("prompt_version", "") for tag in ("v53", "v54", "v55", "v56")):

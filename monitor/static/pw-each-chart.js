@@ -430,8 +430,12 @@
     url.searchParams.set('brand', brand);
     url.searchParams.set('window', String(windowDays));
     url.searchParams.set('locale', locale);
-    var oldIdentity = committedHeadline ? previousLabel({ brand: committedHeadline, window_days: windowDays }) : '';
-    headlineStatus((root.dataset.chartLoading || 'Loading…') + ' ' + oldIdentity);
+    var oldItems = document.querySelector('[data-pw-headline-items]');
+    var matches = committedHeadline === brand;
+    if (oldItems) oldItems.hidden = !matches;
+    var oldCutoff = document.querySelector('[data-pw-headline-cutoff]');
+    if (oldCutoff) oldCutoff.hidden = !matches || !oldCutoff.getAttribute('datetime');
+    headlineStatus(root.dataset.chartLoading || 'Loading…');
     fetch(url.toString(), { credentials: 'same-origin', signal: requestController.signal })
       .then(function (response) { if (!response.ok) throw new Error('headline request'); return response.json(); })
       .then(function (next) {
@@ -445,7 +449,7 @@
       })
       .catch(function (error) {
         if (ticket === headlineGeneration && (expired || error.name !== 'AbortError')) {
-          headlineStatus((root.dataset.headlineError || 'Headline refresh failed') + ' ' + oldIdentity);
+          headlineStatus(root.dataset.headlineError || 'Headline refresh failed');
         }
       })
       .finally(function () { window.clearTimeout(timer); });

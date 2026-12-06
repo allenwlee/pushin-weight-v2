@@ -604,6 +604,10 @@
     display: grid;
     gap: 9px;
   }
+  .headline-items--scroll {
+    max-block-size: min(28rem, 60vh);
+    overflow-y: auto;
+  }
   .headline-item {
     min-width: 0;
   }

@@ -16,6 +16,7 @@ from core.models import (
     TrendNarrativeSubject,
     TrendNarrativeVisibleRun,
 )
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
 from monitor.trend_narrative_lifecycle import (
     activate_trend_narrative_run,
     mark_transport_completed,
@@ -64,10 +65,12 @@ def _per_brand_run(
     cycle: str = "u5-run",
     facts_as_of: datetime = NOW,
     internal_order: list[str] | None = None,
+    workflow_key: str | None = None,
 ) -> TrendNarrativeRun:
     keys = [brand.nickname for brand in brands]
     return TrendNarrativeRun.objects.create(
         source_cycle_id=cycle,
+        workflow_key=workflow_key,
         window_days=1,
         facts_as_of=facts_as_of,
         packet_schema_version=3,
@@ -728,6 +731,12 @@ def test_ten_window_requests_are_database_only_and_apply_only_brand_selection(
     monkeypatch,
 ):
     _publish()
+    brands = tuple(_brand(f"filter-{index}").nickname for index in range(10))
+    monkeypatch.setattr("monitor.views._tracked_home_brand_nicknames", lambda: brands)
+    monkeypatch.setattr(
+        "monitor.trend_narrative_demand.record_trend_narrative_demand",
+        lambda *_args, **_kwargs: pytest.fail("web request wrote narrative demand"),
+    )
     monkeypatch.setattr(
         "monitor.trend_narrative_projection._load_config",
         lambda: _config(),
@@ -1187,7 +1196,7 @@ def test_u5_chart_endpoint_threads_brand_filter_to_dto_v3(client, monkeypatch):
     deepseek = _brand("deepseek", "DeepSeek")
     minimax = _brand("minimax", "MiniMax")
     run = _per_brand_run(
-        [deepseek, minimax], internal_order=["deepseek", "minimax"]
+        [deepseek, minimax], internal_order=["deepseek", "minimax"], workflow_key=HOURLY_WORKFLOW
     )
     _per_brand_outcome(run, deepseek)
     minimax_row = _per_brand_outcome(run, minimax)
@@ -1221,3 +1230,92 @@ def test_u5_chart_endpoint_threads_brand_filter_to_dto_v3(client, monkeypatch):
         f"brand-trend:{minimax_row.pk}"
     ]
     assert narrative["items"][0]["brand"]["key"] == "minimax"
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+def test_hourly_each_refresh_reads_the_same_saved_summary_as_home(client, monkeypatch):
+    deepseek = _brand("deepseek", "DeepSeek")
+    minimax = _brand("minimax", "MiniMax")
+    run = _per_brand_run([deepseek, minimax], workflow_key=HOURLY_WORKFLOW)
+    _per_brand_outcome(run, deepseek)
+    mini = _per_brand_outcome(run, minimax, headline_en="MiniMax reaches a measured peak.")
+    assert activate_trend_narrative_run(run.pk, now=NOW + timedelta(seconds=1))
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+    monkeypatch.setattr(
+        "monitor.trend_narrative_demand.record_visible_trend_narrative_demand",
+        lambda *_args, **_kwargs: pytest.fail("Each refresh wrote narrative demand"),
+    )
+    response = client.get("/api/v2/dashboard/each/headline/", {
+        "brand": "minimax", "window": 1, "locale": "en",
+    })
+    assert response.status_code == 200
+    assert mini.headline_en in response.json()["html"]
+    home = client.get("/chart/", {
+        "filters": json.dumps({"brands": ["minimax"]}), "window": 1, "locale": "en",
+    })
+    assert home.status_code == 200
+    assert home.json()["trend_narrative"]["items"][0]["headline"] == mini.headline_en
+    assert home.json()["trend_narrative"]["facts_as_of"] == NOW.isoformat()
+    assert 'data-pw-brand-key="deepseek"' not in response.json()["html"]
+
+    yearly = client.get("/api/v2/dashboard/each/headline/", {
+        "brand": "minimax", "window": 365, "locale": "en",
+    })
+    assert yearly.status_code == 200
+    assert mini.headline_en not in yearly.json()["html"]
+    assert 'data-pw-brand-key="minimax"' in yearly.json()["html"]
+    assert "trend summary is unavailable" in yearly.json()["html"]
+
+
+def test_relative_launch_time_refreshes_with_now_and_uses_pacific_dst():
+    from monitor.trend_narrative_projection import _relative_day_headline
+
+    for date, zone in (("2026-12-03", "PST"), ("2026-07-03", "PDT")):
+        offset = "-08:00" if zone == "PST" else "-07:00"
+        day = datetime.fromisoformat(f"{date}T07:15:00{offset}")
+        start, end = day - timedelta(hours=1), day + timedelta(hours=2)
+        peak_period = f"{day:%b %-d} 6:15 AM {zone}–9:15 AM {zone}"
+        headline = (
+            f"MiniMax posts peaked {peak_period}. "
+            f"On {day:%b %-d} at 7:15 AM {zone}, @MiniMax_AI introduced a model."
+        )
+        dossier = {
+            "brand_key": "minimax",
+            "finance_context": {"focus_window": {
+                "start_at": start.isoformat(), "end_at": end.isoformat(),
+                "fact_ids": [], "announcement_id": "e:launch",
+            }},
+            "evidence": [{
+                "evidence_id": "e:launch", "created_at": day.isoformat(),
+                "handle_snapshot": "MiniMax_AI",
+            }],
+        }
+        first = _relative_day_headline(headline, dossier, day + timedelta(hours=17))
+        later = _relative_day_headline(headline, dossier, day + timedelta(hours=19))
+        assert f"about 15 hours ago ({peak_period})" in first
+        assert f"About 17 hours ago (7:15 AM {zone})" in first
+        assert f"About 19 hours ago (7:15 AM {zone})" in later
+        assert "@MiniMax_AI introduced a model." in later
+        assert _relative_day_headline(headline, {}, day) == headline
+
+
+def test_hourly_cards_expire_after_two_hours_even_for_a_30_day_chart():
+    from types import SimpleNamespace
+
+    from monitor.trend_narrative_projection import _per_brand_item
+
+    outcome = SimpleNamespace(
+        pk=1, brand_id=None, status=BrandTrendNarrative.Status.APPROVED,
+        run_id=1, verified_at=NOW + timedelta(minutes=10), attempted_at=NOW,
+        headline_en="Posts reached a peak.", secondary_en="Posts discussed a release.",
+        localized_texts=SimpleNamespace(all=lambda: []),
+        _prefetched_objects_cache={"localized_subject_labels": []},
+    )
+    def state(after):
+        return _per_brand_item(
+            outcome, fallback_brand=None, brand_key="test", window_days=30,
+            is_zh=False, now=NOW + after, config=_config(), hourly_facts_as_of=NOW,
+        )["state"]
+
+    assert state(timedelta(hours=1, minutes=59)) == "available"
+    assert state(timedelta(hours=2)) == "stale"

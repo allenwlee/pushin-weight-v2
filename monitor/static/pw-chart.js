@@ -429,7 +429,7 @@
       'available', 'stale', 'unavailable', 'no_content',
       'data_quality_unavailable', 'disabled'
     ];
-    if (!Array.isArray(narrative.items) || narrative.items.length > 2 ||
+    if (!Array.isArray(narrative.items) ||
         !isObject(narrative.selection)) return false;
     if (!narrative.items.every(function (item) {
       return isObject(item) && (item.id === null || typeof item.id === 'string') &&
@@ -1440,8 +1440,9 @@
     var selection = strip.querySelector('[data-pw-headline-selection]');
     var legacy = strip.querySelector('[data-pw-headline-legacy]');
     if (perBrand) {
+      items.hidden = false;
+      items.removeAttribute('data-pw-selection-pending');
       renderPerBrandNarratives(items, narrative);
-      if (items) items.hidden = false;
       if (legacy) legacy.hidden = true;
       if (selection) {
         selection.textContent = narrative.selection.summary || '';
@@ -1461,6 +1462,12 @@
     var prefix = strip.querySelector('[data-pw-headline-prefix]');
     var body = strip.querySelector('[data-pw-headline-body]');
     var state = strip.querySelector('[data-pw-headline-state]');
+    var cutoff = strip.querySelector('[data-pw-headline-cutoff]');
+    if (cutoff) {
+      cutoff.textContent = narrative.facts_as_of_label || '';
+      cutoff.hidden = !narrative.facts_as_of_label;
+      cutoff.setAttribute('datetime', narrative.facts_as_of || '');
+    }
     var oldBrand = strip.querySelector('[data-pw-headline-brand]');
     if (!perBrand && narrative.primary_brand) {
       var desiredTag = narrative.primary_brand.url ? 'A' : 'SPAN';
@@ -1500,16 +1507,32 @@
 
   function renderPerBrandNarratives(container, narrative) {
     if (!container) throw new Error('trend narrative items container is missing');
-    clearChildren(container);
+    var previousCards = Array.from(container.querySelectorAll('[data-pw-headline-item]'));
+    var previousScroll = container.scrollTop;
+    var listTop = container.getBoundingClientRect().top;
+    var anchor = previousScroll > 0 && previousCards.find(function (card) {
+      return card.getBoundingClientRect().bottom > listTop;
+    });
+    var anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+    var openBrands = new Set(previousCards.filter(function (card) {
+      return card.querySelector('[aria-expanded="true"]');
+    }).map(function (card) { return card.dataset.pwBrandKey; }));
+    var active = document.activeElement;
+    var activeCard = active && active.closest('[data-pw-headline-item]');
+    var brandToFocus = activeCard && activeCard.dataset.pwBrandKey;
+    var focusedLink = active && active.matches('[data-pw-headline-item-brand]');
+    var nextCards = document.createDocumentFragment();
     if (narrative.items.length === 0) {
       var empty = document.createElement('p');
       empty.className = 'headline-empty';
       empty.setAttribute('data-pw-headline-empty', '');
       empty.textContent = narrative.body || '';
-      container.appendChild(empty);
+      container.replaceChildren(empty);
       return;
     }
-    var zh = isZhLocale(currentLocale(getHomeChartRegion()));
+    var locale = currentLocale(getHomeChartRegion());
+    var zh = isZhLocale(locale);
+    var ja = /^ja(?:$|[-_])/i.test(locale);
     narrative.items.forEach(function (item, index) {
       var article = document.createElement('article');
       var titleId = 'trend-narrative-' + (index + 1);
@@ -1550,28 +1573,64 @@
       headline.setAttribute('data-pw-headline-item-title', '');
       headline.setAttribute('id', titleId);
       headline.textContent = item.headline;
-      var detail = document.createElement('button');
-      detail.type = 'button';
-      detail.className = 'headline-disclosure';
-      detail.setAttribute('data-pw-headline-detail', '');
-      detail.setAttribute('aria-controls', detailId);
-      detail.setAttribute('aria-expanded', 'false');
-      detail.textContent = zh ? '更多' : 'more';
-      headline.appendChild(detail);
+      var expandable = item.state === 'available' || item.state === 'stale';
+      var expanded = expandable && openBrands.has(item.brand.key);
+      if (expandable) {
+        var detail = document.createElement('button');
+        detail.type = 'button';
+        detail.className = 'headline-disclosure';
+        detail.setAttribute('data-pw-headline-detail', '');
+        detail.setAttribute('aria-controls', detailId);
+        detail.setAttribute('aria-expanded', String(expanded));
+        detail.textContent = zh ? (expanded ? '收起' : '更多') :
+          ja ? (expanded ? '閉じる' : '詳細') : (expanded ? 'less' : 'more');
+        headline.appendChild(detail);
+      }
       article.appendChild(headline);
 
       var secondary = document.createElement('div');
       secondary.className = 'headline-item-secondary';
       secondary.setAttribute('data-pw-headline-item-secondary', '');
       secondary.setAttribute('id', detailId);
-      secondary.hidden = true;
+      secondary.hidden = expandable && !expanded;
       var secondaryCopy = document.createElement('span');
       secondaryCopy.setAttribute('data-pw-headline-secondary-copy', '');
       secondaryCopy.textContent = item.secondary;
       secondary.appendChild(secondaryCopy);
+      (item.sources || []).forEach(function (source) {
+        if (!/^https:\/\//i.test(source.url)) return;
+        var link = document.createElement('a');
+        link.className = 'headline-source';
+        link.href = source.url;
+        link.textContent = source.label;
+        if (source.published_pt) {
+          link.title = source.published_pt;
+          link.setAttribute('aria-label', source.label + ' · ' + source.published_pt);
+        }
+        secondary.append(' ', link);
+      });
       article.appendChild(secondary);
-      container.appendChild(article);
+      nextCards.appendChild(article);
     });
+    container.replaceChildren(nextCards);
+    container.scrollTop = previousScroll;
+    var renderedCards = Array.from(container.children);
+    if (anchor) {
+      var replacementAnchor = renderedCards.find(function (card) {
+        return card.dataset.pwBrandKey === anchor.dataset.pwBrandKey;
+      });
+      if (replacementAnchor) {
+        container.scrollTop += replacementAnchor.getBoundingClientRect().top - anchorTop;
+      }
+    }
+    if (brandToFocus) {
+      var sameCard = renderedCards.find(function (card) {
+        return card.dataset.pwBrandKey === brandToFocus;
+      });
+      var selector = focusedLink ? 'a[data-pw-headline-item-brand]' : '[data-pw-headline-detail]';
+      var focusTarget = sameCard && sameCard.querySelector(selector);
+      if (focusTarget) focusTarget.focus({preventScroll: true});
+    }
   }
 
   function setHeadlineDetail(article, expanded, restoreFocus) {
@@ -1581,8 +1640,10 @@
     if (!detail || !secondary) return;
     secondary.hidden = !expanded;
     detail.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    var zh = isZhLocale(currentLocale(getHomeChartRegion()));
-    detail.textContent = expanded ? (zh ? '收起' : 'less') : (zh ? '更多' : 'more');
+    var locale = currentLocale(getHomeChartRegion());
+    var labels = isZhLocale(locale) ? ['更多', '收起'] : /^ja(?:$|[-_])/i.test(locale) ?
+      ['詳細', '閉じる'] : ['more', 'less'];
+    detail.textContent = labels[expanded ? 1 : 0];
     if (restoreFocus && typeof detail.focus === 'function') detail.focus();
   }
 
@@ -1652,7 +1713,9 @@
     if (headlineStatus) headlineStatus.setAttribute('data-pw-status-kind', 'error');
     setStatus(
       headlineStatus,
-      region.getAttribute('data-pw-headline-error-text') || 'Trend summary refresh failed; showing last result',
+      document.querySelector('[data-pw-headline-items][data-pw-selection-pending]') ?
+        (region.getAttribute('data-pw-headline-selection-error-text') || 'Trend summary for this selection is unavailable') :
+        (region.getAttribute('data-pw-headline-error-text') || 'Trend summary refresh failed; showing last result'),
       true
     );
     setStatus(
@@ -1758,11 +1821,23 @@
         if (activeController) activeController.abort();
       }
     }, REQUEST_TIMEOUT_MS);
+    var changed = event && event.detail && event.detail.key;
+    if (changed === 'brands' || changed === 'window') {
+      var items = document.querySelector('[data-pw-headline-items]');
+      if (items) {
+        items.hidden = true;
+        items.setAttribute('data-pw-selection-pending', '');
+      }
+      var cutoff = document.querySelector('[data-pw-headline-cutoff]');
+      if (cutoff) cutoff.hidden = true;
+    }
     var filters = filtersForEvent(event);
     var url = '/chart.html?filters=' + encodeURIComponent(JSON.stringify(filters)) +
       '&window=' + encodeURIComponent(filters.window || 1) +
       '&locale=' + encodeURIComponent(currentLocale(region)) +
       '&timezone=' + encodeURIComponent(BROWSER_TIMEZONE);
+    if (window.pwFilter && window.pwFilter.usesDefaultSummaryScope &&
+        window.pwFilter.usesDefaultSummaryScope()) url += '&summary=all';
     var options = {
       credentials: 'same-origin',
       signal: activeController ? activeController.signal : undefined,

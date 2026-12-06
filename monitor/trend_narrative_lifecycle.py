@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Q, QuerySet
+from django.db.models import F, Q, QuerySet
 
 from core.models import (
     Brand,
@@ -26,6 +26,7 @@ from core.models import (
     TrendNarrativeVisibleRun,
 )
 from monitor.trend_narrative_candidates import project_provider_packet
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
 from monitor.trend_narrative_coverage import selected_coverage_state
 
 _ADVISORY_LOCK_NAMESPACE = 1_926_082_021
@@ -61,6 +62,7 @@ def reserve_trend_narrative_provider_call(
     request_hash: str,
     request_packet: dict[str, Any],
     now,
+    reserved_usd: Decimal = Decimal(0),
 ) -> TrendNarrativeProviderCall | None:
     """Durably reserve one immutable transport identity for a stage/batch."""
     if stage not in TrendNarrativeProviderCall.Stage.values:
@@ -68,8 +70,8 @@ def reserve_trend_narrative_provider_call(
     return reserve_original_content_call(
         run=run, stage=stage, batch_key=batch_key, request_identity=request_identity,
         request_hash=request_hash, request_packet=request_packet, now=now,
-        workflow_key="brand-window", workflow_version=run.workflow_version,
-        budget_scope="headlines", reserved_usd=Decimal(0),
+        workflow_key=run.workflow_key or "brand-window", workflow_version=run.workflow_version,
+        budget_scope="headlines", reserved_usd=reserved_usd,
         provider=(request_packet.get("routing") or {}).get("provider", ""),
         model=(request_packet.get("provider_request") or {}).get("model", ""),
     )
@@ -271,8 +273,15 @@ def prepare_brand_trend_narrative(
     cited_evidence_ids: list[str] | None = None,
     error_code: str = "",
     producing_call: TrendNarrativeProviderCall | None = None,
+    reused_from: BrandTrendNarrative | None = None,
 ) -> BrandTrendNarrative:
     """Write one immutable per-brand terminal/prepared outcome for a run."""
+    if reused_from is not None and (
+        run.workflow_key != HOURLY_WORKFLOW or reused_from.status != BrandTrendNarrative.Status.APPROVED
+        or reused_from.brand_key_snapshot != brand_key or reused_from.run.workflow_key != run.workflow_key
+        or reused_from.run.window_days != run.window_days or reused_from.run.facts_as_of != run.facts_as_of
+    ):
+        raise ValueError("invalid reused Finance result")
     if status not in BrandTrendNarrative.Status.values:
         raise ValueError("unsupported brand narrative status")
     with transaction.atomic():
@@ -291,7 +300,7 @@ def prepare_brand_trend_narrative(
                 .select_related("run")
                 .first()
             )
-            if visible is not None:
+            if visible is not None and visible.run.workflow_key == run.workflow_key:
                 prior = (
                     BrandTrendNarrative.objects.select_related("last_good")
                     .filter(
@@ -314,7 +323,7 @@ def prepare_brand_trend_narrative(
             run=run,
             brand=Brand.objects.filter(pk=brand_key).first(),
             brand_key_snapshot=brand_key,
-            workflow_key="brand-window",
+            workflow_key=run.workflow_key or "brand-window",
             output_key=brand_key,
             subject_key=brand_key,
             status=status,
@@ -338,6 +347,7 @@ def prepare_brand_trend_narrative(
             verified_at=verified_at,
             error_code=error_code[:64],
             last_good=last_good,
+            provenance=({"reused_from_content_id": reused_from.pk} if reused_from else {}),
         )
         OriginalContentSubjectLabel.objects.bulk_create(
             [
@@ -371,7 +381,7 @@ def prepare_brand_trend_narrative(
         if status == BrandTrendNarrative.Status.APPROVED:
             from monitor.original_content import citation_values, mirror_storage
 
-            if mirror_storage():
+            if mirror_storage() and (reused_from is None or producing_call is not None):
                 from core.models import OriginalContentSource
                 from monitor.original_content_backfill import headline_citations
 
@@ -380,7 +390,12 @@ def prepare_brand_trend_narrative(
                     if brand_key in (call.request_packet or {}).get("envelope", {}).get("manifest_brand_keys", [])]
                 if len(producers) != 1:
                     raise ValueError("headline lacks exact producing editor call")
-                if producers[0].run_id != run.pk or producers[0].state != "completed":
+                if producers[0].state != "completed" or (
+                    producers[0].run_id != run.pk and (
+                        reused_from is None
+                        or not reused_from.localized_texts.filter(producing_call=producers[0]).exists()
+                    )
+                ):
                     raise ValueError("headline producing call is incomplete")
                 for text in outcome.localized_texts.all():
                     text.public_id = uuid.uuid5(uuid.NAMESPACE_URL, f"pushinweight:headline-text:{text.pk}")
@@ -389,7 +404,8 @@ def prepare_brand_trend_narrative(
                     OriginalContentSource.objects.bulk_create([OriginalContentSource(text=text, **v) for v in values])
             from monitor.editorial.dispatch import dispatch_picture
 
-            dispatch_picture("current_headline", outcome.pk)
+            if run.workflow_key != HOURLY_WORKFLOW:
+                dispatch_picture("current_headline", outcome.pk)
         return outcome
 
 
@@ -415,8 +431,16 @@ def activate_trend_narrative_run(run_id: int, *, now) -> bool:
             .select_related("run")
             .first()
         )
-        if pointer is not None and run.facts_as_of <= pointer.facts_as_of:
-            return False
+        if pointer is not None:
+            if pointer.run_id == run.pk:
+                return False
+            if run.workflow_key == HOURLY_WORKFLOW:
+                if pointer.run.workflow_key == HOURLY_WORKFLOW and (
+                    run.interval <= pointer.run.interval or run.facts_as_of < pointer.facts_as_of
+                ):
+                    return False
+            elif pointer.run.workflow_key == HOURLY_WORKFLOW or run.facts_as_of <= pointer.facts_as_of:
+                return False
         if pointer is not None:
             previous = pointer.run
             if previous.status == TrendNarrativeRun.Status.ACTIVE:
@@ -459,6 +483,13 @@ def prune_per_brand_trend_narrative_history(
             BrandTrendNarrative.objects.filter(last_good__isnull=False).values_list(
                 "last_good__run_id", flat=True
             )
+        )
+        pinned_run_ids.update(
+            BrandTrendNarrativeText.objects.filter(
+                producing_call__run__workflow_key=HOURLY_WORKFLOW,
+            ).exclude(
+                narrative__run_id=F("producing_call__run_id"),
+            ).values_list("producing_call__run_id", flat=True).distinct()
         )
         for window_days in (1, 7, 30, 365):
             _lock_window(window_days)
