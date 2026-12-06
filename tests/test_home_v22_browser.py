@@ -515,6 +515,16 @@ class PublicTrackedBrandsBrowserTests(StaticLiveServerTestCase):
         _clear_home_pulse_cache()
 
     def test_trend_summary_follows_the_visible_pills_and_preserves_default_scope(self):
+        from x_monitor.config import HeadlineNarrativeConfig
+
+        serving = patch(
+            "monitor.trend_narrative_projection._load_config",
+            return_value=HeadlineNarrativeConfig(
+                serving_enabled=True, activation_state="owner_override",
+            ),
+        )
+        serving.start()
+        self.addCleanup(serving.stop)
         _record_current_harvest()
         expected = [key for key in _live_brand_nicknames() if key in self.tracked]
         if "stepfun" in expected and "step" in expected:

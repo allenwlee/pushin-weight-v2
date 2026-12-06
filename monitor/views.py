@@ -3506,55 +3506,6 @@ def _home_chart_sidecars(
     return trend_narrative, top_voices
 
 
-def _background_home_pulse(window_days, requested_at, tracked_brands, deadline=None):
-    try:
-        if deadline is None:
-            return _build_home_pulse_payload(
-                window_days, now=requested_at, brand_nicknames=tracked_brands,
-            )
-        with EachRequestBudget(seconds=deadline - monotonic()) as budget, budget.query_scope():
-            return _build_home_pulse_payload(
-                window_days, now=requested_at, brand_nicknames=tracked_brands,
-            )
-    finally:
-        try:
-            connections.close_all()
-        finally:
-            _HOME_PULSE_WORKER_SLOT.release()
-
-
-def _add_home_chart_jobs(
-    series, totals, *, window_days, normalized, start, end, days, bucket_tzinfo,
-):
-    """Overlay source-live direct jobs at the chart's actual window."""
-    if not days or not _direct_jobs_enabled(normalized):
-        return
-
-    from django.db.models.functions import TruncDate, TruncMinute
-
-    jobs = _direct_jobs_queryset(
-        window_days=window_days, normalized=normalized, now=end,
-        created_at_start=start, created_at_end=end,
-    )
-    if window_days == 1:
-        expression = TruncMinute("_feed_created_at")
-    else:
-        expression = TruncDate("_feed_created_at", tzinfo=bucket_tzinfo)
-    positions = {day: index for index, day in enumerate(days)}
-    rows = jobs.annotate(bucket=expression).values("brand_id", "bucket").annotate(count=Count("pk"))
-    for row in rows:
-        brand, bucket = row["brand_id"], row["bucket"]
-        if brand not in series or bucket is None:
-            continue
-        if window_days == 1:
-            index = max(0, int((bucket - start).total_seconds() // 300))
-        else:
-            index = positions.get(bucket.isoformat(), -1)
-        if 0 <= index < len(days):
-            series[brand][index] = (series[brand][index] or 0) + row["count"]
-            totals[brand] += row["count"]
-
-
 def _build_home_chart_payload(
     window_days: int,
     filters: dict[str, Any],
@@ -3596,8 +3547,14 @@ def _build_home_chart_payload(
 
     count_token = home_count_cache_token() if window_days > 1 else None
     cache_key = None
+
     def attach_summary(result):
-        roster = [row["nickname"] for row in _live_brand_projection(locale, tracked_only=True)] if tracked_only else []
+        roster = []
+        if tracked_only:
+            rows = brand_projection
+            if rows is None:
+                rows = _live_brand_projection(locale, tracked_only=True)
+            roster = [row["nickname"] for row in rows]
         summary_filters = {} if default_summary else normalized_filters
         result["trend_narrative"], result["top_voices"] = _home_chart_sidecars(
             window_days, summary_filters, roster, locale, requested_at,
