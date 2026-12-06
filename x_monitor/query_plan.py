@@ -408,14 +408,18 @@ def _build_query(
                 " " not in terms[0] or terms[0].startswith('"')
             ) else f"({' OR '.join(terms)})"
 
+        def conjunction(left: str, right: str) -> str:
+            # Keep the alias and its context together in the packed OR query.
+            return f"({left} {right})"
+
         alternatives = []
         if parts:
             if spec.co_occurrence:
-                alternatives.append(f"{primary} {grouped(spec.co_occurrence)}")
+                alternatives.append(conjunction(primary, grouped(spec.co_occurrence)))
             else:
                 alternatives.extend(part[1:-1] for part in parts)
         direct_context = [
-            f"{grouped(tokens)} {grouped([context_group((term,)) for term in context])}"
+            conjunction(grouped(tokens), grouped([context_group((term,)) for term in context]))
             for context, tokens in contextual.items()
         ]
         # The same alias/context pairs can be grouped from either side. For
@@ -430,7 +434,7 @@ def _build_query(
         for term, tokens in by_term.items():
             by_aliases.setdefault(tuple(dict.fromkeys(tokens)), []).append(term)
         factored_context = [
-            f"{grouped(list(tokens))} {grouped([context_group((term,)) for term in terms])}"
+            conjunction(grouped(list(tokens)), grouped([context_group((term,)) for term in terms]))
             for tokens, terms in by_aliases.items()
         ]
         alternatives.extend(min(

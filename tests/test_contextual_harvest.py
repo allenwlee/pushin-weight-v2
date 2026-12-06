@@ -134,7 +134,9 @@ def test_literal_context_phrases_match_query_and_attribution(wide_net):
     assert 'Muse ("machine learning")' in query or '(Muse) ("machine learning")' in query
     policy = load_policy(POLICY)
     brands = dict(policy.brands)
-    brands["llama"] = replace(brands["llama"], alias_context=(rule,))
+    llama = brands["llama"]
+    other_rules = tuple(existing for existing in llama.alias_context if existing.alias != rule.alias)
+    brands["llama"] = replace(llama, alias_context=(*other_rules, rule))
     index = compile_keyword_index([("llama", "muse", False)], policy=replace(policy, brands=brands))
     assert detect_brand_mentions("Muse machine learning", index) == ["llama"]
     assert detect_brand_mentions("Muse machine assisted learning", index) == []

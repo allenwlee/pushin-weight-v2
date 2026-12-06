@@ -124,9 +124,9 @@ EXPECTED_COVERED_BRANDS = {
 TIME_OPERATOR_OVERHEAD = len(" since_time:1784700000 until_time:1784700060")
 EXPECTED_TIME_OPERATOR_OVERHEAD = 44
 
-# B1 is the longest query in the current tracked production policy.
+# B8 is the longest query in the current tracked production policy.
 TIGHTEST_CALL_ID = "B8"
-EXPECTED_TIGHTEST_HEADROOM = 15
+EXPECTED_TIGHTEST_HEADROOM = 9
 
 
 @pytest.fixture(scope="module")
