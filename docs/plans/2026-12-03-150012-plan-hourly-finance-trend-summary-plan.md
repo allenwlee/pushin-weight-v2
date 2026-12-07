@@ -340,6 +340,8 @@ The 07:45 UTC read-only production receipt probe found 12 brands at or below 50%
 
 Shared staging deployment `dep-dcb6i2gm7kps73948svg` serves the optimized query preview at `7b517df5149eb45424e3ef751d1d39c11945ca26`. The deployed reader returned all 21 homepage cards in order, the selected MiniMax card, and matching dashboard output across all four windows. Samples reused the existing preview rows. Render and PostgreSQL checks confirmed the saved worker and service configuration, shared staging branch, and staging migration ledger. The production candidate's migration ledger check found all 269 migrations already applied. Production remained at `b0cc51306ef25bb317fa5012ca2804355603e061` while the production route decision was pending.
 
+The owner approved a disposable Render web service and PostgreSQL database for exact-commit staging, with a short worker verification job and cleanup afterward. Build the schema from the release commit and use targeted fixtures and fake transport. Keep all shared staging and production data and services out of this test lane. The affected UI run passed 821 tests and 354 subtests; its sole failure was a legacy-name fixture missing the existing provenance field. The fixture now represents an older row with empty provenance.
+
 <!-- BEGIN OLLIJA DELIVERY GUIDE -->
 ## Ollija Delivery Guide
 
