@@ -1388,6 +1388,28 @@ def test_count_only_partial_recap_uses_observed_interval_in_pacific_time():
     assert card["coverage_note"] == "40% of expected collection time is missing."
 
 
+@override_settings(SECURE_SSL_REDIRECT=False)
+def test_chart_refresh_supports_tabs_running_the_previous_summary_renderer(client, monkeypatch):
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    _record_collection_coverage(_per_brand_outcome(run, brand), missing=55_000_000)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+
+    def item_for(**params):
+        response = client.get("/chart.html", {"window": 1, "locale": "en", **params})
+        assert response.status_code == 200
+        encoded = response.content.decode().split("data-home='", 1)[1].split("'", 1)[0]
+        return json.loads(unescape(encoded))["trend_narrative"]["items"][0]
+
+    legacy = item_for()
+    current = item_for(summary_coverage="1")
+    assert legacy["headline"] == current["headline"] == "More than 50% of expected data is missing"
+    assert legacy["state"] == current["state"] == "data_quality_unavailable"
+    assert legacy["secondary"].strip()
+    assert current["secondary"] == ""
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     ("locale", "headline", "disclosure", "blanket"),
@@ -1443,6 +1465,11 @@ def test_collection_coverage_disclosure_follows_window_on_home_and_each(
                 expect(card.locator("[data-pw-headline-item-title]")).to_have_text(blanket)
                 expect(card.locator("[data-pw-headline-coverage]")).to_have_count(0)
                 expect(card.locator("[data-pw-headline-detail]")).to_have_count(0)
+                back = '[data-pw-window-btn="1"]' if window == "7" else '[data-pw-pulse-entry="minimax"]'
+                page.locator(back).click()
+                expect(mini_card.locator("[data-pw-headline-item-title]")).to_have_text(headline)
+                expect(note).to_be_visible()
+                expect(note).to_have_text(disclosure)
         finally:
             browser.close()
 

@@ -126,10 +126,12 @@ def test_short_annual_history_does_not_read_posts_or_admit_writes(monkeypatch):
 
     monkeypatch.setattr(trend_narrative_hourly_snapshot, "fetch_finance_observations", unexpected)
     monkeypatch.setattr(trend_narrative_hourly_snapshot, "_fetch_evidence_rows", unexpected)
+    before_snapshot = datetime.now(UTC)
     snapshot = trend_narrative_hourly_snapshot.build_hourly_snapshot(
-        365, as_of=cutoff, observed_at=cutoff + timedelta(minutes=10),
+        365, as_of=cutoff, observed_at=None,
         thresholds=tasks.TrendFactThresholds(), evidence_policy=tasks.EvidenceSelectionPolicy(),
     )
+    assert before_snapshot <= datetime.fromisoformat(snapshot["observed_at"]) <= datetime.now(UTC)
     assert [d["brand_key"] for d in snapshot["dossiers"]] == keys
     assert {d["outcome"] for d in snapshot["dossiers"]} == {"data_quality_unavailable"}
     assert tasks.build_editor_batches(snapshot) == []
@@ -365,3 +367,25 @@ def test_partial_day_prefers_late_quarter_hour_move_to_older_coarse_shape():
     assert finance["focus_window"]["evidence_start_at"] == fine[-1]["start_at"]
     assert finance["facts"][0]["metric"] == "observed_rate_delta"
     assert finance["facts"][0]["source_value"] == "140.00"
+
+
+def test_partial_late_surge_keeps_earlier_quarters_in_the_same_climb():
+    from monitor.trend_narrative_facts import _WINDOW_SCHEDULES
+    from monitor.trend_narrative_hourly_snapshot import _partial_finance
+
+    cutoff = datetime(2026, 12, 4, tzinfo=UTC)
+    start = cutoff - timedelta(hours=3)
+    counts = [2, 25, 4, 5, 3, 8, 2, 4, 8, 16, 30, 50]
+    fine = []
+    for index, count in enumerate(counts):
+        lower = start + timedelta(minutes=15 * index)
+        fine.append({"start_at": lower.isoformat(), "end_at": (lower + timedelta(minutes=15)).isoformat(),
+                     "post_count": count})
+    coverage = {"covered_intervals": ((start, cutoff),), "allows_window_direction": False}
+    finance, _ = _partial_finance('minimax', {"fine": fine}, coverage,
+                                    _WINDOW_SCHEDULES[1], cutoff, tasks.TrendFactThresholds())
+    focus = finance["focus_window"]
+    assert focus["start_at"] == fine[6]["start_at"]
+    assert focus["evidence_start_at"] == fine[7]["start_at"]
+    assert focus["category_start_at"] == fine[-1]["start_at"]
+    assert focus["end_at"] == cutoff.isoformat()

@@ -521,18 +521,10 @@ def _collection_coverage_note(missing: int, expected: int, *, is_zh: bool, is_ja
     if not missing:
         return ""
     tenths = 1000 * missing // expected
-    if not tenths:
-        if is_zh:
-            return "预期采集时间中缺少数据的比例低于0.1%。"
-        if is_ja:
-            return "データが欠けているのは予定収集時間の0.1%未満です。"
-        return "Less than 0.1% of expected collection time is missing."
-    share = f"{tenths / 10:g}%"
-    if is_zh:
-        return f"有{share}的预期采集时间缺少数据。"
-    if is_ja:
-        return f"予定収集時間の{share}でデータが欠けています。"
-    return f"{share} of expected collection time is missing."
+    with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+        if not tenths:
+            return gettext("Less than 0.1% of expected collection time is missing.")
+        return gettext("%(share)s of expected collection time is missing.") % {"share": f"{tenths / 10:g}%"}
 
 
 def _observed_count_copy(observed_count: Any, *, display_name: str, is_zh: bool, is_ja: bool) -> str:
@@ -572,7 +564,7 @@ def _per_brand_item(
     served = outcome
     state = "unavailable"
     missing, expected = _collection_coverage(outcome)
-    mostly_missing = outcome is not None and (outcome.error_code == "mostly_missing" or missing * 2 > expected)
+    mostly_missing = missing * 2 > expected
     if mostly_missing:
         state = "data_quality_unavailable"
     elif outcome is not None:
@@ -632,11 +624,8 @@ def _per_brand_item(
     source_links = []
     attempted_at = outcome.attempted_at if outcome is not None else None
     if mostly_missing:
-        headline = (
-            "超过50%的预期数据缺失" if is_zh else
-            "収集予定データの50%超が欠けています" if is_ja else
-            "More than 50% of expected data is missing"
-        )
+        with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+            headline = gettext("More than 50% of expected data is missing")
         secondary = ""
         identifier = f"brand-trend:{outcome.pk}"
     elif state in {"available", "stale"} and served is not None:
@@ -689,8 +678,9 @@ def _per_brand_item(
     coverage_note = "" if mostly_missing else _collection_coverage_note(missing, expected, is_zh=is_zh, is_ja=is_ja)
     if served is not outcome:
         saved_note = _collection_coverage_note(*_collection_coverage(served), is_zh=is_zh, is_ja=is_ja)
-        current_label = "当前窗口" if is_zh else "現在の期間" if is_ja else "Current window"
-        saved_label = "已保存摘要" if is_zh else "保存済みの要約" if is_ja else "Saved recap"
+        with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+            current_label = gettext("Current window")
+            saved_label = gettext("Saved recap")
         coverage_note = " ".join(f"{label}: {note}" for label, note in (
             (saved_label, saved_note), (current_label, coverage_note),
         ) if note)

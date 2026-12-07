@@ -143,7 +143,7 @@ def _pacific_range(start, end):
     )
 
 
-def _peak_category_comparison(facts, scopes, peak):
+def _peak_category_comparison(facts, scopes, peak, *, is_peak=True):
     """Compare like-for-like adjacent count intervals for the window maximum."""
     groups = {}
     for fact in facts:
@@ -177,7 +177,8 @@ def _peak_category_comparison(facts, scopes, peak):
     listed = ", ".join(changes[:-1]) + ", and " + changes[-1] if len(changes) > 1 else changes[0]
     days = (end - start).total_seconds() / 86400
     previous = f"the preceding {int(days)} days" if days.is_integer() and days > 1 else "the preceding block"
-    return {"fact_ids": ids, "text_en": f"From {previous} to the {peak['period_pt']} peak, {listed}."}
+    period_kind = "peak" if is_peak else "interval"
+    return {"fact_ids": ids, "text_en": f"From {previous} to the {peak['period_pt']} {period_kind}, {listed}."}
 
 
 def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_days: int | None = None) -> dict[str, Any]:
@@ -272,6 +273,13 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
             )),
             "shape_status": pick(finance.get("shape_status") or {}, ("state", "reason", "completed_bucket_count")),
         }
+        endpoint = next((fact for fact in facts if fact["fact_id"] == finance.get("endpoint_direction_fact_id")), None)
+        if endpoint:
+            scope = scopes[endpoint["scope_ref"]]
+            result["finance_context"]["endpoint_periods_pt"] = [
+                _pacific_range(scope[lower], scope[upper])
+                for lower, upper in (("baseline_start_at", "baseline_end_at"), ("start_at", "end_at"))
+            ]
         if not rank:
             result["finance_context"]["phases"] = [
                 pick(phase, ("kind", "start_at", "end_at", "fact_ids", "provisional"))
@@ -281,6 +289,7 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
     if not rank and (finance.get("peak_windows") or finance.get("focus_window")):
         sources = {row["evidence_id"]: row for row in dossier.get("evidence", [])}
         peaks = []
+        category_scopes = {}
         maximum_ids = {f["fact_id"] for f in facts if f["metric"] == "peak_post_rate"}
         observed_peak_ids = {f["fact_id"] for f in facts if f["metric"] == "observed_peak_post_rate"}
         windows = finance.get("peak_windows") or [finance["focus_window"]]
@@ -304,13 +313,18 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
                 post = peak["announcement"]
                 peak["claim_start_en"] += f". On {post['posted_pt']}, {post['handle']}"
             peaks.append(peak)
+            if window.get("category_start_at"):
+                lower, upper = window["category_start_at"], peak["end_at"]
+                category_scopes[peak["start_at"]] = {"start_at": lower, "end_at": upper,
+                                                     "period_pt": _pacific_range(lower, upper)}
         if finance.get("peak_windows"):
             result["finance_context"]["peak_windows"] = peaks
         else:
             result["finance_context"]["focus_window"] = peaks[0]
         category_order = sorted(peaks, key=lambda peak: not (maximum_ids | observed_peak_ids).intersection(peak["fact_ids"]))
         for peak in category_order:
-            comparison = _peak_category_comparison(facts, scopes, peak)
+            measured = category_scopes.get(peak["start_at"])
+            comparison = _peak_category_comparison(facts, scopes, measured or peak, is_peak=not measured)
             if comparison:
                 result["finance_context"]["category_comparison"] = comparison
                 break

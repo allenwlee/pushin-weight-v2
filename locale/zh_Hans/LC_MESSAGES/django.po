@@ -1447,3 +1447,24 @@ msgstr "综合页面暂时不可用，请重试。"
 #: monitor/general_views.py
 msgid "Retry"
 msgstr "重试"
+
+#: monitor/trend_narrative_projection.py
+msgid "Less than 0.1% of expected collection time is missing."
+msgstr "预期采集时间中缺少数据的比例低于0.1%。"
+
+#: monitor/trend_narrative_projection.py
+#, python-format
+msgid "%(share)s of expected collection time is missing."
+msgstr "有%(share)s的预期采集时间缺少数据。"
+
+#: monitor/trend_narrative_projection.py
+msgid "More than 50% of expected data is missing"
+msgstr "超过50%的预期数据缺失"
+
+#: monitor/trend_narrative_projection.py
+msgid "Current window"
+msgstr "当前窗口"
+
+#: monitor/trend_narrative_projection.py
+msgid "Saved recap"
+msgstr "已保存摘要"

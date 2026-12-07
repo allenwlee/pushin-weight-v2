@@ -292,6 +292,8 @@ def prepare_brand_trend_narrative(
                                        or error_code != "mostly_missing" or observed_count is not None):
             raise ValueError("mostly missing coverage requires the availability outcome")
         provenance["collection_coverage"] = collection_coverage
+    if error_code == "mostly_missing" and (not collection_coverage or missing * 2 <= expected):
+        raise ValueError("mostly missing availability requires measured coverage over 50%")
     if observed_count is not None:
         if (not collection_coverage or set(observed_count) != {"post_count", "start_at", "end_at"}
                 or type(observed_count["post_count"]) is not int or observed_count["post_count"] < 0):

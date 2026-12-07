@@ -239,7 +239,7 @@ def initialize_per_brand_snapshot(
         from monitor.trend_narrative_hourly_snapshot import build_hourly_snapshot
 
         snapshot = build_hourly_snapshot(
-            window_days, as_of=facts_as_of, observed_at=current,
+            window_days, as_of=facts_as_of, observed_at=now,
             **snapshot_options,
         )
     else:

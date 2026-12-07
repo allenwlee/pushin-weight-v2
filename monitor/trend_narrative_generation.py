@@ -484,7 +484,7 @@ claim_start_en for the focus or each peak. Keep the description inside those
 separately measured periods. Do not assert a whole-window count, maximum or
 movement through a gap. An overall observed direction is optional only if an
 endpoint_direction_fact_id is supplied and cited. Describe that comparison
-using the two observed periods in its scope. For two peaks, the optional
+by copying both Pacific Time ranges from endpoint_periods_pt. For two peaks, the optional
 endpoint comparison follows the two required peak propositions as its own
 headline proposition. Bind only its endpoint fact and cite no posts for it. The application displays the
 collection disclosure. If there is no category comparison, use only a brief
@@ -2393,6 +2393,13 @@ def _validate_peak_recap(narrative, dossier):
         if (re.search(r"\b(?:overall|across (?:the|all)|over (?:the |all )?(?:whole |full |past |last )?[0-9]+ (?:hours?|days?)|throughout)\b", prose, re.I)
                 and finance.get("endpoint_direction_fact_id") not in activity_ids):
             raise HeadlineGenerationError("partial_window_direction_invalid", transport_completed=True)
+        endpoint_id = finance.get("endpoint_direction_fact_id")
+        periods = finance.get("endpoint_periods_pt", [])
+        for claim in headline:
+            if endpoint_id in claim["fact_ids"] and (
+                len(periods) != 2 or not all(period in claim["claim_en"] for period in periods)
+            ):
+                raise HeadlineGenerationError("partial_window_direction_invalid", transport_completed=True)
         if focus and not narrative["headline_en"].startswith(focus["claim_start_en"]):
             raise HeadlineGenerationError("partial_window_scope_invalid", transport_completed=True)
     if focus:

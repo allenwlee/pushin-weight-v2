@@ -368,18 +368,24 @@ def fetch_finance_observations(
     verified_filter = "" if verified_intervals is None else (
         "AND (pb.brand_id::text, b.idx) IN (SELECT * FROM unnest(%s::text[], %s::bigint[]))"
     )
+    participation_index = len(bounds) + 1
+    breadth_columns = "0, 0"
+    if verified_intervals is None:
+        breadth_columns = f"""
+            count(DISTINCT p.author_id) FILTER (WHERE b.idx = {participation_index}),
+            count(DISTINCT coalesce(
+                p.quoted_status_id::text,
+                nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
+                p.tweet_id::text
+            )) FILTER (WHERE b.idx = {participation_index})
+        """
     sql = f"""
         WITH bounds AS (
             SELECT * FROM unnest(%s::timestamptz[], %s::timestamptz[])
                 WITH ORDINALITY AS b(start_at, end_at, idx)
         )
         SELECT pb.brand_id::text, b.idx, count(*)::bigint,
-               count(DISTINCT p.author_id)::bigint,
-               count(DISTINCT coalesce(
-                   p.quoted_status_id::text,
-                   nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
-                   p.tweet_id::text
-               ))::bigint
+               {breadth_columns}
         FROM bounds b
         JOIN posts p ON p.created_at >= b.start_at AND p.created_at < b.end_at
                     AND p.fetched_at <= %s::timestamptz

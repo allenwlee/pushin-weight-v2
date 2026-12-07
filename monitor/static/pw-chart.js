@@ -1637,7 +1637,12 @@
         return card.dataset.pwBrandKey === brandToFocus;
       });
       var selector = focusedLink ? 'a[data-pw-headline-item-brand]' : '[data-pw-headline-detail]';
-      var focusTarget = sameCard && sameCard.querySelector(selector);
+      var focusTarget = sameCard && (sameCard.querySelector(selector) ||
+        sameCard.querySelector('a[data-pw-headline-item-brand]'));
+      if (!focusTarget && sameCard) {
+        focusTarget = sameCard.querySelector('[data-pw-headline-item-title]');
+        focusTarget.tabIndex = -1;
+      }
       if (focusTarget) focusTarget.focus({preventScroll: true});
     }
   }
@@ -1852,7 +1857,7 @@
     var url = '/chart.html?filters=' + encodeURIComponent(JSON.stringify(filters)) +
       '&window=' + encodeURIComponent(filters.window || 1) +
       '&locale=' + encodeURIComponent(currentLocale(region)) +
-      '&timezone=' + encodeURIComponent(BROWSER_TIMEZONE);
+      '&timezone=' + encodeURIComponent(BROWSER_TIMEZONE) + '&summary_coverage=1';
     if (window.pwFilter && window.pwFilter.usesDefaultSummaryScope &&
         window.pwFilter.usesDefaultSummaryScope()) url += '&summary=all';
     var options = {

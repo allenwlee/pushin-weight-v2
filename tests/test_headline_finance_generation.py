@@ -524,15 +524,20 @@ def test_partial_two_peak_recap_accepts_its_numeric_endpoint_comparison():
         {"claim_start_en": "Posting peaked Nov 2", "fact_ids": ["early"]},
         {"claim_start_en": "Volume peaked Nov 8", "fact_ids": ["late"]},
     ]
-    claim_text = ["Posting peaked Nov 2.", "Volume peaked Nov 8.", "Overall the observed post rate rose."]
+    claim_text = ["Posting peaked Nov 2.", "Volume peaked Nov 8.", "Observed posting rose from Nov 1–2 to Nov 9–10."]
     claims = [dict(proposition_id=ref, output_section="headline", fact_ids=[ref],
                    claim_en=text, evidence_ids=[]) for ref, text in zip(("early", "late", "direction"), claim_text)]
     dossier = {"brand_key": "minimax", "scopes": {"s": {"brand_key": "minimax", "basis": "compared_observed_endpoints"}},
                "finance_context": {"scope": "observed_intervals", "peak_windows": peaks,
-                                   "endpoint_direction_fact_id": "direction"}}
+                                   "endpoint_direction_fact_id": "direction",
+                                   "endpoint_periods_pt": ["Nov 1–2", "Nov 9–10"]}}
     narrative = {"propositions": claims, "headline_proposition_ids": ["early", "late", "direction"],
                  "headline_en": " ".join(claim_text), "secondary_en": "Observed local changes."}
     facts = {"direction": {"value": "12.00", "unit": "posts_per_hour", "scope_ref": "s"}}
     claims[-1].update(claim_type="quantity", measurements=[{"fact_id": "direction", **facts["direction"]}])
     _validate_peak_recap(narrative, dossier)
     _validate_measurements(claims[-1], dossier, facts)
+    claims[-1]["claim_en"] = "Overall the observed post rate rose."
+    narrative["headline_en"] = " ".join(claim["claim_en"] for claim in claims)
+    with pytest.raises(HeadlineGenerationError, match="partial_window_direction_invalid"):
+        _validate_peak_recap(narrative, dossier)

@@ -1520,3 +1520,24 @@ msgstr "General を一時的に利用できません。もう一度お試しく�
 #: monitor/general_views.py
 msgid "Retry"
 msgstr "再試行"
+
+#: monitor/trend_narrative_projection.py
+msgid "Less than 0.1% of expected collection time is missing."
+msgstr "データが欠けているのは予定収集時間の0.1%未満です。"
+
+#: monitor/trend_narrative_projection.py
+#, python-format
+msgid "%(share)s of expected collection time is missing."
+msgstr "予定収集時間の%(share)sでデータが欠けています。"
+
+#: monitor/trend_narrative_projection.py
+msgid "More than 50% of expected data is missing"
+msgstr "収集予定データの50%超が欠けています"
+
+#: monitor/trend_narrative_projection.py
+msgid "Current window"
+msgstr "現在の期間"
+
+#: monitor/trend_narrative_projection.py
+msgid "Saved recap"
+msgstr "保存済みの要約"
