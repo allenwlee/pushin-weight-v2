@@ -1,8 +1,8 @@
 """Prove TrendNarrative collection coverage against frozen scheduled search targets."""
 
 from collections import defaultdict
-from collections.abc import Mapping
-from datetime import datetime, timedelta
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -20,11 +20,30 @@ from x_monitor.specs_from_policy import (
     validate_derived_call_ids,
 )
 
+CoverageInterval = tuple[datetime, datetime]
+Route = tuple[str, str]
+_ALLOWANCE_ANCHOR = timedelta(days=30)
+_MICROSECOND = timedelta(microseconds=1)
+
 
 class BrandWindowCoverage(TypedDict):
-    state: Literal["sufficient", "insufficient"]
-    reason: Literal["covered", "known_backlog", "unresolved_collection_targets", "insufficient_history"]
+    state: Literal["sufficient", "partial", "insufficient"]
+    reason: Literal["covered", "known_backlog", "partial_coverage", "mostly_missing"]
     known_backlog_overlap: bool
+    covered_intervals: tuple[CoverageInterval, ...]
+    missing_microseconds: int
+    expected_microseconds: int
+    allows_window_direction: bool
+
+
+def missing_time_allowance(window: timedelta, *, long_window_bps: int = 100) -> timedelta:
+    """Allow 5% through 30 days and 1% of the remaining elapsed time."""
+    if window <= timedelta(0):
+        raise ValueError("coverage window must be positive")
+    if not 0 <= long_window_bps <= 500:
+        raise ValueError("coverage taper must be between 0 and 500 basis points")
+    anchor = min(window, _ALLOWANCE_ANCHOR)
+    return anchor // 20 + (window - anchor) * long_window_bps // 10_000
 
 
 def selected_coverage(facts: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -180,85 +199,167 @@ def latest_trend_facts_cutoff(observed_at: datetime) -> datetime | None:
     return None
 
 
-def _covered_routes(
-    routes: set[tuple[str, str]],
+def _received_intervals(
+    routes: set[Route],
     *,
     start: datetime,
     end: datetime,
     observed_at: datetime,
-) -> set[tuple[str, str]]:
-    """Return exact targets whose complete intervals cover the requested range."""
+) -> dict[Route, tuple[CoverageInterval, ...]]:
+    """Union the settled intervals per exact target and clip to the window."""
     ordered = sorted(routes)
+    if not ordered:
+        return {}
     with connection.cursor() as cursor:
         cursor.execute(
             _RECEIPTS_SQL + """
-            SELECT route_id FROM receipts GROUP BY route_id
-            HAVING range_agg(tstzrange(lower_at, upper_at)) @> tstzrange(%s, %s)
+            , route_coverage AS (
+                SELECT route_id, range_agg(tstzrange(
+                    GREATEST(lower_at, %s::timestamptz),
+                    LEAST(upper_at, %s::timestamptz)
+                )) AS spans
+                FROM receipts GROUP BY route_id
+            )
+            SELECT route_id, lower(span), upper(span)
+            FROM route_coverage CROSS JOIN LATERAL unnest(spans) AS intervals(span)
+            ORDER BY route_id, lower(span)
             """,
             (*_receipt_args(ordered, start=start, end=end, observed_at=observed_at,
                             kinds=("x_query", "x_query_replay")), start, end),
         )
-        return {ordered[index] for (index,) in cursor.fetchall()}
+        spans = defaultdict(list)
+        for index, lower_at, upper_at in cursor.fetchall():
+            spans[ordered[index]].append((lower_at, upper_at))
+        return {route: tuple(intervals) for route, intervals in spans.items()}
 
 
-def brand_window_coverage(
-    brand_keys,
-    *,
-    facts_as_of: datetime,
-    observed_at: datetime,
-    window_days: int,
-) -> dict[str, BrandWindowCoverage]:
-    """A brand is eligible only with demonstrable coverage of its whole window."""
-    keys = set(brand_keys)
-    if not keys:
-        return {}
-    start = facts_as_of - timedelta(days=window_days)
-    required = _query_routes()
+def covers_interval(intervals: Iterable[CoverageInterval], start: datetime, end: datetime) -> bool:
+    return any(lower <= start < end <= upper for lower, upper in intervals)
+
+
+def _intersect(
+    left: tuple[CoverageInterval, ...],
+    right: tuple[CoverageInterval, ...],
+) -> tuple[CoverageInterval, ...]:
+    """Intersect two sorted, coalesced interval sequences."""
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        left_start, left_end = left[i]
+        right_start, right_end = right[j]
+        start, end = max(left_start, right_start), min(left_end, right_end)
+        if start < end:
+            result.append((start, end))
+        if left_end <= right_end:
+            i += 1
+        if right_end <= left_end:
+            j += 1
+    return tuple(result)
+
+
+def _backlog_intervals(
+    keys: set[str], required: Mapping[str, frozenset[Route]], *,
+    start: datetime, end: datetime, observed_at: datetime,
+) -> dict[str, list[CoverageInterval]]:
     call_brands = defaultdict(set)
-    for brand in keys:
-        for call_id, _ in required.get(brand, ()):
+    for brand, routes in required.items():
+        for call_id, _ in routes:
             call_brands[call_id].add(brand)
+    relevant_calls = {call_id for brand in keys for call_id, _ in required.get(brand, ())}
     rows = HarvestBacklogWindow.objects.filter(
-        Q(brand_id__in=keys | {"", "*"}) | Q(call_id__in=call_brands, call_kind="brand_wide"),
+        Q(brand_id__in=keys | {"", "*"}) | Q(call_id__in=relevant_calls),
         state__in=(
             HarvestBacklogWindow.State.PENDING,
             HarvestBacklogWindow.State.CLAIMED,
             HarvestBacklogWindow.State.QUARANTINED,
         ),
-        remaining_since__lt=facts_as_of,
+        first_seen_at__lte=observed_at,
+        remaining_since__lt=end,
         remaining_until__gt=start,
-    ).values_list("brand_id", "call_id", "call_kind").distinct()
-    backlog = set()
-    for brand, call_id, kind in rows:
-        # Packed B/C calls use a cursor placeholder, even when the placeholder is
-        # a real brand name. Only their intended call coverage shares the gap.
-        if call_id == "A" or (kind == "account" and brand in {"", "*"}):
-            backlog.update(keys)
-        elif kind == "brand_wide":
-            backlog.update(call_brands.get(call_id, ()))
-        if brand in keys:
-            backlog.add(brand)
-    eligible_keys = keys - backlog
-    routes = {route for brand in eligible_keys for route in required.get(brand, ())}
-    covered = (
-        _covered_routes(routes, start=start, end=facts_as_of, observed_at=observed_at)
-        if routes else set()
+    ).values_list("brand_id", "call_id", "call_kind", "remaining_since", "remaining_until").distinct()
+    backlog = defaultdict(list)
+    for brand, call_id, kind, lower_at, upper_at in rows:
+        # The brand on a packed cursor is a placeholder. Route attribution
+        # decides which brands a packed or fan-in backlog actually affects.
+        if call_id == "A" or kind == "brand_wide":
+            affected = call_brands.get(call_id, set()) & keys
+        elif kind == "account" and brand in {"", "*"}:
+            affected = call_brands.get("A", set()) & keys
+        else:
+            affected = {brand} & keys
+        gap = (max(start, lower_at), min(end, upper_at))
+        for key in affected:
+            backlog[key].append(gap)
+    return backlog
+
+
+def _without_backlog(
+    intervals: tuple[CoverageInterval, ...],
+    backlog: list[CoverageInterval],
+    *,
+    start: datetime,
+    end: datetime,
+) -> tuple[CoverageInterval, ...]:
+    if not backlog:
+        return intervals
+    permitted = []
+    cursor = start
+    for lower_at, upper_at in sorted(backlog):
+        if cursor < lower_at:
+            permitted.append((cursor, lower_at))
+        cursor = max(cursor, upper_at)
+    if cursor < end:
+        permitted.append((cursor, end))
+    return _intersect(intervals, tuple(permitted))
+
+
+def brand_window_coverage(
+    brand_keys: Iterable[str],
+    *,
+    facts_as_of: datetime,
+    observed_at: datetime,
+    window_days: int,
+    long_window_bps: int = 100,
+) -> dict[str, BrandWindowCoverage]:
+    """Count only the times when every required brand route was observed."""
+    keys = set(brand_keys)
+    if not keys:
+        return {}
+    window = timedelta(days=window_days)
+    allowance = missing_time_allowance(window, long_window_bps=long_window_bps)
+    if facts_as_of.utcoffset() is None:
+        raise ValueError("facts_as_of must be timezone-aware")
+    end = facts_as_of.astimezone(UTC)
+    start = end - window
+    required = _query_routes()
+    received = _received_intervals(
+        {route for brand in keys for route in required.get(brand, ())},
+        start=start, end=end, observed_at=observed_at,
     )
+    backlog = _backlog_intervals(keys, required, start=start, end=end, observed_at=observed_at)
     results: dict[str, BrandWindowCoverage] = {}
     for brand in sorted(keys):
-        known_backlog = brand not in eligible_keys
-        brand_routes = required.get(brand)
-        if known_backlog:
-            reason = "known_backlog"
-        elif not brand_routes:
-            reason = "unresolved_collection_targets"
-        elif not brand_routes <= covered:
-            reason = "insufficient_history"
+        brand_routes = required.get(brand, ())
+        intervals = ((start, end),) if brand_routes else ()
+        for route in sorted(brand_routes):
+            intervals = _intersect(intervals, received.get(route, ()))
+        gaps = backlog.get(brand, [])
+        intervals = _without_backlog(intervals, gaps, start=start, end=end)
+        missing = window - sum((upper - lower for lower, upper in intervals), timedelta(0))
+        annual_opening_covered = window_days != 365 or bool(intervals and intervals[0][0] == start)
+        if missing * 2 > window:
+            state, reason = "insufficient", "mostly_missing"
+        elif missing:
+            state, reason = "partial", "known_backlog" if gaps else "partial_coverage"
         else:
-            reason = "covered"
+            state, reason = "sufficient", "covered"
         results[brand] = {
-            "state": "sufficient" if reason == "covered" else "insufficient",
+            "state": state,
             "reason": reason,
-            "known_backlog_overlap": known_backlog,
+            "known_backlog_overlap": bool(gaps),
+            "covered_intervals": intervals,
+            "missing_microseconds": missing // _MICROSECOND,
+            "expected_microseconds": window // _MICROSECOND,
+            "allows_window_direction": annual_opening_covered and missing <= allowance,
         }
     return results

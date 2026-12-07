@@ -102,6 +102,7 @@ class TrendFactThresholds:
     min_authors: int = 10
     contested_ratio: Decimal = Decimal("0.80")
     minimum_coverage: Decimal = Decimal("0.75")
+    long_window_allowance_bps: int = 100
     surging_ratio: Decimal = Decimal("1.50")
     rising_ratio: Decimal = Decimal("1.15")
     steady_ratio: Decimal = Decimal("0.85")
@@ -329,6 +330,7 @@ def fetch_finance_observations(
     brand_keys: Sequence[str], *, window_days: int, as_of: datetime,
     observed_at: datetime | None = None,
     include_fine: bool = False,
+    verified_intervals: Mapping[str, Sequence[tuple[datetime, datetime]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One bounded aggregate read; never infer historical collection receipts.
 
@@ -336,6 +338,8 @@ def fetch_finance_observations(
     The savepoint allows this optional family to report resource_limited after
     a statement timeout without losing the surrounding read-only snapshot.
     """
+    from monitor.trend_narrative_coverage import covers_interval
+
     _validate_window(window_days)
     keys = sorted(set(brand_keys))
     if len(keys) > 100:
@@ -350,18 +354,21 @@ def fetch_finance_observations(
          min(cutoff, start + timedelta(seconds=schedule.coarse_bucket_seconds * (index + 1))),
          "current") for index in range(schedule.coarse_bucket_count)
     ]
-    if include_fine and window_days == 1:
+    if include_fine and (window_days == 1 or verified_intervals is not None):
         bounds += [
             (start + timedelta(seconds=schedule.fine_bucket_seconds * index),
              start + timedelta(seconds=schedule.fine_bucket_seconds * (index + 1)), "fine")
             for index in range(schedule.fine_bucket_count)
         ]
-    if not observed_at and window_days in {1, 7}:
+    if verified_intervals is None and not observed_at and window_days in {1, 7}:
         bounds += [(start - timedelta(weeks=week), cutoff - timedelta(weeks=week), "history")
                    for week in range(1, 9)]
     # No raw post text escapes this aggregation. Quotations sharing a parent
     # are one source; otherwise identical normalized source text is one source.
-    sql = """
+    verified_filter = "" if verified_intervals is None else (
+        "AND (pb.brand_id::text, b.idx) IN (SELECT * FROM unnest(%s::text[], %s::bigint[]))"
+    )
+    sql = f"""
         WITH bounds AS (
             SELECT * FROM unnest(%s::timestamptz[], %s::timestamptz[])
                 WITH ORDINALITY AS b(start_at, end_at, idx)
@@ -378,6 +385,7 @@ def fetch_finance_observations(
                     AND p.fetched_at <= %s::timestamptz
         JOIN posts_brands pb ON pb.post_id = p.tweet_id
         WHERE pb.brand_id::text = ANY(%s::text[])
+          {verified_filter}
         GROUP BY pb.brand_id, b.idx
         ORDER BY pb.brand_id, b.idx
     """
@@ -385,13 +393,25 @@ def fetch_finance_observations(
               for key in keys}
     # Current full-window breadth cannot be obtained by summing bucket-distinct
     # counts. Add that exact interval to the same query instead.
-    bounds.append((start, cutoff, "participation"))
+    if verified_intervals is None:
+        bounds.append((start, cutoff, "participation"))
+    eligible = None
+    args = [[row[0] for row in bounds], [row[1] for row in bounds],
+            _as_utc(observed_at) if observed_at else cutoff, keys]
+    if verified_intervals is not None:
+        eligible = {(key, index) for key in keys
+                    for index, (lower, upper, _) in enumerate(bounds, start=1)
+                    if covers_interval(verified_intervals[key], lower, upper)}
+        if not eligible:
+            return result
+        brand_ids, bucket_ids = map(list, zip(*sorted(eligible), strict=True))
+        args.extend((brand_ids, bucket_ids))
     try:
         with transaction.atomic(), connection.cursor() as cursor:
             cursor.execute("SELECT current_setting('statement_timeout')")
             original_timeout = cursor.fetchone()[0]
             cursor.execute("SELECT set_config('statement_timeout', '10000', true)")
-            cursor.execute(sql, [[row[0] for row in bounds], [row[1] for row in bounds], _as_utc(observed_at) if observed_at else cutoff, keys])
+            cursor.execute(sql, args)
             rows = cursor.fetchall()
             cursor.execute("SELECT set_config('statement_timeout', %s, true)", [original_timeout])
     except OperationalError as exc:
@@ -403,6 +423,8 @@ def fetch_finance_observations(
               for key, index, count, authors, sources in rows}
     for key in keys:
         for index, (lower, upper, kind) in enumerate(bounds, start=1):
+            if eligible is not None and (key, index) not in eligible:
+                continue
             count, authors, sources = values.get((key, index), (0, 0, 0))
             row = {"start_at": _iso_utc(lower), "end_at": _iso_utc(upper), "post_count": count}
             if kind == "current":

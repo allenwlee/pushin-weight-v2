@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -274,8 +274,34 @@ def prepare_brand_trend_narrative(
     error_code: str = "",
     producing_call: TrendNarrativeProviderCall | None = None,
     reused_from: BrandTrendNarrative | None = None,
+    collection_coverage: dict[str, Any] | None = None,
+    observed_count: dict[str, Any] | None = None,
 ) -> BrandTrendNarrative:
     """Write one immutable per-brand terminal/prepared outcome for a run."""
+    provenance = {"reused_from_content_id": reused_from.pk} if reused_from else {}
+    if collection_coverage:
+        required = {"missing_microseconds", "expected_microseconds"}
+        if set(collection_coverage) - required - {"omit_secondary"} or not required <= set(collection_coverage):
+            raise ValueError("invalid saved collection coverage fields")
+        missing = collection_coverage["missing_microseconds"]
+        expected = collection_coverage["expected_microseconds"]
+        if (type(missing) is not int or type(expected) is not int or not 0 <= missing <= expected
+                or expected <= 0 or type(collection_coverage.get("omit_secondary", False)) is not bool):
+            raise ValueError("invalid saved collection coverage values")
+        if missing * 2 > expected and (status != BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE
+                                       or error_code != "mostly_missing" or observed_count is not None):
+            raise ValueError("mostly missing coverage requires the availability outcome")
+        provenance["collection_coverage"] = collection_coverage
+    if observed_count is not None:
+        if (not collection_coverage or set(observed_count) != {"post_count", "start_at", "end_at"}
+                or type(observed_count["post_count"]) is not int or observed_count["post_count"] < 0):
+            raise ValueError("invalid observed post count")
+        start_at = datetime.fromisoformat(observed_count["start_at"])
+        end_at = datetime.fromisoformat(observed_count["end_at"])
+        if (start_at.tzinfo is None or end_at.tzinfo is None or
+                not run.facts_as_of - timedelta(days=run.window_days) <= start_at < end_at <= run.facts_as_of):
+            raise ValueError("observed count outside its saved window")
+        provenance["observed_count"] = observed_count
     if reused_from is not None and (
         run.workflow_key != HOURLY_WORKFLOW or reused_from.status != BrandTrendNarrative.Status.APPROVED
         or reused_from.brand_key_snapshot != brand_key or reused_from.run.workflow_key != run.workflow_key
@@ -347,7 +373,7 @@ def prepare_brand_trend_narrative(
             verified_at=verified_at,
             error_code=error_code[:64],
             last_good=last_good,
-            provenance=({"reused_from_content_id": reused_from.pk} if reused_from else {}),
+            provenance=provenance,
         )
         OriginalContentSubjectLabel.objects.bulk_create(
             [

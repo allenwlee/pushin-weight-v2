@@ -1204,11 +1204,11 @@ def _assemble_compact_snapshot(
     }
 
 
-def _peak_category_facts(brand, finance, detail):
+def _peak_category_facts(brand, finance, detail, *, peak=None):
     """Select the largest observed count change per family across adjacent blocks."""
-    maximum_ids = {fact["fact_id"] for fact in finance.get("facts", []) if fact["metric"] == "peak_post_rate"}
-    maximum = next((peak for peak in finance.get("peak_windows", [])
-                    if maximum_ids.intersection(peak["fact_ids"])), None)
+    maximum_ids = {fact["fact_id"] for fact in finance.get("facts", []) if fact["metric"] in {"peak_post_rate", "observed_peak_post_rate"}}
+    maximum = peak or next((window for window in finance.get("peak_windows", [])
+                            if maximum_ids.intersection(window["fact_ids"])), None)
     if maximum is None:
         maximum = finance.get("focus_window")
     if maximum is None:
@@ -1224,6 +1224,12 @@ def _peak_category_facts(brand, finance, detail):
         coverage = metadata.get("coverage_counts", [])
         labels = metadata.get("labels", {})
         if not labels or len(coverage) <= index or not all(coverage[index - 1:index + 1]):
+            continue
+        minimum = detail.get("minimum_coverage")
+        if minimum is not None and any(
+            not series[i]["post_count"] or Decimal(coverage[i]) / series[i]["post_count"] < minimum
+            for i in (index - 1, index)
+        ):
             continue
         label = min(labels, key=lambda key: (-abs(labels[key][index] - labels[key][index - 1]), key))
         counts = labels[label]
@@ -1256,7 +1262,7 @@ def _attach_peak_evidence(snapshot, *, as_of, policy, brand_aliases, observed_at
             requests.append({
                 "candidate_id": key,
                 "brand_key": dossier["brand_key"],
-                "start_at": peak["start_at"],
+                "start_at": peak.get("evidence_start_at", peak["start_at"]),
                 "end_at": peak["end_at"],
             })
             owners.append((key, dossier, peak))
