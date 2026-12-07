@@ -338,6 +338,8 @@ The owner authorized production delivery after the shared-preview test. The prod
 
 The 07:45 UTC read-only production receipt probe found 12 brands at or below 50% missing in the 24-hour window. The first all-brand counts query hit its 10-second statement budget. The revised query scans posts once and admits only verified brand-bucket pairs. A read-only rerun on the same cutoff found six supported partial curves and zero count timeouts across the 12 eligible brands. PostgreSQL regression tests cover separate brand eligibility, exact bucket boundaries, and late fetched posts. At that cutoff all 21 brands crossed the 50% missing threshold on 7, 30, and 365 days under exact route attribution. The broader pooled receipt audit uses different attribution and is not a substitute for those per-brand claims. No provider was called during preflight.
 
+Shared staging deployment `dep-dcb6i2gm7kps73948svg` serves the optimized query preview at `7b517df5149eb45424e3ef751d1d39c11945ca26`. The deployed reader returned all 21 homepage cards in order, the selected MiniMax card, and matching dashboard output across all four windows. Samples reused the existing preview rows. Render and PostgreSQL checks confirmed the saved worker and service configuration, shared staging branch, and staging migration ledger. The production candidate's migration ledger check found all 269 migrations already applied. Production remained at `b0cc51306ef25bb317fa5012ca2804355603e061` while the production route decision was pending.
+
 <!-- BEGIN OLLIJA DELIVERY GUIDE -->
 ## Ollija Delivery Guide
 
