@@ -1,10 +1,10 @@
 """Initial and narrow responses render the same saved, localized publication."""
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 
 from monitor import views
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
 from monitor.trend_narrative_lifecycle import activate_trend_narrative_run
 from tests.test_trend_narrative_projection import (
     NOW,
@@ -26,7 +26,7 @@ def test_saved_thirty_day_headline_matches_initial_page_and_narrow_fragment(
 ):
     settings.SECURE_SSL_REDIRECT = False
     brand = _brand('deepseek', 'DeepSeek')
-    run = _per_brand_run([brand], cycle='each-localized-fragment')
+    run = _per_brand_run([brand], cycle='each-localized-fragment', workflow_key=HOURLY_WORKFLOW)
     run.window_days = 30
     run.save(update_fields=['window_days'])
     _per_brand_outcome(run, brand, headline_en='English source title',
@@ -36,8 +36,7 @@ def test_saved_thirty_day_headline_matches_initial_page_and_narrow_fragment(
     # Serving is enabled only for this fixture. Saved projection, URL handling,
     # normal DB sessions and both render paths remain real; providers stay off.
     config = _config().model_copy(update={'demand_shaping_enabled': False})
-    monkeypatch.setattr('monitor.each_headline.load_config',
-                        lambda _path: SimpleNamespace(headline_narrative=config))
+    monkeypatch.setattr('monitor.trend_narrative_projection._load_config', lambda: config)
     monkeypatch.setattr(views, '_dashboard_now', lambda: NOW+timedelta(minutes=5))
     params = {'brand': brand.pk, 'window': '30', 'locale': locale}
     initial = client.get('/dashboard/each', params)
