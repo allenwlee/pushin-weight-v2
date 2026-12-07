@@ -365,33 +365,24 @@ def fetch_finance_observations(
                    for week in range(1, 9)]
     # No raw post text escapes this aggregation. Quotations sharing a parent
     # are one source; otherwise identical normalized source text is one source.
-    verified_filter = "" if verified_intervals is None else (
-        "AND (pb.brand_id::text, b.idx) IN (SELECT * FROM unnest(%s::text[], %s::bigint[]))"
-    )
     participation_index = len(bounds) + 1
-    breadth_columns = "0, 0"
-    if verified_intervals is None:
-        breadth_columns = f"""
-            count(DISTINCT p.author_id) FILTER (WHERE b.idx = {participation_index}),
-            count(DISTINCT coalesce(
-                p.quoted_status_id::text,
-                nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
-                p.tweet_id::text
-            )) FILTER (WHERE b.idx = {participation_index})
-        """
     sql = f"""
         WITH bounds AS (
             SELECT * FROM unnest(%s::timestamptz[], %s::timestamptz[])
                 WITH ORDINALITY AS b(start_at, end_at, idx)
         )
         SELECT pb.brand_id::text, b.idx, count(*)::bigint,
-               {breadth_columns}
+               count(DISTINCT p.author_id) FILTER (WHERE b.idx = {participation_index}),
+               count(DISTINCT coalesce(
+                   p.quoted_status_id::text,
+                   nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
+                   p.tweet_id::text
+               )) FILTER (WHERE b.idx = {participation_index})
         FROM bounds b
         JOIN posts p ON p.created_at >= b.start_at AND p.created_at < b.end_at
                     AND p.fetched_at <= %s::timestamptz
         JOIN posts_brands pb ON pb.post_id = p.tweet_id
         WHERE pb.brand_id::text = ANY(%s::text[])
-          {verified_filter}
         GROUP BY pb.brand_id, b.idx
         ORDER BY pb.brand_id, b.idx
     """
@@ -402,8 +393,8 @@ def fetch_finance_observations(
     if verified_intervals is None:
         bounds.append((start, cutoff, "participation"))
     eligible = None
-    args = [[row[0] for row in bounds], [row[1] for row in bounds],
-            _as_utc(observed_at) if observed_at else cutoff, keys]
+    observation_cutoff = _as_utc(observed_at) if observed_at else cutoff
+    args = [[row[0] for row in bounds], [row[1] for row in bounds], observation_cutoff, keys]
     if verified_intervals is not None:
         eligible = {(key, index) for key in keys
                     for index, (lower, upper, _) in enumerate(bounds, start=1)
@@ -411,7 +402,30 @@ def fetch_finance_observations(
         if not eligible:
             return result
         brand_ids, bucket_ids = map(list, zip(*sorted(eligible), strict=True))
-        args.extend((brand_ids, bucket_ids))
+        # Read each in-window post once. Its elapsed time from the window start
+        # fixes both bucket indices, so the eligible join admits only proven rows.
+        sql = """
+            WITH eligible AS (
+                SELECT * FROM unnest(%s::text[], %s::bigint[]) AS e(brand_id, idx)
+            ), positions AS MATERIALIZED (
+                SELECT pb.brand_id, EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) AS offset_seconds
+                FROM posts p
+                JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                WHERE p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz
+                  AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+            )
+            SELECT p.brand_id, b.idx, count(*)::bigint, 0 AS authors, 0 AS sources
+            FROM positions p
+            CROSS JOIN LATERAL (VALUES
+                (1 + floor(p.offset_seconds / %s)::bigint),
+                (%s + 1 + floor(p.offset_seconds / %s)::bigint)
+            ) AS b(idx)
+            JOIN eligible e ON e.brand_id = p.brand_id AND e.idx = b.idx
+            GROUP BY p.brand_id, b.idx
+            ORDER BY p.brand_id, b.idx
+        """
+        args = [brand_ids, bucket_ids, start, start, cutoff, observation_cutoff, keys,
+                schedule.coarse_bucket_seconds, schedule.coarse_bucket_count, schedule.fine_bucket_seconds]
     try:
         with transaction.atomic(), connection.cursor() as cursor:
             cursor.execute("SELECT current_setting('statement_timeout')")
