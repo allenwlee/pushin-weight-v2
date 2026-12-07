@@ -64,7 +64,7 @@ def project_trend_narrative(
     else:
         hourly_keys = None
 
-    if not active_config.serving_active and not hourly:
+    if not active_config.serving_active:
         return _disabled_projection(
             window_days=window_days,
             computed_at=response_timestamp,
@@ -130,7 +130,7 @@ def project_trend_narrative(
             )
         )
         .first()
-        if not hourly or (active_config.serving_active and hourly_keys)
+        if not hourly or hourly_keys
         else None
     )
     if visible is not None:

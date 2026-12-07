@@ -167,7 +167,7 @@ class CyberQuanVisualRegressionTests(StaticLiveServerTestCase):
         tracking = patch(
             "monitor.views._tracked_home_brand_nicknames",
             return_value=_HOME_CHART_BRAND_PRIORITY + (
-                "dots", "anthropic", "google_deepmind", "openai", "spacexai",
+                "dots",
                 "pulse_up", "pulse_down", "pulse_flat", "pulse_new", "pulse_absent",
             ),
         )

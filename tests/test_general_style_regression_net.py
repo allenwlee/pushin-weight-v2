@@ -175,7 +175,17 @@ def _captures(client) -> dict[str, Any]:
 
 
 def test_server_outputs_match_the_pre_port_baseline(client, frozen_home):
-    with patch("django.utils.timezone.now", return_value=FIXED_NOW):
+    from x_monitor.config import HeadlineNarrativeConfig
+
+    with (
+        patch("django.utils.timezone.now", return_value=FIXED_NOW),
+        patch(
+            "monitor.trend_narrative_projection._load_config",
+            return_value=HeadlineNarrativeConfig(
+                serving_enabled=True, activation_state="owner_override",
+            ),
+        ),
+    ):
         captures = {name: _normalize(value) for name, value in _captures(client).items()}
 
     if CAPTURE:
