@@ -87,6 +87,7 @@ def _thresholds(config: HeadlineNarrativeConfig) -> TrendFactThresholds:
         min_authors=config.min_authors,
         contested_ratio=config.contested_ratio,
         minimum_coverage=config.minimum_coverage,
+        long_window_allowance_bps=config.long_window_allowance_bps,
         surging_ratio=config.surging_ratio,
         rising_ratio=config.rising_ratio,
         steady_ratio=config.steady_ratio,
@@ -238,7 +239,7 @@ def initialize_per_brand_snapshot(
         from monitor.trend_narrative_hourly_snapshot import build_hourly_snapshot
 
         snapshot = build_hourly_snapshot(
-            window_days, as_of=facts_as_of, observed_at=slot_time + timedelta(minutes=10),
+            window_days, as_of=facts_as_of, observed_at=now,
             **snapshot_options,
         )
     else:
@@ -744,7 +745,8 @@ def _prepare_nonwriter_outcomes(run, *, now):
         status = (BrandTrendNarrative.Status.NO_CONTENT if outcome == "no_content"
                   else BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE)
         _prepare_outcome(run, dossier, status=status, now=now,
-                         error_code=dossier.get("outcome_reason") or outcome or status)
+                         error_code=(outcome if outcome == "observed_count" else
+                                     dossier.get("outcome_reason") or outcome or status))
 
 
 def _reuse_hourly_outcomes(run, *, now):
@@ -783,6 +785,7 @@ def _reuse_hourly_outcomes(run, *, now):
             cited_fact_ids=outcome.cited_fact_ids, cited_evidence_ids=outcome.cited_evidence_ids,
             selected_evidence_packet=dossier["evidence"], final_critic_payload=outcome.final_critic_payload,
             producing_call=producer, reused_from=outcome,
+            collection_coverage=dossier.get("collection_coverage"),
         )
 
 
@@ -1350,6 +1353,7 @@ def _apply_editor_bypass(
                 }
             ),
             selected_evidence_packet=dossier.get("evidence", []),
+            collection_coverage=dossier.get("collection_coverage"),
             final_critic_payload={
                 "decision": "bypass",
                 "reason_codes": ["mechanically_valid_low_risk"],
@@ -1428,6 +1432,7 @@ def _apply_critic(run, batch, call, *, now):
                 }
             ),
             selected_evidence_packet=dossier.get("evidence", []),
+            collection_coverage=dossier.get("collection_coverage"),
             final_critic_payload=decision,
             producing_call=call,
         )
@@ -1443,6 +1448,8 @@ def _prepare_outcome(run, dossier, *, status, now, error_code):
         attempted_at=now,
         error_code=error_code,
         selected_evidence_packet=dossier.get("evidence", []),
+        collection_coverage=dossier.get("collection_coverage"),
+        observed_count=dossier.get("observed_count"),
     )
 
 

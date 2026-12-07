@@ -427,7 +427,7 @@
   function validPerBrandNarrative(narrative) {
     var states = [
       'available', 'stale', 'unavailable', 'no_content',
-      'data_quality_unavailable', 'disabled'
+      'data_quality_unavailable', 'observed_count', 'disabled'
     ];
     if (!Array.isArray(narrative.items) ||
         !isObject(narrative.selection)) return false;
@@ -438,7 +438,8 @@
         (item.brand.url === null || typeof item.brand.url === 'string') &&
         states.includes(item.state) && typeof item.state_label === 'string' &&
         typeof item.headline === 'string' && item.headline.trim().length > 0 &&
-        typeof item.secondary === 'string' && item.secondary.trim().length > 0 &&
+        typeof item.secondary === 'string' &&
+        (item.coverage_note === undefined || typeof item.coverage_note === 'string') &&
         (item.verified_at === null || typeof item.verified_at === 'string') &&
         (item.attempted_at === null || typeof item.attempted_at === 'string') &&
         isObject(item.freshness) &&
@@ -1573,7 +1574,8 @@
       headline.setAttribute('data-pw-headline-item-title', '');
       headline.setAttribute('id', titleId);
       headline.textContent = item.headline;
-      var expandable = item.state === 'available' || item.state === 'stale';
+      var expandable = (item.state === 'available' || item.state === 'stale') &&
+        (item.secondary || (item.sources || []).length);
       var expanded = expandable && openBrands.has(item.brand.key);
       if (expandable) {
         var detail = document.createElement('button');
@@ -1587,12 +1589,19 @@
         headline.appendChild(detail);
       }
       article.appendChild(headline);
+      if (item.coverage_note) {
+        var coverageNote = document.createElement('p');
+        coverageNote.className = 'headline-item-secondary';
+        coverageNote.setAttribute('data-pw-headline-coverage', '');
+        coverageNote.textContent = item.coverage_note;
+        article.appendChild(coverageNote);
+      }
 
       var secondary = document.createElement('div');
       secondary.className = 'headline-item-secondary';
       secondary.setAttribute('data-pw-headline-item-secondary', '');
       secondary.setAttribute('id', detailId);
-      secondary.hidden = expandable && !expanded;
+      secondary.hidden = (expandable && !expanded) || (!item.secondary && !(item.sources || []).length);
       var secondaryCopy = document.createElement('span');
       secondaryCopy.setAttribute('data-pw-headline-secondary-copy', '');
       secondaryCopy.textContent = item.secondary;
@@ -1628,7 +1637,12 @@
         return card.dataset.pwBrandKey === brandToFocus;
       });
       var selector = focusedLink ? 'a[data-pw-headline-item-brand]' : '[data-pw-headline-detail]';
-      var focusTarget = sameCard && sameCard.querySelector(selector);
+      var focusTarget = sameCard && (sameCard.querySelector(selector) ||
+        sameCard.querySelector('a[data-pw-headline-item-brand]'));
+      if (!focusTarget && sameCard) {
+        focusTarget = sameCard.querySelector('[data-pw-headline-item-title]');
+        focusTarget.tabIndex = -1;
+      }
       if (focusTarget) focusTarget.focus({preventScroll: true});
     }
   }
@@ -1835,7 +1849,7 @@
     var url = '/chart.html?filters=' + encodeURIComponent(JSON.stringify(filters)) +
       '&window=' + encodeURIComponent(filters.window || 1) +
       '&locale=' + encodeURIComponent(currentLocale(region)) +
-      '&timezone=' + encodeURIComponent(BROWSER_TIMEZONE);
+      '&timezone=' + encodeURIComponent(BROWSER_TIMEZONE) + '&summary_coverage=1';
     if (window.pwFilter && window.pwFilter.usesDefaultSummaryScope &&
         window.pwFilter.usesDefaultSummaryScope()) url += '&summary=all';
     var options = {

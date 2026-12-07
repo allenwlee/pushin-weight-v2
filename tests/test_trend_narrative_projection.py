@@ -1308,7 +1308,7 @@ def test_hourly_cards_expire_after_two_hours_even_for_a_30_day_chart():
         pk=1, brand_id=None, status=BrandTrendNarrative.Status.APPROVED,
         run_id=1, verified_at=NOW + timedelta(minutes=10), attempted_at=NOW,
         headline_en="Posts reached a peak.", secondary_en="Posts discussed a release.",
-        localized_texts=SimpleNamespace(all=lambda: []),
+        provenance={}, error_code="", localized_texts=SimpleNamespace(all=lambda: []),
         _prefetched_objects_cache={"localized_subject_labels": []},
     )
     def state(after):
@@ -1319,3 +1319,181 @@ def test_hourly_cards_expire_after_two_hours_even_for_a_30_day_chart():
 
     assert state(timedelta(hours=1, minutes=59)) == "available"
     assert state(timedelta(hours=2)) == "stale"
+
+
+def _record_collection_coverage(row, *, missing, expected=100_000_000, observed_count=None, omit_secondary=False):
+    row.provenance = {
+        **row.provenance,
+        "collection_coverage": {
+            "missing_microseconds": missing,
+            "expected_microseconds": expected,
+            "omit_secondary": omit_secondary,
+        },
+    }
+    if observed_count is not None:
+        row.provenance["observed_count"] = observed_count
+    row.save(update_fields=["provenance"])
+
+
+@pytest.mark.parametrize(
+    ("missing", "locale", "expected"),
+    [
+        (0, "en", ""),
+        (1, "en", "Less than 0.1% of expected collection time is missing."),
+        (4_000_000, "zh_hans", "有4%的预期采集时间缺少数据。"),
+        (4_000_000, "ja", "予定収集時間の4%でデータが欠けています。"),
+        (50_000_000, "en", "50% of expected collection time is missing."),
+    ],
+)
+def test_partial_collection_disclosure_depends_on_saved_coverage(missing, locale, expected):
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand)
+    _record_collection_coverage(row, missing=missing)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale=locale, now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert card.get("coverage_note", "") == expected
+    assert card["state"] == "available"
+
+
+def test_mostly_missing_coverage_overrides_previously_saved_copy():
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand)
+    _record_collection_coverage(row, missing=50_000_001)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale="en", now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert card["state"] == "data_quality_unavailable"
+    assert card["headline"] == "More than 50% of expected data is missing"
+    assert not card.get("coverage_note") and card["secondary"] == "" and card["sources"] == []
+
+
+def test_count_only_partial_recap_uses_observed_interval_in_pacific_time():
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand, status=BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE)
+    _record_collection_coverage(row, missing=40_000_000, observed_count={
+        "post_count": 0, "start_at": (NOW - timedelta(hours=1)).isoformat(), "end_at": NOW.isoformat(),
+    })
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale="en", now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert "0 posts" in card["headline"]
+    assert "4:00 AM PDT" in card["headline"] and "5:00 AM PDT" in card["headline"]
+    assert card["coverage_note"] == "40% of expected collection time is missing."
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+def test_chart_refresh_supports_tabs_running_the_previous_summary_renderer(client, monkeypatch):
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    _record_collection_coverage(_per_brand_outcome(run, brand), missing=55_000_000)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+
+    def item_for(**params):
+        response = client.get("/chart.html", {"window": 1, "locale": "en", **params})
+        assert response.status_code == 200
+        encoded = response.content.decode().split("data-home='", 1)[1].split("'", 1)[0]
+        return json.loads(unescape(encoded))["trend_narrative"]["items"][0]
+
+    legacy = item_for()
+    current = item_for(summary_coverage="1")
+    assert legacy["headline"] == current["headline"] == "More than 50% of expected data is missing"
+    assert legacy["state"] == current["state"] == "data_quality_unavailable"
+    assert legacy["secondary"].strip()
+    assert current["secondary"] == ""
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("locale", "headline", "disclosure", "blanket"),
+    [
+        ("en", "MiniMax changed this week.", "10% of expected collection time is missing.",
+         "More than 50% of expected data is missing"),
+        ("zh_hans", "MiniMax本周出现变化。", "有10%的预期采集时间缺少数据。", "超过50%的预期数据缺失"),
+        ("ja", "MiniMaxの話題が変化しました。", "予定収集時間の10%でデータが欠けています。",
+         "収集予定データの50%超が欠けています"),
+    ],
+)
+def test_collection_coverage_disclosure_follows_window_on_home_and_each(
+    request, settings, monkeypatch, locale, headline, disclosure, blanket,
+):
+    from playwright.sync_api import expect, sync_playwright
+
+    settings.SECURE_SSL_REDIRECT = False
+    live_server = request.getfixturevalue("live_server")
+
+    mini = _brand("minimax", "MiniMax")
+    deep = _brand("deepseek", "DeepSeek")
+    partial = _per_brand_run([mini, deep], workflow_key=HOURLY_WORKFLOW)
+    _record_collection_coverage(_per_brand_outcome(partial, mini), missing=10_000_000, omit_secondary=True)
+    _record_collection_coverage(_per_brand_outcome(partial, deep), missing=55_000_000)
+    assert activate_trend_narrative_run(partial.pk, now=NOW)
+    mostly_missing = _per_brand_run([mini, deep], cycle="mostly-missing", workflow_key=HOURLY_WORKFLOW)
+    mostly_missing.window_days = 7
+    mostly_missing.save(update_fields=["window_days"])
+    for brand in (mini, deep):
+        _record_collection_coverage(_per_brand_outcome(mostly_missing, brand), missing=55_000_000)
+    assert activate_trend_narrative_run(mostly_missing.pk, now=NOW)
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            cases = (
+                (f"/?locale={locale}&window=1", '[data-pw-window-btn="7"]', "minimax", "7"),
+                (f"/dashboard/each?brand=minimax&locale={locale}&window=1", '[data-pw-pulse-entry="deepseek"]', "deepseek", "1"),
+            )
+            for path, control, selected, window in cases:
+                assert page.goto(live_server.url + path, wait_until="domcontentloaded").ok
+                mini_card = page.locator('[data-pw-headline-item][data-pw-brand-key="minimax"]')
+                expect(mini_card.locator("[data-pw-headline-item-title]")).to_have_text(headline)
+                note = mini_card.locator("[data-pw-headline-coverage]")
+                expect(note).to_be_visible()
+                expect(note).to_have_text(disclosure)
+                expect(mini_card.locator("[data-pw-headline-detail]")).to_have_count(0)
+                page.locator(control).click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", window)
+                card = page.locator(f'[data-pw-headline-item][data-pw-brand-key="{selected}"]')
+                expect(card.locator("[data-pw-headline-item-title]")).to_have_text(blanket)
+                expect(card.locator("[data-pw-headline-coverage]")).to_have_count(0)
+                expect(card.locator("[data-pw-headline-detail]")).to_have_count(0)
+                back = '[data-pw-window-btn="1"]' if window == "7" else '[data-pw-pulse-entry="minimax"]'
+                page.locator(back).click()
+                expect(mini_card.locator("[data-pw-headline-item-title]")).to_have_text(headline)
+                expect(note).to_be_visible()
+                expect(note).to_have_text(disclosure)
+        finally:
+            browser.close()
+
+
+def test_stale_recap_discloses_its_own_coverage_and_current_coverage_separately():
+    from types import SimpleNamespace
+
+    from monitor.trend_narrative_projection import _per_brand_item
+
+    saved = SimpleNamespace(
+        pk=1, brand_id=None, status=BrandTrendNarrative.Status.APPROVED, run_id=1,
+        verified_at=NOW - timedelta(hours=1), attempted_at=NOW - timedelta(hours=1),
+        headline_en="An earlier, dated recap.", secondary_en="Older detail.", error_code="",
+        provenance={"collection_coverage": {"missing_microseconds": 45, "expected_microseconds": 100}},
+        localized_texts=SimpleNamespace(all=lambda: []),
+        _prefetched_objects_cache={"localized_subject_labels": []},
+    )
+    latest = SimpleNamespace(
+        pk=2, brand_id=None, status=BrandTrendNarrative.Status.HELD, last_good=saved, attempted_at=NOW,
+        error_code="critic_hold",
+        provenance={"collection_coverage": {"missing_microseconds": 10, "expected_microseconds": 100}},
+    )
+    card = _per_brand_item(latest, fallback_brand=None, brand_key="test", window_days=30,
+                           is_zh=False, now=NOW, config=_config(), hourly_facts_as_of=NOW)
+    assert card["headline"] == saved.headline_en
+    assert card["coverage_note"] == ("Saved recap: 45% of expected collection time is missing. "
+                                     "Current window: 10% of expected collection time is missing.")

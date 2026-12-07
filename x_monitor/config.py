@@ -774,6 +774,7 @@ class HeadlineNarrativeConfig(BaseModel):
     min_authors: int = Field(default=10, ge=1)
     contested_ratio: Decimal = Field(default=Decimal("0.80"), ge=0, le=1)
     minimum_coverage: Decimal = Field(default=Decimal("0.75"), ge=0, le=1)
+    long_window_allowance_bps: int = Field(default=100, ge=0, le=500)
     surging_ratio: Decimal = Field(default=Decimal("1.50"), ge=0)
     rising_ratio: Decimal = Field(default=Decimal("1.15"), ge=0)
     steady_ratio: Decimal = Field(default=Decimal("0.85"), ge=0)

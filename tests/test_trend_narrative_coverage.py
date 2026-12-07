@@ -16,12 +16,22 @@ ALPHA = frozenset({("A", "shared"), ("B1", "alpha query")})
 BETA = frozenset({("A", "shared"), ("C1", "beta query")})
 
 
+@pytest.mark.parametrize(
+    ("days", "allowance_minutes"),
+    [(1, 72), (3, 216), (7, 504), (30, 2160), (90, 3024), (365, 6984)],
+)
+def test_missing_time_allowance_uses_duration(days, allowance_minutes):
+    assert coverage.missing_time_allowance(timedelta(days=days)) == timedelta(
+        minutes=allowance_minutes
+    )
+
+
 @pytest.fixture
 def routes(monkeypatch):
     monkeypatch.setattr(coverage, "_query_routes", lambda: {"alpha": ALPHA, "beta": BETA})
 
 
-def _receipt(monkeypatch, targets, *, start, end, at, incomplete=()):
+def _receipt(monkeypatch, targets, *, start, end, at, incomplete=(), replay_window_id=None):
     calls = [
         SimpleNamespace(call_id=key, query_string=query) for key, query in sorted(targets)
     ]
@@ -34,7 +44,8 @@ def _receipt(monkeypatch, targets, *, start, end, at, incomplete=()):
         )
         for call in calls:
             scope = lineage.begin_call(
-                call, since_epoch=int(start.timestamp()), until_epoch=int(end.timestamp())
+                call, since_epoch=int(start.timestamp()), until_epoch=int(end.timestamp()),
+                replay_window_id=replay_window_id,
             )
             complete = call.call_id not in incomplete
             lineage.finish_call(
@@ -46,6 +57,22 @@ def _receipt(monkeypatch, targets, *, start, end, at, incomplete=()):
             )
         patch.setattr("django.utils.timezone.now", lambda: at)
         lineage.finish(success=not incomplete)
+
+
+def _backlog(monkeypatch, brand, *, start, end, call_id, kind, at=AS_OF):
+    with monkeypatch.context() as patch:
+        patch.setattr("django.utils.timezone.now", lambda: at)
+        return HarvestBacklogWindow.objects.create(
+            brand_id=brand,
+            call_id=call_id,
+            call_kind=kind,
+            query_id=call_id,
+            original_since=start,
+            original_until=end,
+            remaining_since=start,
+            remaining_until=end,
+            reason_code="incomplete",
+        )
 
 
 @pytest.mark.requires_postgres
@@ -64,44 +91,31 @@ def test_brand_routes_require_exact_receipts_and_only_relevant_backlog(monkeypat
     result = coverage.brand_window_coverage(
         ["alpha", "beta", "unmapped"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
     )
-    assert result == {
-        "alpha": {"state": "sufficient", "reason": "covered", "known_backlog_overlap": False},
-        "beta": {"state": "insufficient", "reason": "insufficient_history", "known_backlog_overlap": False},
-        "unmapped": {"state": "insufficient", "reason": "unresolved_collection_targets", "known_backlog_overlap": False},
+    assert result["alpha"] == {
+        "state": "sufficient", "reason": "covered", "known_backlog_overlap": False,
+        "covered_intervals": ((start, AS_OF),), "missing_microseconds": 0,
+        "expected_microseconds": 86_400_000_000, "allows_window_direction": True,
     }
+    assert result["beta"]["state"] == "partial"
+    assert result["beta"]["covered_intervals"] == ((start, middle),)
+    assert result["unmapped"]["reason"] == "mostly_missing"
 
-    def add_backlog(brand, *, call_id="C1", call_kind="brand_wide"):
-        HarvestBacklogWindow.objects.create(
-            brand_id=brand,
-            call_id=call_id,
-            call_kind=call_kind,
-            query_id="q",
-            original_since=start,
-            original_until=middle,
-            remaining_since=start,
-            remaining_until=middle,
-            reason_code="incomplete",
-        )
-
-    add_backlog("beta")
+    # The packed cursor happens to name alpha, but only beta requires its route.
+    _backlog(monkeypatch, "alpha", start=start, end=middle, call_id="C1", kind="brand_wide")
     result = coverage.brand_window_coverage(
         ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
     )
     assert result["alpha"]["state"] == "sufficient"
-    assert result["beta"]["reason"] == "known_backlog"
+    assert result["beta"]["state"] == "insufficient"
+    assert result["beta"]["known_backlog_overlap"]
 
-    add_backlog("*")
+    _backlog(monkeypatch, "*", start=start, end=middle, call_id="A", kind="account")
     result = coverage.brand_window_coverage(
         ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
     )
-    assert result["alpha"]["state"] == "sufficient"
-    assert result["beta"]["reason"] == "known_backlog"
-
-    add_backlog("*", call_id="A", call_kind="account")
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
-    )
-    assert all(item["reason"] == "known_backlog" for item in result.values())
+    assert result["alpha"]["covered_intervals"] == ((middle, AS_OF),)
+    assert result["alpha"]["reason"] == "known_backlog"
+    assert all(item["known_backlog_overlap"] for item in result.values())
 
 
 @pytest.mark.requires_postgres
@@ -121,8 +135,24 @@ def test_annual_coverage_requires_opening_history_and_in_time_complete_receipts(
             ["alpha"], facts_as_of=AS_OF, observed_at=observed_at, window_days=365
         )["alpha"]
 
-    assert result(OBSERVED)["reason"] == "insufficient_history"
+    assert result(OBSERVED)["reason"] == "mostly_missing"
     assert result(OBSERVED + timedelta(minutes=1))["state"] == "sufficient"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_annual_opening_gap_limits_direction_even_inside_allowance(monkeypatch, routes):
+    start = AS_OF - timedelta(days=365)
+    first_receipt = start + timedelta(days=2)
+    _receipt(monkeypatch, ALPHA, start=first_receipt, end=AS_OF, at=AS_OF)
+
+    result = coverage.brand_window_coverage(
+        ["alpha"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=365,
+    )["alpha"]
+
+    assert result["state"] == "partial"
+    assert result["covered_intervals"] == ((first_receipt, AS_OF),)
+    assert not result["allows_window_direction"]
 
 
 def test_packed_policy_attribution_matches_the_running_query_plan():
@@ -175,4 +205,117 @@ def test_documented_spam_exclusion_bridges_the_same_frozen_routes(monkeypatch, r
         ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
     )
     assert result["alpha"]["state"] == "sufficient"
-    assert result["beta"]["reason"] == "insufficient_history"
+    assert result["beta"]["reason"] == "mostly_missing"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_partial_route_overlap_and_half_window_stop(monkeypatch, routes):
+    start = AS_OF - timedelta(days=1)
+    middle = start + timedelta(hours=12)
+    _receipt(monkeypatch, {("A", "shared")}, start=start, end=AS_OF, at=AS_OF)
+    _receipt(monkeypatch, {("B1", "alpha query")}, start=start, end=middle, at=middle)
+    _receipt(
+        monkeypatch,
+        {("C1", "beta query")},
+        start=start,
+        end=middle - timedelta(seconds=1),
+        at=middle,
+    )
+
+    result = coverage.brand_window_coverage(
+        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
+    )
+
+    alpha = result["alpha"]
+    assert alpha["state"] == "partial"
+    assert alpha["covered_intervals"] == ((start, middle),)
+    assert alpha["missing_microseconds"] * 2 == alpha["expected_microseconds"]
+    assert not alpha["allows_window_direction"]
+    beta = result["beta"]
+    assert beta["state"] == "insufficient"
+    assert beta["reason"] == "mostly_missing"
+    assert beta["missing_microseconds"] * 2 > beta["expected_microseconds"]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_monthly_coverage_unions_receipts_and_subtracts_overlapping_brand_debt(monkeypatch, routes):
+    start = AS_OF - timedelta(days=30)
+    middle = start + timedelta(days=15)
+    gap_start, gap_end = middle + timedelta(hours=1), middle + timedelta(hours=3)
+    _receipt(
+        monkeypatch, ALPHA | BETA, start=start - timedelta(hours=3),
+        end=middle + timedelta(hours=1), at=middle + timedelta(hours=1),
+    )
+    _receipt(monkeypatch, ALPHA | BETA, start=middle, end=AS_OF, at=AS_OF)
+    _backlog(monkeypatch, "alpha", start=gap_start, end=gap_end, call_id="brand-account", kind="account")
+    _backlog(
+        monkeypatch, "alpha", start=gap_start + timedelta(minutes=30), end=gap_end,
+        call_id="other-account", kind="account",
+    )
+    _backlog(
+        monkeypatch, "*", start=middle, end=gap_start,
+        call_id="A", kind="account", at=OBSERVED + timedelta(seconds=1),
+    )
+
+    result = coverage.brand_window_coverage(
+        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=30,
+    )
+
+    assert result["alpha"]["covered_intervals"] == ((start, gap_start), (gap_end, AS_OF))
+    assert result["alpha"]["missing_microseconds"] == 7_200_000_000
+    assert result["alpha"]["allows_window_direction"]
+    assert result["beta"]["covered_intervals"] == ((start, AS_OF),)
+    assert result["beta"]["state"] == "sufficient"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_reconciled_exact_replay_widens_coverage_at_same_cutoff(monkeypatch, routes):
+    start = AS_OF - timedelta(days=1)
+    gap_start = start + timedelta(hours=7)
+    gap_end = gap_start + timedelta(hours=1)
+    _receipt(monkeypatch, ALPHA, start=start, end=gap_start, at=gap_start)
+    _receipt(monkeypatch, ALPHA, start=gap_end, end=AS_OF, at=AS_OF)
+    debt = _backlog(monkeypatch, "alpha", start=gap_start, end=gap_end, call_id="B1", kind="brand_wide")
+    settled = OBSERVED + timedelta(minutes=1)
+    _receipt(
+        monkeypatch, {("B1", "alpha query")}, start=gap_start, end=gap_end,
+        at=settled, replay_window_id=debt.pk,
+    )
+    _receipt(
+        monkeypatch, {("A", "shared")}, start=gap_start, end=gap_end,
+        at=settled, replay_window_id=debt.pk + 1,
+    )
+
+    def result(observed_at):
+        return coverage.brand_window_coverage(
+            ["alpha"], facts_as_of=AS_OF, observed_at=observed_at, window_days=1,
+        )["alpha"]
+
+    assert result(settled)["state"] == "partial"
+    debt.delete()
+    assert result(OBSERVED)["state"] == "partial"
+    assert result(settled)["state"] == "sufficient"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_monthly_direction_allowance_is_inclusive(monkeypatch, routes):
+    start = AS_OF - timedelta(days=30)
+    allowed_end = AS_OF - timedelta(hours=36)
+    _receipt(monkeypatch, {("A", "shared")}, start=start, end=AS_OF, at=AS_OF)
+    _receipt(monkeypatch, {("B1", "alpha query")}, start=start, end=allowed_end, at=AS_OF)
+    _receipt(
+        monkeypatch, {("C1", "beta query")}, start=start, end=allowed_end - timedelta(seconds=1),
+        at=AS_OF,
+    )
+
+    result = coverage.brand_window_coverage(
+        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=30,
+    )
+
+    assert {item["state"] for item in result.values()} == {"partial"}
+    assert result["alpha"]["allows_window_direction"]
+    assert not result["beta"]["allows_window_direction"]

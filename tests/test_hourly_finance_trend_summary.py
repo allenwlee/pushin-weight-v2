@@ -126,10 +126,12 @@ def test_short_annual_history_does_not_read_posts_or_admit_writes(monkeypatch):
 
     monkeypatch.setattr(trend_narrative_hourly_snapshot, "fetch_finance_observations", unexpected)
     monkeypatch.setattr(trend_narrative_hourly_snapshot, "_fetch_evidence_rows", unexpected)
+    before_snapshot = datetime.now(UTC)
     snapshot = trend_narrative_hourly_snapshot.build_hourly_snapshot(
-        365, as_of=cutoff, observed_at=cutoff + timedelta(minutes=10),
+        365, as_of=cutoff, observed_at=None,
         thresholds=tasks.TrendFactThresholds(), evidence_policy=tasks.EvidenceSelectionPolicy(),
     )
+    assert before_snapshot <= datetime.fromisoformat(snapshot["observed_at"]) <= datetime.now(UTC)
     assert [d["brand_key"] for d in snapshot["dossiers"]] == keys
     assert {d["outcome"] for d in snapshot["dossiers"]} == {"data_quality_unavailable"}
     assert tasks.build_editor_batches(snapshot) == []
@@ -137,13 +139,14 @@ def test_short_annual_history_does_not_read_posts_or_admit_writes(monkeypatch):
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db(transaction=True)
-def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(monkeypatch, partial):
     from core.models import Brand, Post, PostBrand, TrendNarrativeProviderCall
     from monitor import trend_narrative_coverage, views
     from monitor.trend_narrative_generation import PerBrandProviderResponse
 
     slot = datetime(2026, 12, 3, 16, tzinfo=UTC)
-    observed_at = slot + timedelta(minutes=10)
+    observed_at = slot + timedelta(minutes=20)
     cutoff = slot - timedelta(minutes=5)
     brand = Brand.objects.create(nickname="trend-test-brand", display_name_en="Trend Test Brand")
     arrivals = [
@@ -156,9 +159,24 @@ def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(mon
     PostBrand.objects.bulk_create([PostBrand(post=p, brand=brand) for p in arrivals])
     Post.objects.filter(pk=arrivals[0].pk).update(fetched_at=observed_at)
     Post.objects.filter(pk=arrivals[1].pk).update(fetched_at=observed_at + timedelta(minutes=1))
+    coverage = {"state": "sufficient", "reason": "covered"}
+    if partial:
+        # Two complete consecutive three-hour buckets are observed. The
+        # unfinished translation and unobserved half of the day are irrelevant.
+        more = [Post(tweet_id=f"partial-{hours}-{index}", text=f"Trend Test Brand reports feature {index}",
+                     created_at=cutoff - timedelta(hours=hours, minutes=index + 1))
+                for hours, size in ((4, 12), (1, 28)) for index in range(size)]
+        Post.objects.bulk_create(more)
+        PostBrand.objects.bulk_create([PostBrand(post=post, brand=brand) for post in more])
+        Post.objects.filter(pk__in=[post.pk for post in more]).update(fetched_at=observed_at)
+        expected = 24 * 60 * 60 * 1_000_000
+        coverage = {"state": "partial", "reason": "partial_coverage",
+                    "covered_intervals": ((cutoff - timedelta(hours=12), cutoff),),
+                    "missing_microseconds": expected // 2, "expected_microseconds": expected,
+                    "allows_window_direction": False}
     monkeypatch.setattr(views, "_live_brand_projection", lambda **kwargs: [{"nickname": brand.pk}])
     monkeypatch.setattr(trend_narrative_coverage, "brand_window_coverage", lambda keys, **kwargs: {
-        key: {"state": "sufficient", "reason": "covered"} for key in keys
+        key: coverage for key in keys
     })
     monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
     config = tasks._load_config().model_copy(update={
@@ -184,8 +202,8 @@ def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(mon
         if stage == "editor":
             d = envelope["analysis_packet"]["dossiers"][0]
             focus = d["finance_context"]["focus_window"]
-            headline = f"Posting rose during {focus['period_pt']}."
-            detail = "One post was collected in the selected window."
+            headline = f"{focus['claim_start_en']}." if partial else f"Posting rose during {focus['period_pt']}."
+            detail = "The comparison used adjacent periods." if partial else "One post was collected in the selected window."
             narrative = {"brand_key": brand.pk, "narrative_kind": "content_shift", "confidence": "medium",
                          "headline_proposition_ids": ["h"], "secondary_proposition_ids": ["s"],
                          "events": [], "propositions": []}
@@ -219,8 +237,13 @@ def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(mon
     assert run.facts_as_of == cutoff
     assert run.brand_manifest == [brand.pk]
     dossier = run.snapshot["dossiers"][0]
-    assert dossier["enrichment_coverage"]["total_post_count"] == 1
-    assert {source["post_id"] for source in dossier["evidence"]} == {arrivals[0].pk}
+    assert dossier["enrichment_coverage"]["total_post_count"] == (41 if partial else 1)
+    if partial:
+        assert dossier["finance_context"]["scope"] == "observed_intervals"
+        assert dossier["collection_coverage"]["omit_secondary"] is True
+    else:
+        assert {source["post_id"] for source in dossier["evidence"]} == {arrivals[0].pk}
+    assert arrivals[1].pk not in {source["post_id"] for source in dossier["evidence"]}
     call = TrendNarrativeProviderCall.objects.get(run=run)
     assert call.stage == "editor" and call.state == "reserved"
     assert call.request_packet["envelope"]["analysis_packet"]["finance_summary"]
@@ -236,7 +259,11 @@ def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(mon
     assert run.brand_narratives.get().status == "approved"
     assert list(run.provider_calls.order_by("pk").values_list("stage", flat=True)) == ["editor", "critic"]
     outcome = run.brand_narratives.get()
-    assert outcome.localized_texts.filter(sources__post=arrivals[0]).exists()
+    if partial:
+        assert outcome.provenance["collection_coverage"]["missing_microseconds"] == expected // 2
+        assert outcome.localized_texts.filter(sources__isnull=False).exists()
+    else:
+        assert outcome.localized_texts.filter(sources__post=arrivals[0]).exists()
 
     # With the same data cutoff and no newly observed or enriched source, the next
     # hour saves another outcome without spending a second provider call.
@@ -250,4 +277,115 @@ def test_hourly_snapshot_uses_receipt_cutoff_and_reserves_editor_before_rank(mon
     assert not later_run.provider_calls.exists()
     assert later_run.brand_narratives.get().provenance["reused_from_content_id"] == outcome.pk
     assert [kind for kind, _ in queued] == ["finalize"]
-    assert later_run.brand_narratives.get().localized_texts.filter(sources__post=arrivals[0]).exists()
+    assert later_run.brand_narratives.get().localized_texts.filter(sources__isnull=False).exists()
+
+
+def test_partial_curve_keeps_two_observed_peaks_without_measuring_across_gap():
+    from monitor.trend_narrative_facts import _WINDOW_SCHEDULES
+    from monitor.trend_narrative_hourly_snapshot import _partial_finance
+
+    cutoff = datetime(2026, 12, 4, tzinfo=UTC)
+    start = cutoff - timedelta(days=30)
+    series = []
+    for i, count in enumerate([12, 65, 14, 600, 15, 110, 19, 15, 12, 25]):
+        lower = start + timedelta(days=3 * i)
+        series.append({"start_at": lower.isoformat(),
+                       "end_at": (lower + timedelta(days=3)).isoformat(),
+                       "post_count": count})
+    coverage = {"covered_intervals": ((start, start + timedelta(days=9)),
+                                      (start + timedelta(days=12), cutoff)),
+                "allows_window_direction": False}
+    finance, rows = _partial_finance('minimax', {"series": series}, coverage,
+                                    _WINDOW_SCHEDULES[30], cutoff, tasks.TrendFactThresholds())
+    assert sum(row["post_count"] for row in rows) == sum(row["post_count"] for row in series) - 600
+    assert [peak["start_at"] for peak in finance["peak_windows"]] == [series[1]["start_at"], series[5]["start_at"]]
+    assert all(f["metric"] not in {"peak_post_rate", "overall_rate_change_pct"} for f in finance["facts"])
+    assert all(f["fact_scope"]["end_at"] <= series[3]["start_at"] or
+               f["fact_scope"]["start_at"] >= series[3]["end_at"] for f in finance["facts"])
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_partial_count_and_over_half_outcomes_are_saved_without_model_work(monkeypatch):
+    from core.models import Brand, Post, PostBrand
+    from monitor import trend_narrative_coverage, trend_narrative_hourly_snapshot, views
+
+    cutoff = datetime(2026, 12, 4, tzinfo=UTC)
+    expected = 24 * 60 * 60 * 1_000_000
+    keys = ['covered-half', 'missing-majority']
+    monkeypatch.setattr(views, '_live_brand_projection', lambda **kwargs: [{'nickname': key} for key in keys])
+    monkeypatch.setattr(trend_narrative_coverage, 'brand_window_coverage', lambda keys, **kwargs: {
+        'covered-half': {'state': 'partial', 'reason': 'partial_coverage', 'allows_window_direction': False,
+                         'covered_intervals': ((cutoff - timedelta(hours=12), cutoff),),
+                         'expected_microseconds': expected, 'missing_microseconds': expected // 2},
+        'missing-majority': {'state': 'insufficient', 'reason': 'mostly_missing', 'covered_intervals': (),
+                             'expected_microseconds': expected, 'missing_microseconds': expected // 2 + 1},
+    })
+    for key in keys:
+        brand = Brand.objects.create(nickname=key)
+        for ordinal, hours in enumerate((1, 19)):
+            post = Post.objects.create(tweet_id=f'{key}-{ordinal}', text='Observed post',
+                                       created_at=cutoff - timedelta(hours=hours, minutes=5))
+            Post.objects.filter(pk=post.pk).update(fetched_at=cutoff)
+            PostBrand.objects.create(brand=brand, post=post)
+    snapshot = trend_narrative_hourly_snapshot.build_hourly_snapshot(
+        1, as_of=cutoff, observed_at=cutoff, thresholds=tasks.TrendFactThresholds(),
+        evidence_policy=tasks.EvidenceSelectionPolicy(),
+    )
+    assert tasks.build_editor_batches(snapshot) == []
+    run = TrendNarrativeRun.objects.create(window_days=1, source_cycle_id='coverage-fallbacks',
+        workflow_key=HOURLY_WORKFLOW, facts_as_of=cutoff, packet_schema_version=3, snapshot=snapshot)
+    tasks._prepare_nonwriter_outcomes(run, now=cutoff)
+    counted = run.brand_narratives.get(brand_key_snapshot='covered-half')
+    mostly_missing = run.brand_narratives.get(brand_key_snapshot='missing-majority')
+    assert counted.provenance['observed_count']['post_count'] == 1
+    assert counted.provenance['collection_coverage']['missing_microseconds'] == expected // 2
+    assert mostly_missing.error_code == 'mostly_missing'
+    assert 'observed_count' not in mostly_missing.provenance
+    assert not run.provider_calls.exists()
+
+
+def test_partial_day_prefers_late_quarter_hour_move_to_older_coarse_shape():
+    from monitor.trend_narrative_facts import _WINDOW_SCHEDULES
+    from monitor.trend_narrative_hourly_snapshot import _partial_finance
+
+    cutoff = datetime(2026, 12, 4, tzinfo=UTC)
+    start = cutoff - timedelta(days=1)
+
+    def bucket(lower, seconds, count):
+        return {"start_at": lower.isoformat(), "end_at": (lower + timedelta(seconds=seconds)).isoformat(),
+                "post_count": count}
+
+    coarse = [bucket(start, 10800, 20), bucket(start + timedelta(hours=3), 10800, 60)]
+    late = cutoff - timedelta(minutes=30)
+    fine = [bucket(late, 900, 0), bucket(late + timedelta(minutes=15), 900, 35)]
+    coverage = {"covered_intervals": ((start, start + timedelta(hours=6)), (late, cutoff)),
+                "allows_window_direction": False}
+    finance, _ = _partial_finance('minimax', {"series": coarse, "fine": fine}, coverage,
+                                    _WINDOW_SCHEDULES[1], cutoff, tasks.TrendFactThresholds())
+    assert finance["focus_window"]["start_at"] == late.isoformat()
+    assert finance["focus_window"]["evidence_start_at"] == fine[-1]["start_at"]
+    assert finance["facts"][0]["metric"] == "observed_rate_delta"
+    assert finance["facts"][0]["source_value"] == "140.00"
+
+
+def test_partial_late_surge_keeps_earlier_quarters_in_the_same_climb():
+    from monitor.trend_narrative_facts import _WINDOW_SCHEDULES
+    from monitor.trend_narrative_hourly_snapshot import _partial_finance
+
+    cutoff = datetime(2026, 12, 4, tzinfo=UTC)
+    start = cutoff - timedelta(hours=3)
+    counts = [2, 25, 4, 5, 3, 8, 2, 4, 8, 16, 30, 50]
+    fine = []
+    for index, count in enumerate(counts):
+        lower = start + timedelta(minutes=15 * index)
+        fine.append({"start_at": lower.isoformat(), "end_at": (lower + timedelta(minutes=15)).isoformat(),
+                     "post_count": count})
+    coverage = {"covered_intervals": ((start, cutoff),), "allows_window_direction": False}
+    finance, _ = _partial_finance('minimax', {"fine": fine}, coverage,
+                                    _WINDOW_SCHEDULES[1], cutoff, tasks.TrendFactThresholds())
+    focus = finance["focus_window"]
+    assert focus["start_at"] == fine[6]["start_at"]
+    assert focus["evidence_start_at"] == fine[7]["start_at"]
+    assert focus["category_start_at"] == fine[-1]["start_at"]
+    assert focus["end_at"] == cutoff.isoformat()

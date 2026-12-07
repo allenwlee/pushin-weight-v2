@@ -711,3 +711,24 @@ msgstr "Source date"
 #: monitor/templates/monitor/_single_brand_chart.html
 msgid "Data through"
 msgstr "Data through"
+
+#: monitor/trend_narrative_projection.py
+msgid "Less than 0.1% of expected collection time is missing."
+msgstr "Less than 0.1% of expected collection time is missing."
+
+#: monitor/trend_narrative_projection.py
+#, python-format
+msgid "%(share)s of expected collection time is missing."
+msgstr "%(share)s of expected collection time is missing."
+
+#: monitor/trend_narrative_projection.py
+msgid "More than 50% of expected data is missing"
+msgstr "More than 50% of expected data is missing"
+
+#: monitor/trend_narrative_projection.py
+msgid "Current window"
+msgstr "Current window"
+
+#: monitor/trend_narrative_projection.py
+msgid "Saved recap"
+msgstr "Saved recap"

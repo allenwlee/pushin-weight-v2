@@ -143,7 +143,7 @@ def _pacific_range(start, end):
     )
 
 
-def _peak_category_comparison(facts, scopes, peak):
+def _peak_category_comparison(facts, scopes, peak, *, is_peak=True):
     """Compare like-for-like adjacent count intervals for the window maximum."""
     groups = {}
     for fact in facts:
@@ -177,13 +177,14 @@ def _peak_category_comparison(facts, scopes, peak):
     listed = ", ".join(changes[:-1]) + ", and " + changes[-1] if len(changes) > 1 else changes[0]
     days = (end - start).total_seconds() / 86400
     previous = f"the preceding {int(days)} days" if days.is_integer() and days > 1 else "the preceding block"
-    return {"fact_ids": ids, "text_en": f"From {previous} to the {peak['period_pt']} peak, {listed}."}
+    period_kind = "peak" if is_peak else "interval"
+    return {"fact_ids": ids, "text_en": f"From {previous} to the {peak['period_pt']} {period_kind}, {listed}."}
 
 
 def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_days: int | None = None) -> dict[str, Any]:
     result = pick(dossier, (
         "brand_key", "display_name_en", "display_name_zh_cn", "outcome",
-        "corpus_signals_status",
+        "corpus_signals_status", "collection_coverage",
     ))
     result["projection_version"] = PROJECTION_VERSION
     comparison = dossier.get("comparison_status") or {}
@@ -211,6 +212,8 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
     facts = []
     interval = dossier.get("source_row_provenance") or {}
     finance = dossier.get("finance_context") or {}
+    if finance.get("scope") == "observed_intervals":
+        result["enrichment_coverage"] = {}
     for fact in [*dossier.get("facts", []), *finance.get("facts", [])]:
         metric = str(fact.get("metric") or "")
         is_change = metric.endswith(("_change_pct", "_change_pp"))
@@ -226,7 +229,8 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
             "coverage": pick(current_coverage, ("status", "covered_post_count", "total_post_count")),
         }
         if supplied_scope:
-            scope = pick(supplied_scope, ("brand_key", "start_at", "end_at", "basis", "denominator"))
+            scope = pick(supplied_scope, ("brand_key", "start_at", "end_at", "baseline_start_at",
+                                          "baseline_end_at", "basis", "denominator"))
             scope["coverage"] = pick(supplied_scope.get("coverage") or {},
                                      ("status", "covered_post_count", "total_post_count"))
         elif is_change and scope.get("start_at") and scope.get("end_at"):
@@ -239,7 +243,7 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
         scopes[scope_ref] = scope
         projected = pick(fact, ("fact_id", "family", "metric", "label_key", "unit"))
         projected.update(value=fact.get("source_value", fact.get("current_value")), scope_ref=scope_ref)
-        if is_change:
+        if is_change or metric == "observed_rate_delta":
             projected.update(pick(fact, ("current_value", "baseline_value", "direction")))
         facts.append(projected)
     if rank:
@@ -263,11 +267,19 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
     if finance:
         result["finance_context"] = {
             "version": finance.get("version"),
+            **pick(finance, ("scope", "endpoint_direction_fact_id")),
             "historical_status": pick(finance.get("historical_status") or {}, (
                 "policy", "timezone", "state", "reason", "sample_size", "start_at", "end_at",
             )),
             "shape_status": pick(finance.get("shape_status") or {}, ("state", "reason", "completed_bucket_count")),
         }
+        endpoint = next((fact for fact in facts if fact["fact_id"] == finance.get("endpoint_direction_fact_id")), None)
+        if endpoint:
+            scope = scopes[endpoint["scope_ref"]]
+            result["finance_context"]["endpoint_periods_pt"] = [
+                _pacific_range(scope[lower], scope[upper])
+                for lower, upper in (("baseline_start_at", "baseline_end_at"), ("start_at", "end_at"))
+            ]
         if not rank:
             result["finance_context"]["phases"] = [
                 pick(phase, ("kind", "start_at", "end_at", "fact_ids", "provisional"))
@@ -277,7 +289,9 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
     if not rank and (finance.get("peak_windows") or finance.get("focus_window")):
         sources = {row["evidence_id"]: row for row in dossier.get("evidence", [])}
         peaks = []
+        category_scopes = {}
         maximum_ids = {f["fact_id"] for f in facts if f["metric"] == "peak_post_rate"}
+        observed_peak_ids = {f["fact_id"] for f in facts if f["metric"] == "observed_peak_post_rate"}
         windows = finance.get("peak_windows") or [finance["focus_window"]]
         for window in windows:
             peak = pick(window, ("start_at", "end_at", "fact_ids", "provisional", "evidence_ids"))
@@ -285,6 +299,10 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
             subject = (dossier.get("display_name_en") or dossier["brand_key"]) + " posting" if not peaks else "Volume"
             period = "24-hour" if window_days == 1 else f"{window_days}-day" if window_days else "window"
             movement = f"hit its {period} high" if maximum_ids.intersection(peak["fact_ids"]) else "peaked"
+            scoped_move = next((fact for fact in facts if fact["fact_id"] in peak["fact_ids"]
+                                and fact["metric"] in {"observed_rate_change_pct", "observed_rate_delta"}), None)
+            if scoped_move:
+                movement = {"increase": "rose", "decrease": "fell", "flat": "was steady"}[scoped_move["direction"]]
             peak["claim_start_en"] = f"{subject} {movement} {peak['period_pt']}"
             ref = window.get("announcement_id")
             if ref in sources:
@@ -295,15 +313,21 @@ def project_dossier(dossier: Mapping[str, Any], *, rank: bool = False, window_da
                 post = peak["announcement"]
                 peak["claim_start_en"] += f". On {post['posted_pt']}, {post['handle']}"
             peaks.append(peak)
+            if window.get("category_start_at"):
+                lower, upper = window["category_start_at"], peak["end_at"]
+                category_scopes[peak["start_at"]] = {"start_at": lower, "end_at": upper,
+                                                     "period_pt": _pacific_range(lower, upper)}
         if finance.get("peak_windows"):
             result["finance_context"]["peak_windows"] = peaks
         else:
             result["finance_context"]["focus_window"] = peaks[0]
-        maximum = next((p for p in peaks if maximum_ids.intersection(p["fact_ids"])), peaks[-1])
-        if maximum:
-            comparison = _peak_category_comparison(facts, scopes, maximum)
+        category_order = sorted(peaks, key=lambda peak: not (maximum_ids | observed_peak_ids).intersection(peak["fact_ids"]))
+        for peak in category_order:
+            measured = category_scopes.get(peak["start_at"])
+            comparison = _peak_category_comparison(facts, scopes, measured or peak, is_peak=not measured)
             if comparison:
                 result["finance_context"]["category_comparison"] = comparison
+                break
 
     result["corpus_signals"] = []
     for signal in dossier.get("corpus_signals", [])[:(3 if rank else 8)]:

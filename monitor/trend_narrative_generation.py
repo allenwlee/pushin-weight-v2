@@ -479,6 +479,16 @@ has an announcement, cite it and copy its handle and posted_pt exactly. Use
 that time for the account's announcement. In the secondary, copy the supplied
 category_comparison.text_en and bind all of its facts if present. Localize all
 sections and use events=[] for this chart recap.
+When finance_context.scope is observed_intervals, use the supplied dated
+claim_start_en for the focus or each peak. Keep the description inside those
+separately measured periods. Do not assert a whole-window count, maximum or
+movement through a gap. An overall observed direction is optional only if an
+endpoint_direction_fact_id is supplied and cited. Describe that comparison
+by copying both Pacific Time ranges from endpoint_periods_pt. For two peaks, the optional
+endpoint comparison follows the two required peak propositions as its own
+headline proposition. Bind only its endpoint fact and cite no posts for it. The application displays the
+collection disclosure. If there is no category comparison, use only a brief
+supported secondary detail and leave the category discussion out.
 """
 _PEAK_CRITIC_INSTRUCTION = "Review the two measured peaks and their separate source groups first.\n"
 
@@ -2373,6 +2383,25 @@ def _validate_peak_recap(narrative, dossier):
         return
     claims = {p["proposition_id"]: p for p in narrative["propositions"]}
     headline = [claims[key] for key in narrative["headline_proposition_ids"]]
+    if finance.get("scope") == "observed_intervals":
+        activity_ids = {key for claim in headline for key in claim["fact_ids"]}
+        prose = f'{narrative["headline_en"]} {narrative["secondary_en"]}'
+        if re.search(r"\b(?:(?:[0-9]+[- ]day|window|all[- ]time) (?:high|peak|maximum|record)|"
+                     r"(?:highest|record) (?:post(?:ing)? (?:count|rate|volume)|volume)|"
+                     r"(?:posts?|posting|volume) (?:hit|reached|set) (?:a |its )?record)\b", prose, re.I):
+            raise HeadlineGenerationError("partial_window_maximum_invalid", transport_completed=True)
+        if (re.search(r"\b(?:overall|across (?:the|all)|over (?:the |all )?(?:whole |full |past |last )?[0-9]+ (?:hours?|days?)|throughout)\b", prose, re.I)
+                and finance.get("endpoint_direction_fact_id") not in activity_ids):
+            raise HeadlineGenerationError("partial_window_direction_invalid", transport_completed=True)
+        endpoint_id = finance.get("endpoint_direction_fact_id")
+        periods = finance.get("endpoint_periods_pt", [])
+        for claim in headline:
+            if endpoint_id in claim["fact_ids"] and (
+                len(periods) != 2 or not all(period in claim["claim_en"] for period in periods)
+            ):
+                raise HeadlineGenerationError("partial_window_direction_invalid", transport_completed=True)
+        if focus and not narrative["headline_en"].startswith(focus["claim_start_en"]):
+            raise HeadlineGenerationError("partial_window_scope_invalid", transport_completed=True)
     if focus:
         reference = set(focus["fact_ids"])
         fact_ids = {key for claim in headline for key in claim["fact_ids"]}
@@ -2384,9 +2413,15 @@ def _validate_peak_recap(narrative, dossier):
         if post and (post["evidence_id"] not in cited or post["posted_pt"] not in narrative["headline_en"]
                      or post["handle"] not in narrative["headline_en"]):
             raise HeadlineGenerationError("focus_announcement_attribution_invalid", transport_completed=True)
-    elif len(headline) != len(peaks):
-        raise HeadlineGenerationError("peak_claim_count_invalid", transport_completed=True)
-    for peak, claim in zip(peaks or [], headline if peaks else [], strict=True):
+    else:
+        remaining = headline[len(peaks):]
+        endpoint_id = finance.get("endpoint_direction_fact_id")
+        if len(headline) < len(peaks) or (remaining and (
+            len(remaining) != 1 or not endpoint_id or remaining[0]["fact_ids"] != [endpoint_id]
+            or remaining[0]["evidence_ids"] or remaining[0]["output_section"] != "headline"
+        )):
+            raise HeadlineGenerationError("peak_claim_count_invalid", transport_completed=True)
+    for peak, claim in zip(peaks or [], headline[:len(peaks)] if peaks else [], strict=True):
         text = claim["claim_en"]
         allowed = set(peak.get("evidence_ids", []))
         cited = set(claim["evidence_ids"])

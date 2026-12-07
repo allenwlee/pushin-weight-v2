@@ -5713,6 +5713,14 @@ def chart_html(request: HttpRequest) -> HttpResponse:
             if filters.get("_unavailable_filters") else ""
         ),
     }
+    if request.GET.get("summary_coverage") != "1":
+        # Tabs with the prior script still require the original v3 item shape.
+        # Keep the disclosure as secondary text in those tabs.
+        for item in payload["trend_narrative"].get("items", ()):
+            if item["state"] == "observed_count":
+                item["state"] = "data_quality_unavailable"
+            note = item.get("coverage_note", "")
+            item["secondary"] = " ".join(filter(None, (note, item["secondary"]))) or item["state_label"]
     return render(
         request,
         "monitor/_home_chart.html",

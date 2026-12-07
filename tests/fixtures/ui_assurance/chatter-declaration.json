@@ -1,7 +1,7 @@
 {
   "schema_version": "bridgewright.assurance.declaration/v1",
   "profile": "stateful-ui-assurance/v1",
-  "source_revision": "worktree-sha256:1de6405da389f5630d1bff5f2b4688fe9eab2850ca9d61a7fa5e3685a2ae53f2",
+  "source_revision": "worktree-sha256:6acffa5f74023ba4ab8ad44c449cb9fe0fb5807c6321e6ce7acf1e15c25e5698",
   "fixture": {
     "path": "tests/fixtures/chatter_pools_contract.json",
     "sha256": "22a276b6db868f17c73669283584f7885da91e066ba075ecf64de2a57ba90ef1"
