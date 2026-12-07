@@ -274,3 +274,43 @@ def test_peak_recap_requires_separate_ordered_sources_dates_and_measured_categor
                        ("secondary_en", "Categories changed.")):
         with pytest.raises(HeadlineGenerationError, match="peak_"):
             _validate_peak_recap({**narrative, key: value}, dossier)
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+@pytest.mark.parametrize("window_days", (1, 7, 30))
+def test_scoped_counts_keep_half_open_buckets_and_brand_coverage(window_days):
+    from core.models import Account, Brand, Post, PostBrand
+
+    first = Brand.objects.create(nickname="scope-first")
+    second = Brand.objects.create(nickname="scope-second")
+    author = Account.objects.create(author_id="scope-author")
+    schedule = facts._WINDOW_SCHEDULES[window_days]
+    start = AS_OF - timedelta(days=window_days)
+    coarse = timedelta(seconds=schedule.coarse_bucket_seconds)
+    fine = timedelta(seconds=schedule.fine_bucket_seconds)
+    for index, (posted, fetched) in enumerate((
+        (start - timedelta(microseconds=1), AS_OF),
+        (start, AS_OF),
+        (start + fine - timedelta(microseconds=1), AS_OF),
+        (start + fine, AS_OF),
+        (start + coarse, AS_OF),
+        (start + coarse + fine, AS_OF + timedelta(seconds=1)),
+        (AS_OF, AS_OF),
+    )):
+        post = Post.objects.create(tweet_id=f"scope-post-{index}", author=author, created_at=posted)
+        Post.objects.filter(pk=post.pk).update(fetched_at=fetched)
+        PostBrand.objects.bulk_create([PostBrand(post=post, brand=brand) for brand in (first, second)])
+
+    observed = facts.fetch_finance_observations(
+        [first.pk, second.pk], window_days=window_days, as_of=AS_OF, include_fine=True,
+        verified_intervals={
+            first.pk: ((start, start + coarse),),
+            second.pk: ((start + coarse, start + 2 * coarse),),
+        },
+    )
+    assert [row["post_count"] for row in observed[first.pk]["series"]] == [3]
+    assert [row["post_count"] for row in observed[second.pk]["series"]] == [1]
+    assert [row["post_count"] for row in observed[first.pk]["fine"][:2]] == [2, 1]
+    assert [row["post_count"] for row in observed[second.pk]["fine"][:2]] == [1, 0]
+    assert all(not item["participation"] for item in observed.values())
