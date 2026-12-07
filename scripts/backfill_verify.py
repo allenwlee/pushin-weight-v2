@@ -55,7 +55,11 @@ def verify_posts(ids, *, cfg, since_epoch=None, until_epoch=None, collection_onl
             "translation_artifacts__texts",
         )
     posts = list(posts_query)
-    projections = {} if collection_only else read_post_content_many(posts)
+    translation_posts = [] if collection_only else [
+        post for post in posts
+        if getattr(post, "enrichment_state", None) and post.enrichment_state.translation_requested
+    ]
+    projections = read_post_content_many(translation_posts) if translation_posts else {}
     present_ids = {str(post.pk) for post in posts}
     errors = {str(i): ["post_missing"] for i in ids if str(i) not in present_ids}
     for post in posts:
@@ -91,34 +95,36 @@ def verify_posts(ids, *, cfg, since_epoch=None, until_epoch=None, collection_onl
                 errors[str(post.pk)] = sorted(set(reasons))
             continue
         state = getattr(post, "enrichment_state", None)
+        translation_requested = state is not None and state.translation_requested
         if (
             state is None
-            or state.translation_status != "succeeded"
+            or (translation_requested and state.translation_status != "succeeded")
             or state.classification_status != "succeeded"
         ):
             reasons.append("durable_enrichment_incomplete")
-        if not facts[str(post.pk)]["translation"]:
-            reasons.append("canonical_translation_invalid")
         if not facts[str(post.pk)]["classification"]:
             reasons.append("canonical_classification_invalid")
-        projection = projections[str(post.pk)]
-        if projection.literal_source != "normalized" or set(projection.literal) != {
-            "en",
-            "zh-cn",
-            "ja",
-        }:
-            reasons.append("application_literal_projection_incomplete")
-        if not _present(post.lang_detected):
-            reasons.append("detected_language_missing")
-        if not _present(post.text_en) or not _present(post.text_zh_cn):
-            reasons.append("legacy_literal_projection_incomplete")
-        artifacts = [
-            a
-            for a in post.translation_artifacts.all()
-            if a.is_current and a.state == "succeeded"
-        ]
-        if len(artifacts) != 1 or artifacts[0].model != cfg.llm.translator_model:
-            reasons.append("translation_model_or_current_identity_mismatch")
+        if translation_requested:
+            if not facts[str(post.pk)]["translation"]:
+                reasons.append("canonical_translation_invalid")
+            projection = projections[str(post.pk)]
+            if projection.literal_source != "normalized" or set(projection.literal) != {
+                "en",
+                "zh-cn",
+                "ja",
+            }:
+                reasons.append("application_literal_projection_incomplete")
+            if not _present(post.lang_detected):
+                reasons.append("detected_language_missing")
+            if not _present(post.text_en) or not _present(post.text_zh_cn):
+                reasons.append("legacy_literal_projection_incomplete")
+            artifacts = [
+                a
+                for a in post.translation_artifacts.all()
+                if a.is_current and a.state == "succeeded"
+            ]
+            if len(artifacts) != 1 or artifacts[0].model != cfg.llm.translator_model:
+                reasons.append("translation_model_or_current_identity_mismatch")
         states = {row.brand_id: row for row in post.classification_states.all()}
         canonical = (
             _parse_published_classifications(

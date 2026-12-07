@@ -11,6 +11,7 @@ from core.models import (
     CollectionRun,
     Post,
     PostBrandMention,
+    PostEnrichmentState,
     PostTranslationText,
 )
 from core.provider_batches import record_post_membership
@@ -65,6 +66,9 @@ def accepted(native):
     CollectionObservation.objects.all().delete()
     Post.objects.all().delete()
     ingest(cfg, ids)
+    assert PostEnrichmentState.objects.filter(post_id__in=ids).update(
+        translation_requested=True
+    ) == len(ids)
     with transaction.atomic():
         record_post_membership(CollectionRun.objects.get(job=job), None, ids)
     provider = DirectProvider()
@@ -73,6 +77,9 @@ def accepted(native):
         if result["status"] == "completed":
             break
     assert result["status"] == "completed", result
+    assert PostEnrichmentState.objects.filter(
+        post_id__in=ids, translation_requested=True, translation_status="succeeded"
+    ).count() == len(ids)
     return ids, cfg
 
 
@@ -235,3 +242,22 @@ def test_collection_window_accepts_only_complete_durable_zero_results(native, br
         result = verify_collection_window(job.pk, cfg=cfg)
         assert result["status"] == "verified"
         assert result["checked_posts"] == 0 and result["zero_results"]
+
+
+def test_verifier_accepts_classification_without_unrequested_translation(accepted):
+    ids, cfg = accepted
+    post = Post.objects.get(pk=ids[0])
+    post.translation_artifacts.all().delete()
+    Post.objects.filter(pk=post.pk).update(text_en="", text_zh_cn="", lang_detected="")
+    state = post.enrichment_state
+    state.translation_requested = False
+    state.translation_status = "pending"
+    state.save(update_fields=["translation_requested", "translation_status"])
+
+    assert verify_posts(ids, cfg=cfg)["errors"] == {}
+
+    state.classification_status = "failed"
+    state.save(update_fields=["classification_status"])
+    assert verify_posts(ids, cfg=cfg)["errors"] == {
+        str(post.pk): ["durable_enrichment_incomplete"],
+    }
