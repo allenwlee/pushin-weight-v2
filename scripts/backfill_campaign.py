@@ -57,6 +57,7 @@ from monitor.backfill_enrichment import (
     execute_enrichment,
     policy_snapshot,
 )
+from monitor.backfill_prefetch import has_unconsumed_replayable_pages
 from scripts.backfill_targeted import advance_targeted
 from scripts.backfill_verify import verify_collection_window, verify_window
 from x_monitor.deepinfra import DEEPINFRA_ON_DEMAND_KEY_ENV, resolve_api_key
@@ -545,32 +546,48 @@ def _collect_window(window, *, frozen, cfg, collection_options=None, legacy_eval
         job.refresh_from_db()
         if legacy_evaluate_at_end is None and (report.get("scope_errors") or report.get("global_failure")):
             raise RuntimeError("collection_scope_errors")
-        if report.get("state") == "waiting_for_live_writer":
-            emit("WAITING_FOR_LIVE_WRITER", {"job_id": str(job.pk)})
-            # A first invocation has no last_attempt yet. Intentional yielding
-            # is not a stalled collection; the hard deadline above still applies.
-            _wait(15)
-            idle_since = time.monotonic()
-            continue
-        emit(
-            "COLLECTION",
-            {
-                k: v
-                for k, v in report.items()
-                if k not in {"recovered_post_ids", "usage"}
-            },
-        )
-        if job.state == "completed" or report.get("collection_drained"):
+        waiting_for_writer = report.get("state") == "waiting_for_live_writer"
+        if not waiting_for_writer or "run_id" in report:
+            emit(
+                "COLLECTION",
+                {
+                    k: v
+                    for k, v in report.items()
+                    if k not in {"recovered_post_ids", "usage"}
+                },
+            )
+        if not waiting_for_writer and (job.state == "completed" or report.get("collection_drained")):
             if report.get("rare_gate_pending"):
                 if legacy_evaluate_at_end is None:
                     raise RuntimeError("collection_rare_gate_pending")
                 issues.append({"phase": "collection", "error_code": "rare_gate_pending"})
             break
-        if job.last_attempt.scopes.filter(outcome="blocked").exists():
-            raise RuntimeError("collection_cursor_blocked")
-        if report.get("cumulative_api_requests", 0) >= window["maximum_api_requests"]:
-            raise RuntimeError("collection_request_allowance_exhausted")
-        if report.get("usage", {}).get("api_requests", 0) or report.get("usage", {}).get("llm_requests", 0):
+        if not waiting_for_writer or "run_id" in report:
+            if job.last_attempt_id and CollectionScopeRun.objects.filter(
+                run_id=job.last_attempt_id, outcome="blocked",
+            ).exists():
+                raise RuntimeError("collection_cursor_blocked")
+            if (
+                report.get("cumulative_api_requests", 0) >= window["maximum_api_requests"]
+                and not report.get("collection_drained")
+                and not has_unconsumed_replayable_pages(job.pk, job.last_attempt_id)
+            ):
+                raise RuntimeError("collection_request_allowance_exhausted")
+        if waiting_for_writer:
+            emit("WAITING_FOR_LIVE_WRITER", {"job_id": str(job.pk)})
+            # A first invocation has no last_attempt yet. Intentional yielding
+            # is not a stalled collection; the hard deadline above still applies.
+            _wait(2 if collection_options is not None else 15)
+            idle_since = time.monotonic()
+            continue
+        prefetch_metrics = report.get("prefetch") or {}
+        if (
+            report.get("usage", {}).get("api_requests", 0)
+            or report.get("usage", {}).get("llm_requests", 0)
+            or prefetch_metrics.get("captured_pages", 0)
+            or prefetch_metrics.get("replayed_pages", 0)
+            or (report.get("state") == "waiting_for_provider" and job.next_retry_at is not None)
+        ):
             idle_since = time.monotonic()
         elif time.monotonic() - idle_since > 900:
             raise RuntimeError("collection_no_progress_15_minutes")

@@ -11,6 +11,10 @@ from typing import Any
 class BackfillBudgetExhausted(RuntimeError):
     """A physical request cannot fit the operator's remaining allowance."""
 
+    def __init__(self, message: str, *, reason: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message)
+
 
 class BackfillBudget:
     def __init__(
@@ -30,6 +34,7 @@ class BackfillBudget:
         self._api_responses: list[dict[str, Any]] = []
         self._model_responses: list[dict[str, Any]] = []
         self._writer_identity: tuple[str, int, int] | None = None
+        self._writer_owner_thread: int | None = None
 
     @property
     def remaining_seconds(self) -> float:
@@ -55,19 +60,24 @@ class BackfillBudget:
         self._yield_to_live_writer()
         with self._lock:
             if self.remaining_seconds <= timeout_seconds:
-                raise BackfillBudgetExhausted("backfill API deadline exhausted")
+                raise BackfillBudgetExhausted("backfill API deadline exhausted", reason="deadline")
             if self._api_requests >= self._api_limit:
-                raise BackfillBudgetExhausted("backfill API request cap exhausted")
+                raise BackfillBudgetExhausted("backfill API request cap exhausted", reason="request_cap")
             self._api_requests += 1
 
     def claim_llm_request(self, timeout_seconds: float = 0) -> None:
         self._yield_to_live_writer()
         with self._lock:
             if self.remaining_seconds <= timeout_seconds:
-                raise BackfillBudgetExhausted("backfill model deadline exhausted")
+                raise BackfillBudgetExhausted("backfill model deadline exhausted", reason="deadline")
             if self._llm_requests >= self._llm_limit:
-                raise BackfillBudgetExhausted("backfill model request cap exhausted")
+                raise BackfillBudgetExhausted("backfill model request cap exhausted", reason="request_cap")
             self._llm_requests += 1
+
+    def clear_writer_identity(self) -> None:
+        with self._lock:
+            self._writer_identity = None
+            self._writer_owner_thread = None
 
     def _yield_to_live_writer(self) -> None:
         from monitor.run_lock import (
@@ -76,11 +86,24 @@ class BackfillBudget:
         )
 
         # Carry the owning lease into provider worker threads, whose ContextVars
-        # do not inherit the caller's context. The shared budget precedes HTTP.
-        if self._writer_identity is None:
-            self._writer_identity = background_writer_identity()
-        if self._writer_identity is not None and backfill_yield_requested(self._writer_identity):
-            raise BackfillBudgetExhausted("backfill yielding to queued live harvest")
+        # do not inherit the caller's context. When the owning thread itself has
+        # exited harvest_writer_lock, clear the stale lease so decoupled capture
+        # outside the writer lock is never blocked by an earlier page's identity.
+        current = background_writer_identity()
+        tid = threading.get_ident()
+        with self._lock:
+            if current is not None:
+                self._writer_identity = current
+                self._writer_owner_thread = tid
+                active = current
+            elif self._writer_owner_thread == tid:
+                self._writer_identity = None
+                self._writer_owner_thread = None
+                active = None
+            else:
+                active = self._writer_identity
+        if active is not None and backfill_yield_requested(active):
+            raise BackfillBudgetExhausted("backfill yielding to queued live harvest", reason="live_yield")
 
     def record_api_response(self, response: dict[str, Any]) -> None:
         with self._lock:

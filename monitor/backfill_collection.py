@@ -50,7 +50,7 @@ from monitor.backfill_resources import (
     BackfillContext,
     bounded_backfill_config,
 )
-from monitor.run_lock import harvest_writer_lock
+from monitor.run_lock import backfill_yield_requested, harvest_writer_lock
 from x_monitor.config import load_config
 from x_monitor.queries import query_size_bytes
 from x_monitor.twitterapi_credentials import (
@@ -78,18 +78,29 @@ class BackfillProviderSafetyError(CommandError):
         super().__init__(f"collection_provider_{'safety' if self.permanent else 'rate_limited'}_http_{status}")
 
 
+_MISSING_SETTING = object()
+
+
 @contextmanager
-def _brand_scope(brands):
-    missing = object()
-    previous = getattr(settings, "X_MONITOR_CYCLE_BRAND_FILTER", missing)
-    settings.X_MONITOR_CYCLE_BRAND_FILTER = ",".join(brands)
+def _cycle_settings(**overrides):
+    saved = {name: getattr(settings, name, _MISSING_SETTING) for name in overrides}
+    for name, value in overrides.items():
+        setattr(settings, name, value)
     try:
         yield
     finally:
-        if previous is missing:
-            delattr(settings, "X_MONITOR_CYCLE_BRAND_FILTER")
-        else:
-            settings.X_MONITOR_CYCLE_BRAND_FILTER = previous
+        for name, value in saved.items():
+            if value is _MISSING_SETTING:
+                if hasattr(settings, name):
+                    delattr(settings, name)
+            else:
+                setattr(settings, name, value)
+
+
+@contextmanager
+def _brand_scope(brands):
+    with _cycle_settings(X_MONITOR_CYCLE_BRAND_FILTER=",".join(brands)):
+        yield
 
 
 def config_digest(cfg, *, version=ADAPTER_VERSION):
@@ -890,7 +901,11 @@ def _select_prefetch(*, direct_staging, has_prefetch, collection_options, force_
 
 
 def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_options=None):
-    from monitor.backfill_prefetch import Prefetcher, PrefetchOptions
+    from monitor.backfill_prefetch import (
+        Prefetcher,
+        PrefetchOptions,
+        has_prefetchable_work,
+    )
     from monitor.cycle import CycleRunner
 
     options = PrefetchOptions.parse(collection_options)
@@ -921,18 +936,31 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
         raise BackfillProviderSafetyError(429, retry_after_seconds=min(300, remaining))
     # Resolve the configured ordered providers before claiming work or HTTP.
     from x_monitor.x_client import XClient
-    XClient.from_env(TwitterApiCredentialPurpose.ON_DEMAND)
+    router = XClient.from_env(TwitterApiCredentialPurpose.ON_DEMAND)
     seconds = job.budgets["seconds"]
     if scope.get("deadline") and any(not unit.get("enumeration_complete") for unit in scope["units"]):
         seconds = min(seconds, (datetime.fromisoformat(scope["deadline"]) - datetime.now(UTC)).total_seconds())
     require(seconds > 0, "campaign deadline exhausted")
-    # A legacy continuation copies its saved scopes when claimed. Yield before
-    # creating that attempt, rather than multiplying checkpoints while live
-    # harvesting owns the writer. Per-page locking below still handles a live
-    # arrival between this nonblocking admission probe and the next page.
+    # Yield before claiming an attempt when live owns the writer and no
+    # decoupled archive capture can proceed, avoiding empty continuation runs.
+    live_writer_busy = False
     with harvest_writer_lock(execution_mode="backfill", entrypoint="management.backfill.job") as lease:
         if not lease.acquired:
-            return {"job_id": str(job.pk), "state": "waiting_for_live_writer"}
+            if (
+                use_prefetch
+                and not direct_staging
+                and has_prefetchable_work(
+                    job,
+                    scope,
+                    options,
+                    retry_blocked=retry_blocked,
+                    seconds=seconds,
+                    router=router,
+                )
+            ):
+                live_writer_busy = True
+            else:
+                return {"job_id": str(job.pk), "state": "waiting_for_live_writer"}
     claim = claim_job(job.pk, invocation_id=str(uuid4()), manual_authorized=True,
                       continue_from=job.last_attempt_id, typed=True)
     budget = DurableBudget(claim, job, seconds)
@@ -944,6 +972,12 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
     retry_at = None
     prefetch = None
     pages = None
+    lock_timing = {
+        "writer_lock_acquisitions": 0,
+        "writer_lock_contentions": int(live_writer_busy),
+        "writer_lock_hold_seconds": 0.0,
+        "apply_seconds": 0.0,
+    }
     try:
         if not CollectionScopeRun.objects.filter(run_id=claim.run_id, scope_kind="x_query").exists():
             import_scope_checkpoints(
@@ -972,64 +1006,98 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
                 from monitor.backfill_staging import StagingPrefetcher
                 prefetch = StagingPrefetcher(claim, job, budget, options)
             else:
-                prefetch = Prefetcher(claim, job, budget, options)
+                prefetch = Prefetcher(
+                    claim,
+                    job,
+                    budget,
+                    options,
+                    writer_busy=live_writer_busy,
+                    router=router,
+                    min_5xx_started_at=datetime.now(UTC) if retry_blocked else None,
+                )
             pages = prefetch.pages(deferred_scopes)
         else:
             pages = serial_scopes()
+        archive_prefetch = prefetch is not None and not direct_staging
         for scoped, capture in pages:
+            owner = x_scope_ownership(scoped)
+            seen_cursors = scoped.recorded_cursors
+            yield_after_page = False
             with harvest_writer_lock(execution_mode="backfill", entrypoint="management.backfill.job") as lease:
                 if not lease.acquired:
+                    lock_timing["writer_lock_contentions"] += 1
+                    if archive_prefetch:
+                        prefetch.note_writer_busy()
+                        continue
                     break
-                owner = x_scope_ownership(scoped)
-                settings.X_MONITOR_CYCLE_SINCE_TIME = owner["since_epoch"]
-                settings.X_MONITOR_CYCLE_UNTIL_TIME = owner["until_epoch"]
-                settings.X_MONITOR_CYCLE_LIMIT_PER_CALL = 20
-                settings.X_MONITOR_CYCLE_MAX_PAGES_PER_CALL = 1
-                settings.X_MONITOR_CYCLE_BRAND_FILTER = ",".join(scope["brands"]) or None
-                page = PageCheckpoint(claim, scoped, budget, capture=capture)
-                context = BackfillContext(
-                    budget=budget, cursor=scoped.cursor, seen_cursors=scoped.recorded_cursors,
-                    enrichment_limit=0, query_override=owner["query"], page_writer=page.persist,
-                    match_scheduled_policy=current_policy,
-                    author_contexts=scope.get("author_scope", {}).get("contexts") if current_policy else None,
-                    rare_page_writer=page.persist_rare if current_policy else None,
-                    captured_pages=capture.pages() if capture is not None else None,
-                )
+                if archive_prefetch:
+                    prefetch.note_yield_entered()
+                lock_started = time.monotonic()
+                lock_timing["writer_lock_acquisitions"] += 1
                 try:
-                    stats = CycleRunner(cfg=cfg, cycle_kind="backfill", dry_run=False,
-                                        _backfill_call_ids=[owner["call_id"]], _backfill_context=context,
-                                        _relevancy_llm_call=budget.relevance(cfg) if current_policy and not force_twexapi else None,
-                                        _max_llm_calls=0 if force_twexapi else budget.remaining_llm_calls).run()
-                except (StaleClaim, BackfillBudgetExhausted):
-                    raise
-                except Exception as exc:  # noqa: BLE001 - retain this scope and continue independent queries
-                    error = error or exc
-                    deferred_scopes.add(scoped.scope_key)
-                    scope_errors.append({"scope_key": scoped.scope_key, "error": type(exc).__name__})
-                    continue
-                page.empty(stats)
-                progress = next((call.get("backfill_progress", {}) for call in stats.get("calls", [])
-                                 if call.get("backfill_progress", {}).get("response_status_code") in GLOBAL_PROVIDER_STATUSES), None)
-                if progress is not None:
-                    http_status = progress["response_status_code"]
-                    delay = progress.get("retry_after_seconds", 30) if http_status == 429 else None
-                    error = BackfillProviderSafetyError(http_status, retry_after_seconds=delay)
-                    global_failure = {"scope_key": scoped.scope_key, "response_status_code": http_status,
-                                      "permanent": error.permanent, "retry_after_seconds": delay}
-                    page.failed(progress)
-                    scope_errors.append(global_failure)
-                    if delay is not None:
-                        retry_at = datetime.now(UTC) + timedelta(seconds=delay)
-                    break
-                if stats.get("status") in {"aborted", "degraded"} or any(
-                    call.get("status") in {"error", "persist_incomplete", "length_cap_exceeded"}
-                    for call in stats.get("calls", [])
-                ):
-                    error = error or CommandError("shared backfill runner failed; committed pages retained")
-                    deferred_scopes.add(scoped.scope_key)
-                    scope_errors.append({"scope_key": scoped.scope_key, "errors": stats.get("errors", [])})
-                    if any("XClientAuthError" in str(item) for item in stats.get("errors", [])):
-                        break
+                    with _cycle_settings(
+                        X_MONITOR_CYCLE_SINCE_TIME=owner["since_epoch"],
+                        X_MONITOR_CYCLE_UNTIL_TIME=owner["until_epoch"],
+                        X_MONITOR_CYCLE_LIMIT_PER_CALL=20,
+                        X_MONITOR_CYCLE_MAX_PAGES_PER_CALL=1,
+                        X_MONITOR_CYCLE_BRAND_FILTER=",".join(scope["brands"]) or None,
+                    ):
+                        page = PageCheckpoint(claim, scoped, budget, capture=capture)
+                        context = BackfillContext(
+                            budget=budget, cursor=scoped.cursor, seen_cursors=seen_cursors,
+                            enrichment_limit=0, query_override=owner["query"], page_writer=page.persist,
+                            match_scheduled_policy=current_policy,
+                            author_contexts=scope.get("author_scope", {}).get("contexts") if current_policy else None,
+                            rare_page_writer=page.persist_rare if current_policy else None,
+                            captured_pages=capture.pages() if capture is not None else None,
+                        )
+                        apply_started = time.monotonic()
+                        try:
+                            stats = CycleRunner(cfg=cfg, cycle_kind="backfill", dry_run=False,
+                                                _backfill_call_ids=[owner["call_id"]], _backfill_context=context,
+                                                _relevancy_llm_call=budget.relevance(cfg) if current_policy and not force_twexapi else None,
+                                                _max_llm_calls=0 if force_twexapi else budget.remaining_llm_calls).run()
+                        except (StaleClaim, BackfillBudgetExhausted):
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - retain this scope and continue independent queries
+                            error = error or exc
+                            deferred_scopes.add(scoped.scope_key)
+                            scope_errors.append({"scope_key": scoped.scope_key, "error": type(exc).__name__})
+                            continue
+                        finally:
+                            lock_timing["apply_seconds"] += time.monotonic() - apply_started
+                        page.empty(stats)
+                        if archive_prefetch and page.written:
+                            prefetch.note_page_applied(capture)
+                        progress = next((call.get("backfill_progress", {}) for call in stats.get("calls", [])
+                                         if call.get("backfill_progress", {}).get("response_status_code") in GLOBAL_PROVIDER_STATUSES), None)
+                        if progress is not None:
+                            http_status = progress["response_status_code"]
+                            delay = progress.get("retry_after_seconds", 30) if http_status == 429 else None
+                            error = BackfillProviderSafetyError(http_status, retry_after_seconds=delay)
+                            global_failure = {"scope_key": scoped.scope_key, "response_status_code": http_status,
+                                              "permanent": error.permanent, "retry_after_seconds": delay}
+                            page.failed(progress)
+                            scope_errors.append(global_failure)
+                            if delay is not None:
+                                retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+                            break
+                        if stats.get("status") in {"aborted", "degraded"} or any(
+                            call.get("status") in {"error", "persist_incomplete", "length_cap_exceeded"}
+                            for call in stats.get("calls", [])
+                        ):
+                            error = error or CommandError("shared backfill runner failed; committed pages retained")
+                            deferred_scopes.add(scoped.scope_key)
+                            scope_errors.append({"scope_key": scoped.scope_key, "errors": stats.get("errors", [])})
+                            if any("XClientAuthError" in str(item) for item in stats.get("errors", [])):
+                                break
+                        if archive_prefetch and backfill_yield_requested():
+                            yield_after_page = True
+                finally:
+                    budget.clear_writer_identity()
+                    lock_timing["writer_lock_hold_seconds"] += time.monotonic() - lock_started
+            if yield_after_page:
+                prefetch.note_writer_busy()
         if current_policy and not CollectionScopeRun.objects.filter(
             run_id=claim.run_id, scope_kind="x_query", enumeration_complete=False,
         ).exists():
@@ -1052,14 +1120,18 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
     except ValueError as exc:
         error = error or exc
         report = {"collection_drained": False, "reconciliation_error": str(exc)}
+    lock_timing["writer_lock_hold_seconds"] = round(lock_timing["writer_lock_hold_seconds"], 4)
+    lock_timing["apply_seconds"] = round(lock_timing["apply_seconds"], 4)
     report.update({"usage": budget.snapshot(), "revision": os.environ.get("RENDER_GIT_COMMIT"),
-                   "scope_errors": scope_errors})
+                   "scope_errors": scope_errors, "lock_timing": lock_timing})
     if prefetch is not None:
         report["prefetch"] = prefetch.metrics
         if error is None and getattr(prefetch, "retry_at", None):
             retry_at = prefetch.retry_at
             report["state"] = "waiting_for_provider"
             report["retry_at"] = retry_at.isoformat()
+        elif error is None and getattr(prefetch, "waiting_for_live_writer", False):
+            deferred_state = "waiting_for_live_writer"
     if global_failure is not None:
         report["global_failure"] = global_failure
     if deferred_state and error is None:

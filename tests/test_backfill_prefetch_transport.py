@@ -28,12 +28,22 @@ def test_captured_page_rejects_provider_error():
 @pytest.mark.parametrize("options", [
     {"concurrency": 0}, {"concurrency": 21}, {"concurrency": True},
     {"starts_per_second": 0}, {"starts_per_second": float("nan")},
-    {"unknown": 1},
+    {"max_buffered_pages": 0}, {"max_buffered_pages": 501}, {"max_buffered_pages": True},
+    {"max_buffered_pages": 1.5}, {"unknown": 1},
 ])
 def test_execution_preferences_fail_before_any_transport(options):
     from monitor.backfill_prefetch import PrefetchOptions
     with pytest.raises(ValueError):
         PrefetchOptions.parse(options)
+
+
+def test_execution_preferences_accept_bounded_buffer_pages():
+    from monitor.backfill_prefetch import PrefetchOptions
+
+    default = PrefetchOptions.parse()
+    assert default.max_buffered_pages == 60
+    custom = PrefetchOptions.parse({"concurrency": 4, "starts_per_second": 4, "max_buffered_pages": 25})
+    assert custom.concurrency == 4 and custom.starts_per_second == 4 and custom.max_buffered_pages == 25
 
 
 @pytest.mark.parametrize("slow_part", ["headers", "body"])
