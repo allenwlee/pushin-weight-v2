@@ -17,9 +17,6 @@ logger = logging.getLogger(__name__)
 ACTOR = "pulse-intake"
 REASON = "Ordinary intake conclusion"
 _INACTIVE = {"non_release", "scam", "superseded"}
-# Two-step rollout (#34): Step 1 deploys binding_review readers with writes off;
-# Step 2 flips this to True once Step 1 is live on production.
-INTAKE_REVIEWS_ENABLED = False
 
 
 def qualified_product_name(finding, anchor, product=None):
@@ -180,8 +177,6 @@ def record_intake_conclusion(*, dossier, anchor, finding, product, identity_clai
     """
     from core.product_release_pipeline import review_release
 
-    if not INTAKE_REVIEWS_ENABLED:
-        return None
     if dossier.merged_into_id or binding_review(dossier):
         return None
     latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
