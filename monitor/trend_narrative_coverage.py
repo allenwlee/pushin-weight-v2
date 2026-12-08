@@ -86,18 +86,25 @@ WITH targets AS MATERIALIZED (
     SELECT run.id, run.job_id
     FROM (SELECT DISTINCT job_id FROM targets) owners
     CROSS JOIN LATERAL (
-        SELECT id, job_id, completed_at
+        SELECT id, job_id, status, completed_at, updated_at, lease_expires_at
         FROM collection_runs
         WHERE job_id = owners.job_id
           AND scheduled_slot_at <= %s
           AND status <> 'running'
         OFFSET 0
     ) run
-    WHERE COALESCE(run.completed_at, (
-        SELECT attempt.finished_at FROM collection_attempts attempt
-        WHERE attempt.run_id = run.id AND attempt.finished_at IS NOT NULL
-        ORDER BY attempt.ordinal DESC LIMIT 1
-    )) BETWEEN %s AND %s
+    WHERE COALESCE(
+        run.completed_at,
+        (
+            SELECT attempt.finished_at FROM collection_attempts attempt
+            WHERE attempt.run_id = run.id AND attempt.finished_at IS NOT NULL
+            ORDER BY attempt.ordinal DESC LIMIT 1
+        ),
+        CASE
+            WHEN run.status = 'interrupted'
+            THEN GREATEST(run.updated_at, run.lease_expires_at)
+        END
+    ) BETWEEN %s AND %s
 ), receipts AS (
     SELECT target.route_id, scope.requested_start_at AS lower_at,
            scope.requested_end_at AS upper_at

@@ -319,3 +319,70 @@ def test_monthly_direction_allowance_is_inclusive(monkeypatch, routes):
     assert {item["state"] for item in result.values()} == {"partial"}
     assert result["alpha"]["allows_window_direction"]
     assert not result["beta"]["allows_window_direction"]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_interrupted_run_counts_completed_scopes_only_once_settled(monkeypatch, routes):
+    from core.models import CollectionRun
+
+    start = AS_OF - timedelta(days=1)
+    middle = AS_OF - timedelta(hours=12)
+    _receipt(monkeypatch, ALPHA | BETA, start=start, end=middle, at=middle)
+
+    # Simulate a cycle that completed A and B1, left C1 incomplete, and then expired
+    # its lease (status='interrupted', completed_at=None, attempt.finished_at=None).
+    calls = [SimpleNamespace(call_id=key, query_string=query) for key, query in sorted(ALPHA | BETA)]
+    with monkeypatch.context() as patch:
+        patch.setattr("django.utils.timezone.now", lambda: AS_OF - timedelta(minutes=1))
+        lineage = ScheduledCycleLineage.start(
+            calls,
+            limits={"requests": 10, "bytes": 10000, "seconds": 300, "items": 100},
+            invocation_id=str(uuid4()),
+        )
+        for call in calls:
+            scope = lineage.begin_call(
+                call, since_epoch=int(middle.timestamp()), until_epoch=int(AS_OF.timestamp()),
+            )
+            complete = call.call_id != "C1"
+            lineage.finish_call(
+                scope, post_ids=[], raw_count=0,
+                outcome="ok" if complete else "truncated", complete=complete,
+            )
+        run = CollectionRun.objects.get(pk=lineage.claim.run_id)
+
+        # While still running, completed scopes must not be counted yet.
+        running_res = coverage.brand_window_coverage(
+            ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1,
+        )
+        assert running_res["alpha"]["covered_intervals"] == ((start, middle),)
+
+        # Mark interrupted via expired lease (no run.completed_at, no attempt.finished_at)
+        # settling AFTER OBSERVED -> must remain excluded at OBSERVED, included once settled.
+        settled_at = OBSERVED + timedelta(minutes=1)
+        CollectionRun.objects.filter(pk=run.pk).update(
+            status="interrupted",
+            completed_at=None,
+            execution_state="interrupted",
+            error_code="expired_lease",
+            lease_expires_at=settled_at,
+            updated_at=settled_at,
+        )
+        run.attempts.filter(outcome="running").update(
+            outcome="interrupted", stop_reason="expired_lease", finished_at=None,
+        )
+
+    before_settled = coverage.brand_window_coverage(
+        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1,
+    )
+    assert before_settled["alpha"]["covered_intervals"] == ((start, middle),)
+
+    after_settled = coverage.brand_window_coverage(
+        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=settled_at, window_days=1,
+    )
+    assert after_settled["alpha"]["state"] == "sufficient"
+    assert after_settled["alpha"]["covered_intervals"] == ((start, AS_OF),)
+    # C1 was incomplete in the interrupted run, so beta must stay partial at (start, middle).
+    assert after_settled["beta"]["state"] == "partial"
+    assert after_settled["beta"]["covered_intervals"] == ((start, middle),)
+    assert coverage.latest_trend_facts_cutoff(settled_at) == AS_OF
