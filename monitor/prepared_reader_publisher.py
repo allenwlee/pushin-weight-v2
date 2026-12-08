@@ -11,6 +11,7 @@ from monitor.prepared_reader_components import (
     GENERAL_KINDS,
     HOME_KINDS,
     MAX_AGE,
+    PULSE_KINDS,
     _KIND_LOCALES,
     reader_store,
 )
@@ -68,6 +69,13 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
             builders.append((
                 CHATTER_KINDS,
                 editorial_readers.build_prepared_chatter,
+                None,
+            ))
+            from core import pulse_readers
+
+            builders.append((
+                PULSE_KINDS,
+                pulse_readers.build_prepared_pulse_releases,
                 None,
             ))
         cutoff = timezone.now()

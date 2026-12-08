@@ -4,6 +4,7 @@ from datetime import datetime
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import DatabaseError
 from django.http import Http404, HttpResponseForbidden
@@ -14,8 +15,14 @@ from django.utils.translation import gettext as _
 from django.views.decorators.http import require_GET, require_POST
 
 from core.models import EventDossier
-from core.pulse_readers import PulseReadError, release_page, release_sources
+from core.pulse_readers import (
+    PulseReadError,
+    release_page,
+    release_sources,
+    restore_prepared_pulse_releases,
+)
 from monitor import pulse_control
+from monitor.prepared_reader_components import ComponentKey, reader_store
 from monitor.views import (
     _can_review_products,
     _home_preferences_namespace,
@@ -120,19 +127,33 @@ def _card(row):
             "discovered_label": _instant(row["discovered_at"])}
 
 
+def _prepared_pulse_page():
+    if not settings.PREPARED_READER_PULSE_ENABLED:
+        return None
+    store = reader_store()
+    if store is None:
+        return None
+    key = ComponentKey("pulse-releases", "en", ())
+    record = store.read_many([key], timezone.now()).get(key)
+    return restore_prepared_pulse_releases(record)
+
+
 @require_GET
 def pulse(request):
     context = _shell_context(request)
     locale = context["active_locale"]
     context.update(entries=[], read_error=False, next_url="")
-    try:
-        page = release_page(cursor=request.GET.get("cursor"))
-    except ValueError:
-        context.update(read_error=True, error_message=_("This page link is invalid. Open the latest discoveries."))
-        return render(request, "monitor/pulse.html", context, status=400)
-    except (DatabaseError, PulseReadError):
-        context.update(read_error=True, error_message=_("Release discoveries are temporarily unavailable. Please try again."))
-        return render(request, "monitor/pulse.html", context, status=503)
+    cursor = request.GET.get("cursor")
+    page = _prepared_pulse_page() if not cursor else None
+    if page is None:
+        try:
+            page = release_page(cursor=cursor)
+        except ValueError:
+            context.update(read_error=True, error_message=_("This page link is invalid. Open the latest discoveries."))
+            return render(request, "monitor/pulse.html", context, status=400)
+        except (DatabaseError, PulseReadError):
+            context.update(read_error=True, error_message=_("Release discoveries are temporarily unavailable. Please try again."))
+            return render(request, "monitor/pulse.html", context, status=503)
     context["chart_release_id"] = request.GET.get("release", "")[:64]
     context.update(entries=[_card(row) for row in page["entries"]],
                    next_url=_next_url(reverse("pulse"), page["next_cursor"], locale))

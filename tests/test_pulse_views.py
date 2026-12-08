@@ -490,3 +490,66 @@ def test_pulse_renders_a_confirmed_products_family_and_keeps_pending_visible(cli
     assert "BotPsy" in html
     assert str(event.pk) in html
     assert "Product identity pending" in html
+
+
+def test_prepared_pulse_single_slot_locales_cursor_and_projected_categories(
+    client, monkeypatch, settings,
+):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from django.utils import timezone
+
+    from core.pulse_readers import PAGE_SIZE, build_prepared_pulse_releases
+    from monitor import pulse_views
+    from monitor.prepared_reader_components import PreparedRecord
+
+    # Seed PAGE_SIZE + 2 releases so page 1 has a next_anchor and page 2 has 2 rows.
+    for idx in range(PAGE_SIZE + 2):
+        pending_release(f"prep-pulse-{idx:02d}")
+    saved_category_release("prep-cat-boundary", ["model-llm"])
+
+    now = timezone.now()
+    # 1. Publish under cron SECRET_KEY and assert zero reads of collection_evidence_archives.body.
+    settings.SECRET_KEY = "cron-pulse-secret-key"
+    with CaptureQueriesContext(connection) as build_queries:
+        key, data, _ = build_prepared_pulse_releases("pulse-releases", "en", now)
+    assert key.locale == "en"
+    assert data["next_anchor"] is not None
+    assert not any("collection_evidence_archives" in q["sql"] and "body" in q["sql"] for q in build_queries)
+
+    record = PreparedRecord(now, now + timedelta(minutes=30), now, data)
+    store = SimpleNamespace(read_many=lambda keys, at: {key: record} if key in keys else {})
+
+    # 2. Read on web under a DIFFERENT SECRET_KEY across all 3 locales with <= 2 SQL queries.
+    settings.SECRET_KEY = "web-pulse-secret-key"
+    settings.PREPARED_READER_PULSE_ENABLED = True
+    monkeypatch.setattr(pulse_views, "reader_store", lambda: store)
+
+    with patch("monitor.pulse_views.release_page", side_effect=AssertionError("prepared pulse should not run live release_page")):
+        for lang_param, expected_label in (
+            ("en", "Pending review"),
+            ("zh-cn", "待审核"),
+            ("ja", "レビュー待ち"),
+        ):
+            with CaptureQueriesContext(connection) as warm_queries:
+                res = client.get(f"/pulse?lang={lang_param}", secure=True)
+            assert res.status_code == 200
+            assert expected_label in res.content.decode()
+            assert len(warm_queries) <= 2
+            assert res.context["next_url"] and "cursor=" in res.context["next_url"]
+
+    # 3. Follow web-signed next_url to page 2 -> HTTP 200 with non-overlapping rows.
+    p1 = client.get("/pulse?lang=en", secure=True)
+    p1_ids = {entry["id"] for entry in p1.context["entries"]}
+    p2 = client.get(p1.context["next_url"], secure=True)
+    assert p2.status_code == 200
+    p2_ids = {entry["id"] for entry in p2.context["entries"]}
+    assert p2_ids and not (p1_ids & p2_ids)
+
+    # 4. Corrupt Redis payload falls back cleanly to live release_page; tampered cursor -> 400.
+    bad_record = PreparedRecord(now, now + timedelta(minutes=30), now, {"entries": "corrupt"})
+    bad_store = SimpleNamespace(read_many=lambda keys, at: {key: bad_record} if key in keys else {})
+    monkeypatch.setattr(pulse_views, "reader_store", lambda: bad_store)
+    assert client.get("/pulse?lang=en", secure=True).status_code == 200
+    assert client.get("/pulse?cursor=tampered-invalid-cursor", secure=True).status_code == 400

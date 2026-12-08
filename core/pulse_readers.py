@@ -631,9 +631,11 @@ def _projected_categories(event_ids):
     return result
 
 
-def _saved_categories(event_ids):
+def _saved_categories(event_ids, *, projected_categories_only=False):
     from django.db import connection
 
+    if projected_categories_only:
+        return _projected_categories(event_ids)
     # Source archives are owner-only. Use the narrow projection when the
     # actual connection cannot read them (including staging's serving login).
     if connection.vendor == "postgresql":
@@ -1042,7 +1044,7 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
         return cursor.fetchall()
 
 
-def release_page(*, cursor=None, limit=PAGE_SIZE):
+def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=False, include_anchor=False):
     """One bounded canonical-discovery page; absent identity never drops a row."""
     limit = _limit(limit)
     marker = _cursor(cursor, kind="releases")
@@ -1081,11 +1083,14 @@ def release_page(*, cursor=None, limit=PAGE_SIZE):
     novelties = _finding_novelties(event_ids, cutoff=ceiling)
     sources, dates = _source_previews(event_ids, ceiling), _dates(event_ids, ceiling)
     products, brands, owners, companies = _identities(rows, cutoff=ceiling)
-    saved_categories = _saved_categories([
-        row["id"] for row in rows
-        if row["snapshot_review__pk"] is None
-        and not products.get(_product_id(row), {}).get("product_type__code")
-    ])
+    saved_categories = _saved_categories(
+        [
+            row["id"] for row in rows
+            if row["snapshot_review__pk"] is None
+            and not products.get(_product_id(row), {}).get("product_type__code")
+        ],
+        projected_categories_only=projected_categories_only,
+    )
     entries = []
     for row in rows:
         product_id = _product_id(row)
@@ -1177,16 +1182,107 @@ def release_page(*, cursor=None, limit=PAGE_SIZE):
             }
         )
     next_cursor = None
+    next_anchor = None
     if has_next:
         last_id, day, _, clock, _ = timeline[limit - 1]
-        next_cursor = _next_cursor(
-            kind="releases",
-            event_id=None,
-            ceiling=ceiling,
-            clock=clock,
-            identifier=last_id,
-            dated=(day is not None) if marker is None or "dated" in marker else None,
-        )
+        dated = (day is not None) if marker is None or "dated" in marker else None
+        next_anchor = {
+            "ceiling": ceiling.isoformat(),
+            "clock": clock.isoformat(),
+            "last_id": str(last_id),
+            "dated": dated,
+        }
+        if not include_anchor:
+            next_cursor = _next_cursor(
+                kind="releases",
+                event_id=None,
+                ceiling=ceiling,
+                clock=clock,
+                identifier=last_id,
+                dated=dated,
+            )
+    result = {"entries": entries, "next_cursor": next_cursor}
+    if include_anchor:
+        result["next_anchor"] = next_anchor
+    return result
+
+
+def _serialize_pulse_entry(entry):
+    item = dict(entry)
+    for field in ("timeline_date", "discovered_at", "first_seen_at"):
+        val = item.get(field)
+        if val is not None and hasattr(val, "isoformat"):
+            item[field] = val.isoformat()
+    if isinstance(item.get("sources"), list):
+        item["sources"] = [
+            {
+                **src,
+                "linked_at": src["linked_at"].isoformat()
+                if src.get("linked_at") is not None and hasattr(src["linked_at"], "isoformat")
+                else src.get("linked_at"),
+            }
+            for src in item["sources"]
+        ]
+    return item
+
+
+def build_prepared_pulse_releases(kind, locale, now):
+    """Build single-slot locale-agnostic Pulse page 1 with unsigned cursor anchor."""
+    from monitor.prepared_reader_components import ComponentKey
+
+    if kind != "pulse-releases":
+        raise ValueError(f"Unsupported prepared Pulse component {kind}")
+    page = release_page(
+        cursor=None, limit=PAGE_SIZE, projected_categories_only=True, include_anchor=True,
+    )
+    data = {
+        "entries": [_serialize_pulse_entry(row) for row in page["entries"]],
+        "next_anchor": page["next_anchor"],
+    }
+    return ComponentKey("pulse-releases", "en", ()), data, None
+
+
+def restore_prepared_pulse_releases(record):
+    """Restore prepared Pulse page 1, reviving date/datetime types and signing next_cursor."""
+    from copy import deepcopy
+    from datetime import date
+
+    if record is None or not isinstance(record.data, dict):
+        return None
+    raw_entries = record.data.get("entries")
+    if not isinstance(raw_entries, list):
+        return None
+    try:
+        entries = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict):
+                return None
+            entry = deepcopy(raw)
+            if isinstance(entry.get("timeline_date"), str):
+                entry["timeline_date"] = date.fromisoformat(entry["timeline_date"])
+            for field in ("discovered_at", "first_seen_at"):
+                if isinstance(entry.get(field), str):
+                    entry[field] = datetime.fromisoformat(entry[field])
+            if isinstance(entry.get("sources"), list):
+                for src in entry["sources"]:
+                    if isinstance(src, dict) and isinstance(src.get("linked_at"), str):
+                        src["linked_at"] = datetime.fromisoformat(src["linked_at"])
+            entries.append(entry)
+        next_cursor = None
+        anchor = record.data.get("next_anchor")
+        if anchor is not None:
+            if not isinstance(anchor, dict):
+                return None
+            next_cursor = _next_cursor(
+                kind="releases",
+                event_id=None,
+                ceiling=datetime.fromisoformat(anchor["ceiling"]),
+                clock=datetime.fromisoformat(anchor["clock"]),
+                identifier=anchor["last_id"],
+                dated=anchor.get("dated"),
+            )
+    except (KeyError, TypeError, ValueError):
+        return None
     return {"entries": entries, "next_cursor": next_cursor}
 
 
