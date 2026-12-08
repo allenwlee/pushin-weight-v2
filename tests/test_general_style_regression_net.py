@@ -175,7 +175,17 @@ def _captures(client) -> dict[str, Any]:
 
 
 def test_server_outputs_match_the_pre_port_baseline(client, frozen_home):
-    with patch("django.utils.timezone.now", return_value=FIXED_NOW):
+    from x_monitor.config import HeadlineNarrativeConfig
+
+    with (
+        patch("django.utils.timezone.now", return_value=FIXED_NOW),
+        patch(
+            "monitor.trend_narrative_projection._load_config",
+            return_value=HeadlineNarrativeConfig(
+                serving_enabled=True, activation_state="owner_override",
+            ),
+        ),
+    ):
         captures = {name: _normalize(value) for name, value in _captures(client).items()}
 
     if CAPTURE:
@@ -193,4 +203,33 @@ def test_server_outputs_match_the_pre_port_baseline(client, frozen_home):
         baseline = _normalize(
             json.loads((BASELINE_DIR / f"{name}.json").read_text(encoding="utf-8"))
         )
+        if name.startswith("chart-"):
+            # This fixture has no hourly publication. The new summary reader
+            # must show an unavailable card for each tracked pill in its order.
+            summary = value.pop("trend_narrative")
+            baseline.pop("trend_narrative")
+            expected_brands = [entry["nickname"] for entry in baseline["pulse"]["entries"]]
+            assert summary["schema_version"] == 3
+            assert summary["state"] == "unavailable"
+            assert summary["window_days"] == baseline["window_days"]
+            assert summary["computed_at"] == baseline["computed_at"]
+            assert summary["facts_as_of"] is None
+            assert summary["selection"] == {
+                "mode": "all", "requested_count": len(expected_brands),
+                "returned_count": len(expected_brands), "truncated": False, "summary": "",
+            }
+            assert [item["brand"]["key"] for item in summary["items"]] == expected_brands
+            unavailable_phrase = {
+                "en": "trend summary is unavailable",
+                "zh_cn": "的趋势摘要暂不可用",
+                "ja": "のトレンド分析は現在利用できません",
+            }[name.rsplit("-", 1)[1]]
+            assert all(
+                item["state"] == "unavailable"
+                and item["attempted_at"] is None
+                and item["verified_at"] is None
+                and unavailable_phrase in item["headline"]
+                and not item["sources"]
+                for item in summary["items"]
+            )
         assert value == _apply_intended(baseline), f"{name} changed outside the intended edits"

@@ -244,6 +244,12 @@
     chartIdentity = identity;
     payload = next;
     next = displayPayload(next);
+    var isRole = next.tab === 'role';
+    if (isRole) {
+      next = Object.assign({}, next, {
+        entries: next.entries.filter(function (entry) { return entry.key !== 'other'; })
+      });
+    }
     if (bucketNote) bucketNote.hidden = !next.bucket_ends;
     root.dataset.selectedBrand = next.brand;
     root.dataset.committedTab = next.tab;
@@ -261,13 +267,17 @@
         return sum + Number((next.series[entry.key] || [])[index] || 0);
       }, 0);
     });
+    var denominators = isRole ? next.totals : stackTotals;
+    var visiblePeak = isRole ? stackTotals.reduce(function (peak, count, index) {
+      return Math.max(peak, denominators[index] ? count * 100 / denominators[index] : 0);
+    }, 0) : 100;
     var datasets = next.entries.map(function (entry) {
       var dataset = {
         categoryKey: entry.key,
         categoryColor: categoryColor(entry),
         label: entry.label,
         data: (next.series[entry.key] || []).map(function (count, index) {
-          return mode === 'percent' ? (stackTotals[index] ? count * 100 / stackTotals[index] : null) : count;
+          return mode === 'percent' ? (denominators[index] ? count * 100 / denominators[index] : null) : count;
         }),
         fill: 'stack',
         pointRadius: 0,
@@ -310,7 +320,13 @@
                 return entry.label + ': ' + count + (mode === 'percent' ? ' (' + item.parsed.y.toFixed(1) + '%)' : '');
               },
               footer: function (items) {
-                var total = items.length ? stackTotals[items[0].dataIndex] : 0;
+                var totals = mode === 'percent' ? denominators : stackTotals;
+                var total = items.length ? totals[items[0].dataIndex] : 0;
+                if (isRole) {
+                  if (/^zh/.test(locale)) return (mode === 'percent' ? '全部 ' : '显示 ') + total + ' 帖';
+                  if (locale === 'ja') return (mode === 'percent' ? '全投稿 ' : '表示投稿 ') + total + ' 件';
+                  return total + (mode === 'percent' ? ' posts total' : ' posts shown');
+                }
                 var words = /^zh/.test(locale) ? ['帖子', '标签分配'] :
                   locale === 'ja' ? ['投稿', 'ラベル割当'] : ['posts', 'label assignments'];
                 var noun = words[next.counting_unit === 'posts' ? 0 : 1];
@@ -325,18 +341,19 @@
             stacked: true,
             position: 'right',
             beginAtZero: true,
-            max: mode === 'percent' ? 100 : undefined,
+            max: mode === 'percent' && visiblePeak > 90 ? 100 : undefined,
+            suggestedMax: isRole && mode === 'percent' && visiblePeak === 0 ? 1 : undefined,
             ticks: {
-              color: '#687589', precision: 0,
+              color: '#687589', precision: isRole && mode === 'percent' ? undefined : 0,
               callback: mode === 'percent' ? function (value) { return value + '%'; } : undefined
             },
-            grid: { color: '#dfe4ec' },
+            grid: { color: '#dfe4ec', drawTicks: false },
             border: { display: false, dash: [1, 3] }
           }
         }
       }
     });
-    setStatus(next.totals.some(function (count) { return count > 0; }) ? '' : root.dataset.chartEmpty);
+    setStatus((isRole ? stackTotals : next.totals).some(function (count) { return count > 0; }) ? '' : root.dataset.chartEmpty);
   }
 
   function turnTo(next, ticket) {
@@ -430,8 +447,12 @@
     url.searchParams.set('brand', brand);
     url.searchParams.set('window', String(windowDays));
     url.searchParams.set('locale', locale);
-    var oldIdentity = committedHeadline ? previousLabel({ brand: committedHeadline, window_days: windowDays }) : '';
-    headlineStatus((root.dataset.chartLoading || 'Loading…') + ' ' + oldIdentity);
+    var oldItems = document.querySelector('[data-pw-headline-items]');
+    var matches = committedHeadline === brand;
+    if (oldItems) oldItems.hidden = !matches;
+    var oldCutoff = document.querySelector('[data-pw-headline-cutoff]');
+    if (oldCutoff) oldCutoff.hidden = !matches || !oldCutoff.getAttribute('datetime');
+    headlineStatus(root.dataset.chartLoading || 'Loading…');
     fetch(url.toString(), { credentials: 'same-origin', signal: requestController.signal })
       .then(function (response) { if (!response.ok) throw new Error('headline request'); return response.json(); })
       .then(function (next) {
@@ -445,7 +466,7 @@
       })
       .catch(function (error) {
         if (ticket === headlineGeneration && (expired || error.name !== 'AbortError')) {
-          headlineStatus((root.dataset.headlineError || 'Headline refresh failed') + ' ' + oldIdentity);
+          headlineStatus(root.dataset.headlineError || 'Headline refresh failed');
         }
       })
       .finally(function () { window.clearTimeout(timer); });

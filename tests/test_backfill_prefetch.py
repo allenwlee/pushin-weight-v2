@@ -95,7 +95,9 @@ REAL_BOUNDED = XClient._get_bounded
 REAL_FROM_ENV = XClient.from_env.__func__
 
 
-def job_for_scopes(count, *, request_cap=100, maximum=200, byte_cap=32 * 1024 * 1024):
+def job_for_scopes(
+    count, *, request_cap=100, maximum=200, byte_cap=32 * 1024 * 1024, job_key="parallel-test",
+):
     seed = ready_job()
     definition = copy.deepcopy(seed.definition)
     definition["budgets"].update(requests=request_cap, bytes=byte_cap, items=10000)
@@ -107,7 +109,7 @@ def job_for_scopes(count, *, request_cap=100, maximum=200, byte_cap=32 * 1024 * 
         value["scope_key"] = f"B1:{i}"
         value["ownership"]["query"] = f"Qwen marker{i}"
         definition["scope"]["units"].append(value)
-    job = register_job(job_key="parallel-test", source=seed.source, purpose="content",
+    job = register_job(job_key=job_key, source=seed.source, purpose="content",
                        operation="x_backfill", mode="historical", definition=definition)
     return set_job_state(job.pk, "ready")
 
@@ -251,6 +253,8 @@ def test_restart_replays_archives_across_legacy_runs_without_paid_refetch(
 
 
 def test_live_writer_can_acquire_during_http_and_blocks_replay(http_pages):
+    """Preserves live-writer zero-wait acquisition and zero canonical Post writes while live holds the lock;
+    decoupled archive capture continues buffering up to max_buffered_pages instead of stalling after 1 request."""
     from django.db import connections
 
     from monitor.run_lock import harvest_writer_lock
@@ -272,17 +276,21 @@ def test_live_writer_can_acquire_during_http_and_blocks_replay(http_pages):
     def response(params):
         entered.set()
         assert acquired.wait(10), "live writer blocked by network wait"
-        return page("1")
+        return page(re.search(r"marker(\d+)", params["query"]).group(1))
     job = job_for_scopes(20)
     thread.start()
     try:
         with http_pages(response) as state:
-            result = execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 1})
+            result = execute_job(
+                job.pk,
+                collection_options={"concurrency": 5, "starts_per_second": 20, "max_buffered_pages": 5},
+            )
         assert not errors
-        assert len(state["requests"]) == 1
+        assert len(state["requests"]) == 5
         assert Post.objects.count() == 0
         assert not result["collection_drained"]
-        assert CollectionRequest.objects.filter(archive__isnull=False).count() == 1
+        assert result["state"] == "waiting_for_live_writer"
+        assert CollectionRequest.objects.filter(archive__isnull=False).count() == 5
     finally:
         release.set()
         thread.join(timeout=10)
@@ -290,6 +298,8 @@ def test_live_writer_can_acquire_during_http_and_blocks_replay(http_pages):
 
 
 def test_live_writer_gets_priority_with_twenty_http_calls_outstanding(http_pages):
+    """Preserves live-writer zero-wait lock acquisition and zero Post writes under 20 concurrent HTTP calls;
+    decoupled capture buffers all 40 scopes while live holds the lock, then replays all 40 with 0 refetches."""
     import os
     from pathlib import Path
 
@@ -328,24 +338,26 @@ def test_live_writer_gets_priority_with_twenty_http_calls_outstanding(http_pages
         with http_pages(response) as state:
             result = execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 20})
             assert not errors
-            assert state["peak"] == 20 and len(state["requests"]) == 20
+            assert state["peak"] == 20 and len(state["requests"]) == 40
             assert Post.objects.count() == 0, "historical replay bypassed the live writer"
             assert not result["collection_drained"]
-            assert CollectionRequest.objects.filter(archive__isnull=False).count() == 20
+            assert result["state"] == "waiting_for_live_writer"
+            assert CollectionRequest.objects.filter(archive__isnull=False).count() == 40
             release.set()
             thread.join(timeout=10)
             assert not thread.is_alive() and not errors
             resumed = execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 20})
             assert resumed["collection_drained"]
-            assert resumed["prefetch"]["replayed_pages"] == 20
+            assert resumed["usage"]["api_requests"] == 0
+            assert resumed["prefetch"]["replayed_pages"] == 40
             assert len(state["requests"]) == resumed["cumulative_api_requests"] == 40
             assert Post.objects.count() == 40
         receipt = {
-            "http_peak": state["peak"], "requests_before_live_release": 20,
-            "posts_before_live_release": 0, "archived_before_live_release": 20,
+            "http_peak": state["peak"], "requests_before_live_release": 40,
+            "posts_before_live_release": 0, "archived_before_live_release": 40,
             "live_writer_wait_seconds": round(wait_seconds[0], 3),
             "requests_after_resume": 40, "posts_after_resume": 40,
-            "replayed_without_refetch": 20,
+            "replayed_without_refetch": 40,
         }
         target = os.environ.get("PW_BACKFILL_TWENTY_PRIORITY_RECEIPT")
         if target:
@@ -411,17 +423,26 @@ def test_unknown_physical_outcome_is_not_automatically_sent_again(monkeypatch):
 
 @pytest.mark.parametrize("status", [401, 429, 503])
 def test_provider_failure_stops_admission_and_saves_paid_body(http_pages, status):
+    """401/429 still fail immediately after 1 request; 503 stops wave admission, trips the
+    threshold-2 breaker (<=2 requests), archives all paid bodies, and yields waiting_for_provider."""
     job = job_for_scopes(20)
-    with http_pages(lambda params: (status, {"error": "fixture rejection"})) as state, pytest.raises(CommandError):
-        execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 1})
-    assert len(state["requests"]) == 1
-    request = CollectionRequest.objects.get()
-    assert request.http_status == status and request.archive_id
-    assert request.transport_outcome == "received"
+    with http_pages(lambda params: (status, {"error": "fixture rejection"})) as state:
+        if status in {401, 429}:
+            with pytest.raises(CommandError):
+                execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 1})
+            assert len(state["requests"]) == 1
+        else:
+            report = execute_job(job.pk, collection_options={"concurrency": 20, "starts_per_second": 1})
+            assert report["state"] == "waiting_for_provider"
+            assert report["retry_at"]
+            assert len(state["requests"]) <= 2
+    requests_saved = list(CollectionRequest.objects.all())
+    assert len(requests_saved) == len(state["requests"])
+    assert all(r.http_status == status and r.archive_id and r.transport_outcome == "received" for r in requests_saved)
     assert not Post.objects.exists()
     assert not CollectionScopeRun.objects.filter(scope_kind="x_query", enumeration_complete=True).exists()
     job.refresh_from_db()
-    if status == 429:
+    if status in {429, 503}:
         assert job.next_retry_at is not None
 
 
@@ -464,7 +485,10 @@ def test_capture_accounting_crash_is_repaired_once_before_replay(http_pages, mon
     assert execute_job(job.pk)["state"] == "completed"
 
 
-def test_parallel_rare_capture_keeps_its_own_raw_count_and_shared_gate(http_pages, monkeypatch, tmp_path):
+@pytest.mark.parametrize("rare_call", ["RARE_EXTRA", "SPECIALEVENTS1", "SPECIALEVENTS2"])
+def test_parallel_rare_capture_keeps_its_own_raw_count_and_shared_gate(
+    http_pages, monkeypatch, tmp_path, rare_call,
+):
     from decimal import Decimal
 
     from django.db import connection
@@ -475,9 +499,10 @@ def test_parallel_rare_capture_keeps_its_own_raw_count_and_shared_gate(http_page
 
     # Qwen's current planned ordinary route is B3; keep the rare/ordinary
     # capture comparison anchored to an actually admitted search.
-    job = policy_job(monkeypatch, tmp_path, calls={"B3", "RARE_EXTRA"}, rare=True)
+    rare_pack = True if rare_call == "RARE_EXTRA" else "special-events-v1"
+    job = policy_job(monkeypatch, tmp_path, calls={"B3", rare_call}, rare=rare_pack)
     rare_query = next(u["ownership"]["query"] for u in job.scope["units"]
-                      if u["ownership"]["call_id"] == "RARE_EXTRA")
+                      if u["ownership"]["call_id"] == rare_call)
     monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-only")
     model_calls = []
 
@@ -504,7 +529,7 @@ def test_parallel_rare_capture_keeps_its_own_raw_count_and_shared_gate(http_page
     assert len(state["requests"]) == 2 and len(model_calls) == 1
     assert set(Post.objects.values_list("pk", flat=True)) == {"rare-kept", "ordinary-1", "ordinary-2"}
     scopes = CollectionScopeRun.objects.filter(run_id=report["run_id"])
-    for call, expected in (("RARE_EXTRA", 1), ("B3", 2)):
+    for call, expected in ((rare_call, 1), ("B3", 2)):
         scope = scopes.get(scope_key=call)
         assert not hasattr(scope, "envelopes")
         pages = [entry for entry in page_receipts(scope) if entry.get("prefetch_request_id")]
@@ -512,6 +537,7 @@ def test_parallel_rare_capture_keeps_its_own_raw_count_and_shared_gate(http_page
         assert scope.raw_count == expected
     assert RareTypeSearchRun.objects.get().raw_result_count == 1
     assert RareTypeSearchHit.objects.get().post_id == "rare-kept"
+    assert Post.objects.get(pk="rare-kept").source_query_id == rare_call
 
 
 def test_expired_interrupted_run_resumes_committed_cursor_without_recollection(http_pages, monkeypatch):

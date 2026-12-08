@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -14,7 +15,7 @@ from heapq import nlargest
 from itertools import pairwise
 from typing import Any
 
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 
 from core.classification_contract import (
     COMPATIBLE_TAXONOMY_VERSIONS,
@@ -22,7 +23,8 @@ from core.classification_contract import (
     taxonomy_crosswalk_rows,
 )
 from core.classification_readers import read_brand_scalars_many
-from core.models import BrandAccount, BrandKeyword, Product
+from core.models import BrandAccount, BrandKeyword, HarvestBacklogWindow, Product
+from core.product_release_intake import RELEASE_LABELS
 from monitor.trend_narrative_facts import (
     DEFAULT_TREND_THRESHOLDS,
     FINANCE_FACT_VERSION,
@@ -33,7 +35,11 @@ from monitor.trend_narrative_facts import (
     fetch_finance_observations,
     fetch_trend_candidate_series,
 )
-from monitor.trend_narrative_packet import project_baseline_context, project_dossier
+from monitor.trend_narrative_packet import (
+    PROJECTION_VERSION,
+    project_baseline_context,
+    project_dossier,
+)
 
 TREND_SNAPSHOT_SCHEMA_VERSION = 1
 COMPACT_DOSSIER_SCHEMA_VERSION = 3
@@ -318,8 +324,10 @@ def _fit_or_split_editor_batch(
         "baseline_context": project_baseline_context(snapshot["baseline_context"]),
         "batch_key": batch_key,
         "manifest_brand_keys": [str(row["brand_key"]) for row in members],
-        "dossiers": [_provider_dossier(row) for row in members],
+        "dossiers": [_provider_dossier(row, window_days=snapshot["window_days"]) for row in members],
     }
+    if snapshot.get("observed_at"):
+        batch["finance_summary"] = True
     try:
         _fit_editor_batch_to_packet_budget(batch)
     except TrendSnapshotSizeError as exc:
@@ -337,9 +345,8 @@ def _fit_or_split_editor_batch(
     return [batch]
 
 
-def _provider_dossier(dossier: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the closed, source-preserving provider view of one dossier."""
-    return project_dossier(dossier)
+def _provider_dossier(dossier: Mapping[str, Any], *, window_days: int | None = None) -> dict[str, Any]:
+    return project_dossier(dossier, window_days=window_days)
 
 
 def _fit_editor_batch_to_packet_budget(batch: dict[str, Any]) -> None:
@@ -494,10 +501,11 @@ def build_trend_analysis_snapshot(
     brand_cap: int = MAX_SNAPSHOT_BRANDS,
 ) -> dict[str, Any]:
     from dataclasses import asdict
+
     from monitor.packet_maker import PacketProfile, make_packet
 
     profile = PacketProfile.create("brand-window", cutoff=_as_utc(as_of),
-        max_bytes=MAX_SNAPSHOT_BYTES, settings={"window_days": window_days,
+        max_bytes=MAX_SNAPSHOT_BYTES, settings={"window_days": window_days, "projection": PROJECTION_VERSION,
         "thresholds": asdict(thresholds), "evidence": asdict(evidence_policy),
         "brand_cap": brand_cap})
     return make_packet(profile, lambda: _collect_trend_analysis_snapshot(
@@ -590,6 +598,19 @@ def _collect_trend_analysis_snapshot(
             ],
             comparison_allowed=bool(facts.get("comparison_allowed")),
         )
+        backlog_ids = [
+            pk for interval in facts.get("unresolved_backlog_intervals", [])
+            for pk in interval["backlog_window_ids"]
+        ]
+        finance_backlog_brands = None
+        if backlog_ids:
+            finance_backlog_brands = set(
+                HarvestBacklogWindow.objects.filter(
+                    pk__in=backlog_ids,
+                    remaining_until__gt=_parse_utc(facts["window_start"]),
+                ).values_list("brand_id", flat=True)
+            )
+        brand_aliases = _snapshot_brand_aliases(full_window, evidence_rows=evidence_rows)
         snapshot = _assemble_compact_snapshot(
             facts=facts,
             full_window=full_window,
@@ -598,12 +619,14 @@ def _collect_trend_analysis_snapshot(
             corpus_signals=corpus_signals,
             corpus_extraction_status=corpus_extraction_status,
             stable_family_facts=stable_family_facts,
-            brand_aliases=_snapshot_brand_aliases(full_window, evidence_rows=evidence_rows),
+            brand_aliases=brand_aliases,
             finance_observations=fetch_finance_observations(
                 brand_keys, window_days=window_days, as_of=as_of_utc
             ),
+            finance_backlog_brands=finance_backlog_brands,
             thresholds=thresholds,
         )
+        _attach_peak_evidence(snapshot, as_of=as_of_utc, policy=evidence_policy, brand_aliases=brand_aliases)
         canonical_snapshot_json(snapshot)
         # Exercise every deterministic editor packet before this immutable
         # snapshot escapes the repeatable-read boundary.  Compaction may trim
@@ -1025,6 +1048,7 @@ def _assemble_compact_snapshot(
     stable_family_facts: Mapping[str, Mapping[str, Any]],
     brand_aliases: Mapping[str, Sequence[str]] | None = None,
     finance_observations: Mapping[str, Mapping[str, Any]] | None = None,
+    finance_backlog_brands: set[str] | None = None,
     thresholds: TrendFactThresholds = DEFAULT_TREND_THRESHOLDS,
 ) -> dict[str, Any]:
     """Assemble U1's private all-brand snapshot without a post-text archive."""
@@ -1099,11 +1123,17 @@ def _assemble_compact_snapshot(
             ),
         ]
         observed = (finance_observations or {}).get(brand_key, {})
+        finance_coverage = selected_coverage
+        if finance_backlog_brands is not None:
+            finance_coverage = {
+                **selected_coverage,
+                "known_backlog_overlap": bool(finance_backlog_brands & {"", "*", brand_key}),
+            }
         finance_context = build_finance_context(
             brand_key, observed.get("series", []), as_of=_parse_utc(str(facts["as_of"])),
             window_days=int(facts["window_days"]),
             bucket_seconds=int(facts["schedule"]["coarse"]["duration_seconds"]),
-            selected_coverage=selected_coverage, history=observed.get("history", []),
+            selected_coverage=finance_coverage, history=observed.get("history", []),
             participation=observed.get("participation"), thresholds=thresholds,
         )
         if observed.get("status") == "resource_limited":
@@ -1128,7 +1158,10 @@ def _assemble_compact_snapshot(
                     "suppression_reasons": brand_comparison_reasons,
                 },
                 "family_summaries": _compact_family_summaries(family_facts),
-                "facts": _compact_citable_facts(brand_key, family_facts),
+                "facts": [
+                    *_compact_citable_facts(brand_key, family_facts),
+                    *_peak_category_facts(brand_key, finance_context, detail),
+                ],
                 "shape_summary": _compact_shape_summary(detail["coarse_series"]),
                 "finance_context": finance_context,
                 "corpus_signals_status": corpus_extraction_status,
@@ -1170,6 +1203,153 @@ def _assemble_compact_snapshot(
         "coverage": facts["coverage"],
         "dossiers": dossiers,
     }
+
+
+def _peak_category_facts(brand, finance, detail, *, peak=None):
+    """Select the largest observed count change per family across adjacent blocks."""
+    maximum_ids = {fact["fact_id"] for fact in finance.get("facts", []) if fact["metric"] in {"peak_post_rate", "observed_peak_post_rate"}}
+    maximum = peak or next((window for window in finance.get("peak_windows", [])
+                            if maximum_ids.intersection(window["fact_ids"])), None)
+    if maximum is None:
+        maximum = finance.get("focus_window")
+    if maximum is None:
+        return []
+    series = detail["coarse_series"]
+    index = next((i for i, row in enumerate(series)
+                  if (row["start_at"], row["end_at"]) == (maximum["start_at"], maximum["end_at"])), None)
+    if not index or series[index - 1]["end_at"] != maximum["start_at"]:
+        return []
+    facts = []
+    for family in ("post_type", "audience_topic", "sentiment", "geopolitics", "product_label"):
+        metadata = detail.get("metadata_series", {}).get(family, {})
+        coverage = metadata.get("coverage_counts", [])
+        labels = metadata.get("labels", {})
+        if not labels or len(coverage) <= index or not all(coverage[index - 1:index + 1]):
+            continue
+        minimum = detail.get("minimum_coverage")
+        if minimum is not None and any(
+            not series[i]["post_count"] or Decimal(coverage[i]) / series[i]["post_count"] < minimum
+            for i in (index - 1, index)
+        ):
+            continue
+        label = min(labels, key=lambda key: (-abs(labels[key][index] - labels[key][index - 1]), key))
+        counts = labels[label]
+        if counts[index] == counts[index - 1]:
+            continue
+        for i in (index - 1, index):
+            facts.append({
+                "fact_id": f"f:{brand}:category:{family}:{label}:{i}",
+                "family": family, "metric": "category_post_count", "label_key": label,
+                "source_value": str(counts[i]), "unit": "posts",
+                "fact_scope": {"brand_key": brand, "start_at": series[i]["start_at"], "end_at": series[i]["end_at"],
+                               "basis": "observed_label_assignments", "denominator": "observed_posts",
+                               "coverage": {"status": "observed_only", "covered_post_count": coverage[i],
+                                            "total_post_count": series[i]["post_count"]}},
+            })
+    return facts
+
+
+def _attach_peak_evidence(snapshot, *, as_of, policy, brand_aliases, observed_at=None):
+    """Read a bounded source sample inside each of the two reported peaks."""
+    requests = []
+    owners = []
+    for dossier in snapshot["dossiers"]:
+        if dossier["outcome"] != "narrative_eligible":
+            continue
+        finance = dossier["finance_context"]
+        windows = finance.get("peak_windows") or ([finance["focus_window"]] if finance.get("focus_window") else [])
+        for index, peak in enumerate(windows):
+            key = f'{dossier["source_row_provenance"]["candidate_id"]}:peak:{index}'
+            requests.append({
+                "candidate_id": key,
+                "brand_key": dossier["brand_key"],
+                "start_at": peak.get("evidence_start_at", peak["start_at"]),
+                "end_at": peak["end_at"],
+            })
+            owners.append((key, dossier, peak))
+    if not requests:
+        return
+    options = {"observed_at": observed_at} if observed_at else {}
+    rows: list[dict[str, Any]] = []
+    for request in requests:
+        try:
+            with transaction.atomic() if connection.in_atomic_block else nullcontext():
+                rows.extend(
+                    _fetch_evidence_rows(
+                        [request],
+                        as_of=as_of,
+                        rank_limit=4,
+                        peak_sources=True,
+                        **options,
+                    )
+                )
+        except OperationalError as exc:
+            if getattr(exc.__cause__, "sqlstate", None) != "57014":
+                raise
+            continue
+    pools = _prepare_evidence_pools(rows, policy=policy)
+    for key, dossier, peak in owners:
+        brand = dossier["brand_key"]
+        pool = pools.get(key, [])
+        for source in pool:
+            source["brand_relevance"] = _source_brand_relevance(source, brand, brand_aliases)
+        # Keep one place for audience discussion even during an official campaign.
+        ordered = sorted(pool, key=lambda source: (
+            not _direct_announcement(source, brand),
+            source["brand_relevance"]["status"] == "uncertain",
+            not bool(RELEASE_LABELS.intersection(source.get("post_type_keys", []))),
+            _dossier_evidence_sort_key(source),
+        ))
+        retained = []
+        clusters = set()
+        for source in ordered:
+            cluster = source.get("source_cluster_id") or source["evidence_id"]
+            if cluster in clusters:
+                continue
+            if (len(retained) == 2 and all(s.get("first_party_role") == "official" for s in retained)
+                    and source.get("first_party_role") == "official"
+                    and any(s.get("first_party_role") != "official" for s in ordered)):
+                continue
+            retained.append(source)
+            clusters.add(cluster)
+            if len(retained) == 3:
+                break
+        existing = {item["post_id"]: item["evidence_id"] for item in dossier["evidence"]}
+        peak["evidence_ids"] = []
+        for source in retained:
+            post_id = source["post_id"]
+            if post_id not in existing:
+                dossier["evidence"].append(source)
+                existing[post_id] = source["evidence_id"]
+            ref = existing[post_id]
+            peak["evidence_ids"].append(ref)
+            if "announcement_id" not in peak and _direct_announcement(source, brand):
+                peak["announcement_id"] = ref
+
+
+def _direct_announcement(source, brand):
+    """Recognize an official's explicit introduction of its own named product.
+
+    Release tags and other official posts are still leads for the editor.
+    A quoted launch, a question, or a prospective release cannot pin attribution.
+    """
+    if (source.get("first_party_role") != "official" or not source.get("handle_snapshot")
+            or source.get("source_flags", {}).get("post_kind") != "source_post"):
+        return False
+    text = source.get("original_text") or source.get("excerpt") or ""
+    text = re.sub(r"^(?:it['’]s here|today(?: is the day)?)[!,.:\s]+", "", text.strip(), flags=re.IGNORECASE)
+    opening = re.split(r"[.!?。！？\n]", text, maxsplit=1)[0].strip()
+    if re.search(r"[?？]|\b(?:might|could|rumou?r|next week|soon)\b|即将|预计", text[:len(opening) + 1], re.IGNORECASE):
+        return False
+    aliases = [brand, *source["brand_relevance"]["matched_aliases"]]
+    subject = "|".join(re.escape(alias) for alias in aliases if len(alias) > 2)
+    if not subject:
+        return False
+    return bool(re.match(
+        rf"[^\w]*((?:introducing|announcing|unveiling|we(?:'re| are) (?:launching|releasing))"
+        rf"\s+(?:the (?:new )?)?(?:{subject})(?![a-z0-9])|(?:{subject})(?:今日|正式)?(?:发布|推出))",
+        opening, re.IGNORECASE,
+    ))
 
 
 def _snapshot_brand_aliases(
@@ -2555,6 +2735,8 @@ def _fetch_evidence_rows(
     *,
     as_of: datetime,
     rank_limit: int,
+    peak_sources: bool = False,
+    observed_at: datetime | None = None,
 ) -> list[dict[str, Any]]:
     if not candidates:
         return []
@@ -2565,7 +2747,58 @@ def _fetch_evidence_rows(
     # the full brand history. A post gets rank_limit + 1 for streams that did
     # not select it; downstream role eligibility therefore uses a real ordinal
     # only for a bounded selection.
-    sql = """
+    # Official posts can occur anywhere within the peak. Read a separate
+    # brand/account-scoped lane before the ordinary quarter-window samples
+    # compete for space. A saved release tag is a ranking hint only.
+    official_peak_stream = """
+            UNION ALL
+            SELECT r.position, r.candidate_id, r.brand_key,
+                   r.dominant_post_type, r.dominant_sentiment, picked.tweet_id,
+                   1, r.rank_limit + 1, r.rank_limit + 1, r.rank_limit + 1, r.rank_limit + 1
+            FROM requested r
+            CROSS JOIN LATERAL (
+                SELECT p.tweet_id
+                FROM official_accounts account
+                JOIN posts p ON p.author_id = account.accounts_id
+                WHERE account.brand_key = r.brand_key AND account.first_party_role = 'official'
+                  AND p.created_at >= r.start_at AND p.created_at < r.end_at
+                  AND p.created_at < r.as_of AND p.fetched_at <= coalesce(r.observed_at, r.as_of)
+                  AND NOT coalesce(p.is_retweet, false) AND NOT coalesce(p.is_quote, false)
+                  AND nullif(btrim(p.text), '') IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM posts_brands pb
+                              WHERE pb.post_id = p.tweet_id AND pb.brand_id = r.brand_key)
+                ORDER BY
+                    (p.text ~* '^[[:space:][:punct:]]*(introducing|announcing|unveiling|we are (launching|releasing))') DESC,
+                    EXISTS (SELECT 1 FROM posts_brands_signals sig
+                            WHERE sig.post_id = p.tweet_id AND sig.brand_id = r.brand_key
+                              AND sig.post_type_key = ANY(%s::text[])) DESC,
+                    p.created_at, p.tweet_id
+                LIMIT r.rank_limit
+            ) picked
+    """ if peak_sources else ""
+    single_brand = peak_sources and len(candidates) == 1
+    candidate_pool_join = (
+        """
+                JOIN posts_brands pb
+                  ON pb.post_id = p.tweet_id
+                 AND pb.brand_id = %s::varchar COLLATE case_insensitive
+        """
+        if single_brand
+        else ""
+    )
+    candidate_pool_exists = (
+        ""
+        if single_brand
+        else """
+                  AND EXISTS (
+                        SELECT 1
+                        FROM posts_brands pb
+                        WHERE pb.post_id = p.tweet_id
+                          AND pb.brand_id = bucket.brand_key
+                  )
+        """
+    )
+    sql = f"""
         WITH compatible_state_versions AS (
             SELECT %s::text AS contract_version,
                    unnest(%s::text[]) AS taxonomy_version
@@ -2586,7 +2819,7 @@ def _fetch_evidence_rows(
                 item.end_at,
                 item.position,
                 bounds.as_of,
-                bounds.rank_limit
+                bounds.rank_limit, bounds.observed_at
             FROM unnest(
                 %s::text[], %s::text[], %s::timestamptz[],
                 %s::timestamptz[]
@@ -2594,7 +2827,7 @@ def _fetch_evidence_rows(
                 candidate_id, brand_key, start_at, end_at, position
             )
             CROSS JOIN (
-                SELECT %s::timestamptz AS as_of, %s::bigint AS rank_limit
+                SELECT %s::timestamptz AS as_of, {("%s::timestamptz" if observed_at else "NULL::timestamptz")} AS observed_at, %s::bigint AS rank_limit
             ) bounds
         ),
         time_buckets AS (
@@ -2612,7 +2845,7 @@ def _fetch_evidence_rows(
             FROM requested_bounds r
             CROSS JOIN generate_series(0, 3) AS bucket(bucket_index)
         ),
-        candidate_pool AS (
+        candidate_pool AS MATERIALIZED (
             SELECT
                 bucket.position,
                 bucket.candidate_id,
@@ -2622,9 +2855,11 @@ def _fetch_evidence_rows(
             CROSS JOIN LATERAL (
                 SELECT p.tweet_id::text AS tweet_id
                 FROM posts p
+                {candidate_pool_join}
                 WHERE p.created_at >= bucket.bucket_start
                   AND p.created_at < bucket.bucket_end
                   AND p.created_at < bucket.as_of
+                  {"AND p.fetched_at <= coalesce(bucket.observed_at, bucket.as_of)" if peak_sources or observed_at else ""}
                   AND (
                         (
                             nullif(btrim(p.text), '') IS NOT NULL
@@ -2638,17 +2873,12 @@ def _fetch_evidence_rows(
                             AND nullif(btrim(p.quoted_text), '') IS NOT NULL
                         )
                   )
-                  AND EXISTS (
-                        SELECT 1
-                        FROM posts_brands pb
-                        WHERE pb.post_id = p.tweet_id
-                          AND pb.brand_id = bucket.brand_key
-                  )
+                  {candidate_pool_exists}
                 ORDER BY p.created_at DESC, p.tweet_id ASC
                 LIMIT bucket.rank_limit
             ) ranked
         ),
-        resolved_sentiments AS (
+        resolved_sentiments AS MATERIALIZED (
             SELECT
                 pool.position,
                 pool.candidate_id,
@@ -2678,7 +2908,7 @@ def _fetch_evidence_rows(
                 pool.position, pool.candidate_id, pool.brand_key, pool.tweet_id,
                 state_any.post_id, state.sentiment
         ),
-        official_accounts AS (
+        official_accounts AS MATERIALIZED (
             SELECT ba.brand_id::text AS brand_key, ba.accounts_id,
                    min(ba.role_id::text) AS first_party_role
             FROM brands_accounts ba
@@ -2801,7 +3031,7 @@ def _fetch_evidence_rows(
                 LIMIT r.rank_limit
             )) WITH ORDINALITY AS ranked(tweet_id, stream_rank)
         ),
-        evidence_seed AS (
+        evidence_seed AS MATERIALIZED (
             SELECT
                 position,
                 candidate_id,
@@ -2821,7 +3051,7 @@ def _fetch_evidence_rows(
             ) seed_stream_rows
             GROUP BY position, candidate_id, brand_key, tweet_id
         ),
-        requested AS (
+        requested AS MATERIALIZED (
             SELECT
                 r.*,
                 post_type.dominant_post_type,
@@ -3021,6 +3251,7 @@ def _fetch_evidence_rows(
             SELECT * FROM contrast_stream
             UNION ALL
             SELECT * FROM recent_stream
+            {official_peak_stream}
         ),
         bounded_ids AS (
             SELECT
@@ -3201,8 +3432,12 @@ def _fetch_evidence_rows(
         [_parse_utc(str(row["start_at"])) for row in candidates],
         [_parse_utc(str(row["end_at"])) for row in candidates],
         as_of,
+        *([observed_at] if observed_at else []),
         rank_limit,
+        *([str(candidates[0]["brand_key"])] if single_brand else []),
     ]
+    if peak_sources:
+        params.append(sorted(RELEASE_LABELS))
     with connection.cursor() as cursor:
         cursor.execute(sql, params)
         names = [column.name for column in cursor.description]

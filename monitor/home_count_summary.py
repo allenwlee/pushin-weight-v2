@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 from django.db import DatabaseError, connection, transaction
@@ -33,6 +35,7 @@ HOME_COUNTS = MaterializationDefinition(
     ),
     lock_id=REFRESH_LOCK,
     cutoff_sql="date_trunc('day', transaction_timestamp(), 'UTC')",
+    online_refresh=True,
 )
 
 
@@ -44,8 +47,105 @@ def _populated(cursor: CursorWrapper) -> bool:
     return is_populated(cursor, HOME_COUNTS)
 
 
+@contextmanager
+def pulse_count_deadline(deadline: float):
+    """Limit every statement in an attempt to the remaining Pulse allowance."""
+    remaining_ms = int((deadline - monotonic()) * 1000)
+    if remaining_ms <= 0:
+        raise DatabaseError("Pulse count deadline expired")
+    if connection.vendor != "postgresql":
+        yield
+        return
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT current_setting('statement_timeout'), setting::bigint "
+            "FROM pg_settings WHERE name='statement_timeout'"
+        )
+        previous, previous_ms = cursor.fetchone()
+        def enforce_deadline(execute, sql, params, many, context):
+            # PostgreSQL must be allowed to roll back an aborted savepoint
+            # before any further SET or SELECT can run on the connection.
+            if sql.lstrip().upper().startswith(("SAVEPOINT ", "RELEASE SAVEPOINT ", "ROLLBACK TO SAVEPOINT ")):
+                return execute(sql, params, many, context)
+            remaining_ms = int((deadline - monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise DatabaseError("Pulse count deadline expired")
+            limit_ms = min(remaining_ms, previous_ms) if previous_ms else remaining_ms
+            execute("SELECT set_config('statement_timeout', %s, true)", [f"{limit_ms}ms"], False, context)
+            return execute(sql, params, many, context)
+
+        # On error the surrounding transaction/savepoint restores the setting.
+        with connection.execute_wrapper(enforce_deadline):
+            yield
+        cursor.execute("SELECT set_config('statement_timeout', %s, true)", [previous])
+
+
 def refresh_home_counts() -> dict[str, str | int]:
     return refresh_materialization(HOME_COUNTS)
+
+
+def home_counts_usable_boundary(
+    cursor: CursorWrapper,
+    *,
+    start: datetime,
+    end: datetime,
+    observation_cutoff: datetime,
+) -> datetime | None:
+    """Return the highest 15-minute boundary safely readable from home_brand_time_counts.
+
+    Guarantees every counted post in [start, boundary) had fetched_at <= observation_cutoff
+    and no unrefreshed mutation invalidates [start, boundary). Returns None when the
+    materialized view is unpopulated or unusable so callers fall back to source rows.
+    """
+    if connection.vendor != "postgresql":
+        return None
+    try:
+        with transaction.atomic():
+            if not _populated(cursor):
+                return None
+            day = utc_day(end)
+            cursor.execute(
+                f"""
+                SELECT boundary FROM (
+                    SELECT least(
+                        cutoff, %s::timestamptz, %s::timestamptz,
+                        CASE WHEN source_generation = published_generation THEN cutoff
+                        ELSE date_bin('15 minutes', dirty_since,
+                                      TIMESTAMPTZ '2000-01-01 00:00:00+00') END
+                    ) AS boundary, {_HISTORY_CLEAN} AS clean
+                    FROM materialization_state
+                    WHERE dataset_key = %s AND cutoff IS NOT NULL
+                    AND published_generation IS NOT NULL
+                    AND (source_generation = published_generation OR dirty_since IS NOT NULL)
+                ) publication WHERE clean OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
+                """,
+                [day, end, HOME_COUNTS.dataset_key],
+            )
+            publication = cursor.fetchone()
+            if not publication or publication[0] is None:
+                return None
+            boundary = publication[0]
+            if boundary <= start:
+                return None
+            cursor.execute(
+                """
+                SELECT date_bin('15 minutes', min(created_at),
+                                TIMESTAMPTZ '2000-01-01 00:00:00+00')
+                FROM posts
+                WHERE fetched_at > %s::timestamptz
+                  AND created_at >= %s::timestamptz
+                  AND created_at < %s::timestamptz
+                """,
+                [observation_cutoff, start, boundary],
+            )
+            future_row = cursor.fetchone()
+            if future_row and future_row[0] is not None:
+                boundary = min(boundary, future_row[0])
+            return boundary if boundary > start else None
+    except DatabaseError as error:
+        if _sqlstate(error) in _RECOVERABLE:
+            return None
+        raise
 
 
 def read_home_counts(
@@ -61,7 +161,7 @@ def read_home_counts(
     """Read one SQL snapshot of valid history plus its exact live tail.
 
     Reuse the unchanged prefix and recount the first dirty bucket onward live.
-    Return None without a usable publication/prefix, distinct from an empty result.
+    Return None without a usable publication, distinct from an empty result.
     Comparisons count partial first/midpoint buckets from source, keeping their
     rolling boundaries exact. Daily chart callers validate local midnights.
     """
@@ -92,12 +192,12 @@ def read_home_counts(
                               TIMESTAMPTZ '2000-01-01 00:00:00+00') END
             ) AS boundary, {_HISTORY_CLEAN} AS clean
             FROM materialization_state
-            WHERE dataset_key = %s AND cutoff >= %s
+            WHERE dataset_key = %s AND cutoff IS NOT NULL
             AND published_generation IS NOT NULL
             AND (source_generation = published_generation OR dirty_since IS NOT NULL)
-        ) publication WHERE clean OR boundary > %s
+        ) publication WHERE clean OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
     """
-    health_params = [day, HOME_COUNTS.dataset_key, day, start]
+    health_params = [day, HOME_COUNTS.dataset_key]
     try:
         # A catalog/lifecycle preflight avoids taking a read lock on an initially
         # unpopulated view while its first ordinary REFRESH is running.
@@ -129,21 +229,24 @@ def read_home_counts(
             else:
                 group_sql = "(bucket_start >= %s)"
                 group_params = [midpoint]
-            partial = saved_start != start or split_end != split_start
+            # Give PostgreSQL a bounded timestamp scan for each uncovered range.
+            # A full rolling-window predicate can drive the join from every post-brand link.
+            live_ranges = [(max(start, boundary), end)]
+            if saved_start != start:
+                live_ranges.append((start, min(saved_start, end)))
             saved_edge_sql = ""
             saved_edge_params = []
-            live_edge_sql = ""
-            live_edge_params = []
-            if partial:
+            if split_start != split_end:
                 saved_edge_sql = "AND NOT (bucket_start >= %s AND bucket_start < %s)"
                 saved_edge_params = [split_start, split_end]
-                live_edge_sql = (
-                    "AND (p.created_at >= %s OR p.created_at < %s "
-                    "OR (p.created_at >= %s AND p.created_at < %s))"
-                )
-                live_edge_params = [boundary, saved_start, split_start, split_end]
-            # Supply a concrete date for the planner's live-tail selectivity.
-            # Recheck its validity in the count statement's MVCC snapshot: an
+                live_ranges.append((max(start, split_start), min(split_end, end)))
+            live_range_sql = " OR ".join(
+                "(p.created_at >= %s AND p.created_at < %s)" for _ in live_ranges
+            )
+            live_range_params = [timestamp for interval in live_ranges for timestamp in interval]
+            # Keep the time-bounded posts as the driver even for short tails;
+            # a brand-first plan can scan all links and probe the large posts table.
+            # Recheck the publication boundary in the count statement's MVCC snapshot: an
             # earlier concurrent correction forces the exact-source fallback.
             cursor.execute(
                 f"""
@@ -159,14 +262,17 @@ def read_home_counts(
                     {flag_sql}
                     UNION ALL
                     SELECT b.nickname, p.created_at, 1::bigint
-                    FROM health, posts_brands pb
-                    JOIN posts p ON p.tweet_id = pb.post_id
+                    FROM health, posts p
+                    CROSS JOIN LATERAL (
+                        SELECT brand_id FROM posts_brands
+                        WHERE post_id = p.tweet_id
+                        OFFSET 0
+                    ) pb
                     JOIN brands b ON b.nickname = pb.brand_id
                     LEFT JOIN posts_unsanctioned_flags f ON f.post_id = p.tweet_id
                     LEFT JOIN posts_untracked_brand_promotions u ON u.post_id = p.tweet_id
                     WHERE b.nickname = ANY(%s::varchar[] COLLATE case_insensitive)
-                    AND p.created_at >= %s AND p.created_at < %s
-                    {live_edge_sql}
+                    AND ({live_range_sql})
                     {raw_flag_sql}
                 ), grouped AS (
                     SELECT brand_id, {group_sql} AS bucket, sum(n)::bigint AS count
@@ -183,9 +289,7 @@ def read_home_counts(
                     min(boundary, end),
                     *saved_edge_params,
                     brand_ids,
-                    start if partial else max(start, boundary),
-                    end,
-                    *live_edge_params,
+                    *live_range_params,
                     *group_params,
                 ],
             )

@@ -11,7 +11,11 @@ from pathlib import Path
 
 from tests.ui_assurance.each import (
     EVIDENCE_PATH as EACH_EVIDENCE_PATH,
+)
+from tests.ui_assurance.each import (
     RUNTIME_PATH as EACH_RUNTIME_PATH,
+)
+from tests.ui_assurance.each import (
     assess_each_runtime,
 )
 from tests.ui_assurance.evidence import build_evidence
@@ -21,9 +25,11 @@ EVIDENCE_RELATIVE_PATH = Path(".ollija/tmp/ui-assurance-evidence.json")
 EVIDENCE_PATH = ROOT / EVIDENCE_RELATIVE_PATH
 FOCUSED_TESTS = [
     "tests/test_general_readers.py",
+    "tests/test_general_recent_index.py",
     "tests/test_general_timing.py",
     "tests/test_general_jobs_people.py",
     "tests/test_general_views.py",
+    "tests/test_general_concurrency.py",
     "tests/test_general_editorial.py",
     "tests/test_chatter_page.py",
     "tests/test_chatter_page_browser.py",
@@ -31,9 +37,16 @@ FOCUSED_TESTS = [
     "tests/test_graphics_readers.py::test_story_video_keeps_poster_without_prefetching",
     "tests/test_content_detail.py",
     "tests/test_general_browser.py",
+    "tests/test_home_v22_browser.py::HomeV22MetadataParityBrowserTests::test_desktop_pulse_brand_columns_and_right_axis_after_refresh",
+    "tests/test_pulse_browser.py",
+    "tests/test_pulse_pipeline_browser.py",
+    "tests/test_pulse_readers.py::test_historical_product_restores_latest_schema",
     "tests/test_chatter_pool_browser.py",
     "tests/test_dashboard_each.py",
     "tests/test_dashboard_each_browser.py",
+    "tests/test_each_dirty_post_tracking.py",
+    "tests/test_each_date_correction_race.py",
+    "tests/test_each_refresh_rollback.py",
     "tests/test_each_assurance.py",
     "tests/test_each_performance_fixture.py",
     "tests/test_performance_bootstrap_browser.py",
@@ -51,7 +64,19 @@ FOCUSED_TESTS = [
     "tests/test_feed_geography.py",
     "tests/test_views.py",
     "tests/test_home_v22_filter_pills.py",
+    "tests/test_home_sentiment_counts.py",
+    "tests/test_home_multibrand_sentiment.py",
+    "tests/test_home_multibrand_classification.py",
+    "tests/test_home_sentiment_masks.py",
+    "tests/test_geolocation_access.py::test_home_sentiment_falls_back_when_old_deploy_revokes_new_views",
+    "tests/staging_refresh/test_policy.py",
+    "tests/staging_refresh/test_database.py::test_candidate_validation_blocks_every_unsafe_shape",
+    "tests/test_feed_membership_pagination.py",
     "tests/test_home_v22_feed_row_shape.py",
+    "tests/test_home_v22_browser.py::PublicTrackedBrandsBrowserTests::test_descending_windows_and_timeout_feedback_use_one_click",
+    "tests/test_home_v22_browser.py::PublicTrackedBrandsBrowserTests::test_general_can_open_while_home_chart_recount_times_out",
+    "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_long_window_switches_commit_before_the_client_timeout",
+    "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_anonymous_filters_window_and_pulse_share_one_request_state",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_stage1_taxonomy_filters_round_trip_without_cross_brand_product_matches",
     "tests/test_home_v22_browser.py::HomeV22MetadataParityBrowserTests::test_multibrand_product_filter_and_brand_page_keep_brand_provenance",
     "tests/test_home_v22_browser.py::HomeV22MetadataParityBrowserTests::test_classification_states_render_without_fabricated_taxonomy",
@@ -84,7 +109,6 @@ FULL_ADDITIONAL_TESTS = [
     "tests/test_home_chart_pulse.py",
     "tests/test_home_v22_topbar_layout.py",
     "tests/test_ui_assurance_brand_inventory.py",
-    "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_anonymous_filters_window_and_pulse_share_one_request_state",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_locale_autonyms_footer_and_legacy_original_normalization",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_v24_locale_and_window_controls_keep_geometry_and_copy",
     "tests/test_home_v22_browser.py::HomeV22BrowserTests::test_mobile_locale_toggle_stays_inside_title_row",
@@ -142,6 +166,21 @@ def candidate_declaration(root: Path, revision: str) -> str:
     (root / path).parent.mkdir(parents=True, exist_ok=True)
     (root / path).write_text(json.dumps(data, indent=2) + "\n")
     return str(path)
+
+
+def require_general_performance_requests(evidence, declaration):
+    """Zero-request interactions cannot satisfy General's performance workload."""
+    declared = {row["id"]: row for row in declaration["scenarios"] if row["id"].startswith("general-")}
+    observed = {row["scenario_id"]: row for row in evidence.get("scenarios", [])}
+    for key, scenario in declared.items():
+        row = observed.get(key)
+        if row is None:
+            raise RuntimeError(f"Missing General performance scenario: {key}")
+        requests = sum(item["requests"] for item in row.get("network_observations", [])
+                       if item["path"].split("?", 1)[0] == "/general/feed/")
+        # Four refreshes, four continuations and two four-panel selection changes.
+        if requests < 16 * scenario["runs"]:
+            raise RuntimeError(f"General performance omitted required data requests: {key}")
 
 
 def _require_candidate_performance_args(
@@ -359,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "sealed performance evidence does not match the measured revision"
                 )
+            require_general_performance_requests(
+                performance_result["payload"]["evidence"],
+                json.loads((ROOT / args.performance_declaration).read_text()),
+            )
+
         print(
             json.dumps(
                 {

@@ -52,6 +52,10 @@ class Command(BaseCommand):
             help="JSON campaign: windows with since/until, optional name and supplemental_queries.",
         )
         parser.add_argument(
+            "--call-ids", nargs="+", metavar="CALL",
+            help="Restrict a new campaign to these enabled search routes (for example, B3).",
+        )
+        parser.add_argument(
             "--campaign-name", help="Stable name for the saved collection instructions."
         )
         parser.add_argument(
@@ -185,7 +189,7 @@ class Command(BaseCommand):
                         "--runtime-revision requires a full 40-character commit SHA"
                     )
             if options["manifest"] or options["month_recipe"]:
-                if any(
+                if options["call_ids"] is not None or any(
                     options[key]
                     for key in [
                         "since",
@@ -223,11 +227,13 @@ class Command(BaseCommand):
                             "provide both --since and --until, or --windows, or --manifest"
                         )
                     windows = [(options["since"], options["until"])]
+                call_ids = options["call_ids"]
+                name_input = (windows, sorted(call_ids)) if call_ids else windows
                 name = (
                     options["campaign_name"]
                     or config.get("name")
                     or "x-backfill-"
-                    + hashlib.sha256(json.dumps(windows).encode()).hexdigest()[:16]
+                    + hashlib.sha256(json.dumps(name_input).encode()).hexdigest()[:16]
                 )
                 supplements = [
                     (row["call_id"], row["query"])
@@ -238,6 +244,7 @@ class Command(BaseCommand):
                     windows=windows,
                     campaign_name=name,
                     supplemental_queries=supplements,
+                    call_ids=call_ids,
                     direct_concurrency=32
                     if options["model_concurrency"] is None
                     else options["model_concurrency"],

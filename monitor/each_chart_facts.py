@@ -12,7 +12,7 @@ from core.materializations import MaterializationDefinition, sqlstate
 from monitor.each_request_budget import EachChartUnavailable, EachRequestBudget
 from x_monitor.translator import SOURCE_SCRIPT_TAGS, TRUSTED_SOURCE_LANGS
 
-__all__ = ["EACH_FACTS", "EachChartUnavailable", "read_each_fact_groups"]
+__all__ = ["EACH_FACTS", "EachChartUnavailable", "each_publication_boundary", "read_each_fact_groups"]
 
 EACH_FACTS = MaterializationDefinition(
     dataset_key="each.brand_post_facts.v1",
@@ -30,10 +30,17 @@ EACH_FACTS = MaterializationDefinition(
     ),
     lock_id=726_514_095,
     cutoff_sql="date_trunc('day', transaction_timestamp(), 'UTC') - interval '1 day'",
-    refresh_timeout="90s",
-    bootstrap_timeout="120s",
+    # Concurrent refresh includes the source SELECT, diff, and index updates.
+    # A three-minute attempt timed out under live load. The five-minute bound
+    # can leave little room for the other work in the 15-minute interval.
+    refresh_timeout="300s",
+    bootstrap_timeout="300s",
     refresh_work_mem="8MB",
     advance_barrier=True,
+    online_refresh=True,
+    online_barrier_attempts=61,
+    online_capability="each_facts_online_tracking_v1",
+    online_dirty_ids_capability="each_facts_dirty_post_ids_v1",
 )
 STATE_COLUMNS = ("state_contract_version", "state_taxonomy_version", "state_outcome")
 SIGNATURE_COLUMNS = {
@@ -55,43 +62,145 @@ SIGNATURE_COLUMNS = {
 }
 
 
-def _read_groups(brand_id, tab, start, end, bucket, tz, at):
-    columns = SIGNATURE_COLUMNS[tab]
-    day = at.astimezone(UTC).replace(
+def _publication_day(at):
+    return at.astimezone(UTC).replace(
         hour=0, minute=0, second=0, microsecond=0
     ) - timedelta(days=1)
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
+
+
+def each_publication_boundary(cursor, start, end, at):
+    """Return the prefix whose saved facts are valid in the current snapshot."""
+    day = _publication_day(at)
+    cursor.execute(
+        """
             SELECT CASE WHEN COALESCE((SELECT relispopulated FROM pg_class
                          WHERE oid=to_regclass('each_brand_post_facts')), FALSE)
                          AND published_generation IS NOT NULL
+                         AND cutoff IS NOT NULL
                          AND (source_generation=published_generation OR dirty_since IS NOT NULL)
                     THEN least(cutoff,%s::timestamptz,
                          CASE WHEN source_generation=published_generation THEN cutoff ELSE dirty_since END)
                     END
             FROM materialization_state WHERE dataset_key=%s
         """,
-            [day, EACH_FACTS.dataset_key],
-        )
-        publication = cursor.fetchone()
-    boundary = publication[0] if publication and publication[0] is not None else start
-    boundary = max(start, min(boundary, end))
-    projected = ", ".join(("created_at", *columns))
-    live = (
-        "SELECT "
-        + projected
-        + " FROM each_brand_post_facts_source WHERE brand_id=%s AND created_at >= %s AND created_at < %s"
+        [day, EACH_FACTS.dataset_key],
     )
-    data_params = [brand_id, boundary, end]
+    publication = cursor.fetchone()
+    boundary = publication[0] if publication and publication[0] is not None else start
+    return max(start, min(boundary, end))
+
+
+def each_publication_details(cursor, start, end, at):
+    """Read bounded invalidations only inside a stable database snapshot."""
+    boundary = each_publication_boundary(cursor, start, end, at)
+    cursor.execute("SELECT to_regprocedure(%s) IS NOT NULL", [EACH_FACTS.online_dirty_ids_capability + "()"])
+    if not cursor.fetchone()[0]:
+        return boundary, None
+    cursor.execute(
+        """SELECT cutoff, dirty_post_ids FROM materialization_state
+           WHERE dataset_key=%s AND published_generation IS NOT NULL AND cutoff IS NOT NULL
+             AND dirty_post_ids IS NOT NULL
+             AND (source_generation=published_generation OR dirty_since IS NOT NULL)
+             AND COALESCE((SELECT relispopulated FROM pg_class
+                           WHERE oid=to_regclass('each_brand_post_facts')), FALSE)""",
+        [EACH_FACTS.dataset_key],
+    )
+    publication = cursor.fetchone()
+    if publication is None:
+        return boundary, None
+    return max(start, min(publication[0], _publication_day(at), end)), publication[1]
+
+
+def _read_groups(brand_id, tab, start, end, bucket, tz, at, *, stable_snapshot=False):
+    columns = SIGNATURE_COLUMNS[tab]
+    with connection.cursor() as cursor:
+        if stable_snapshot:
+            boundary, dirty_ids = each_publication_details(cursor, start, end, at)
+        else:
+            boundary, dirty_ids = each_publication_boundary(cursor, start, end, at), None
+    projected = ", ".join(("created_at", *columns))
+    if tab == "sentiment":
+        # The source view looks the Post up again and always reads legacy
+        # signals. The category reader only consults those signals when there
+        # is no state for the exact requested brand spelling.
+        live = """
+            SELECT p.created_at, s.post_id IS NOT NULL AS state_present,
+                   s.brand_id::text AS state_brand_id,
+                   s.contract_version AS state_contract_version,
+                   s.taxonomy_version AS state_taxonomy_version,
+                   s.outcome AS state_outcome, s.sentiment::text AS state_sentiment,
+                   COALESCE(legacy.brand_ids, ARRAY[]::text[]) AS legacy_sentiment_brand_ids,
+                   COALESCE(legacy.sentiments, ARRAY[]::text[]) AS legacy_sentiment_values
+            FROM posts p
+            CROSS JOIN LATERAL (
+                SELECT post_id, brand_id FROM posts_brands
+                WHERE post_id=p.tweet_id AND brand_id=%s OFFSET 0
+            ) pb
+            LEFT JOIN posts_brands_classification_states s
+              ON s.post_id=pb.post_id AND s.brand_id=pb.brand_id
+            LEFT JOIN LATERAL (
+                SELECT array_agg(v.brand_id ORDER BY v.brand_id COLLATE "C") AS brand_ids,
+                       array_agg(v.sentiment ORDER BY v.brand_id COLLATE "C") AS sentiments
+                FROM (
+                    SELECT g.brand_id::text COLLATE "C" AS brand_id,
+                           CASE WHEN count(DISTINCT NULLIF(g.sentiment::text, '') COLLATE "C")=1
+                                THEN min(NULLIF(g.sentiment::text, '') COLLATE "C") END AS sentiment
+                    FROM posts_brands_signals g
+                    WHERE (s.post_id IS NULL OR s.brand_id::text COLLATE "C" <> %s COLLATE "C")
+                      AND g.post_id=pb.post_id AND g.brand_id=pb.brand_id
+                    GROUP BY g.brand_id::text COLLATE "C"
+                ) v
+            ) legacy ON true
+            WHERE p.created_at >= %s AND p.created_at < %s
+        """
+        live_brand_params = [brand_id, brand_id]
+    elif tab == "role":
+        # Role needs only the post's author and brand membership. Reading
+        # those directly avoids looking every live post up a second time
+        # through the wide classification source view.
+        live = """
+            SELECT p.created_at, p.author_account_key
+            FROM posts p
+            WHERE EXISTS (
+                SELECT 1 FROM posts_brands pb
+                WHERE pb.post_id=p.tweet_id AND pb.brand_id=%s
+            )
+              AND p.created_at >= %s AND p.created_at < %s
+        """
+        live_brand_params = [brand_id]
+    else:
+        live = (
+            "SELECT "
+            + ", ".join("f." + column for column in ("created_at", *columns))
+            + " FROM posts p CROSS JOIN LATERAL (SELECT " + projected
+            + " FROM each_brand_post_facts_source WHERE post_id=p.tweet_id AND brand_id=%s OFFSET 0) f"
+            + " WHERE p.created_at >= %s AND p.created_at < %s"
+        )
+        live_brand_params = [brand_id]
+
+    def live_params(lower, upper=end):
+        return [*live_brand_params, lower, upper]
+
+    data_params = live_params(boundary)
     if boundary > start:
+        saved_filter = '' if dirty_ids is None else ' AND NOT (post_id COLLATE "C" = ANY(%s::text[] COLLATE "C"))'
         sources = (
             "SELECT "
             + projected
-            + " FROM each_brand_post_facts WHERE brand_id=%s AND created_at >= %s AND created_at < %s UNION ALL "
+            + " FROM each_brand_post_facts WHERE brand_id=%s AND created_at >= %s AND created_at < %s"
+            + saved_filter + " UNION ALL "
             + live
         )
-        data_params = [brand_id, start, boundary, *data_params]
+        data_params = [brand_id, start, boundary, *([] if dirty_ids is None else [dirty_ids]), *data_params]
+        if dirty_ids:
+            sources += ''' UNION ALL
+                SELECT changed.* FROM (
+                    SELECT DISTINCT item COLLATE "C" AS post_id FROM unnest(%s::text[]) item
+                ) dirty CROSS JOIN LATERAL (''' + live + '''
+                    AND p.tweet_id=dirty.post_id COLLATE "default"
+                    AND p.tweet_id COLLATE "C"=dirty.post_id COLLATE "C" OFFSET 0
+                ) changed'''
+            data_params += [dirty_ids, *live_params(start, boundary)]
     else:
         sources = live
     bucket_sql = (
@@ -193,7 +302,7 @@ def _read_groups(brand_id, tab, start, end, bucket, tz, at):
             with connection.cursor() as cursor:
                 cursor.execute(
                     fallback,
-                    [brand_id, start, end, bucket_value, *signature_params]
+                    [*live_params(start), bucket_value, *signature_params]
                     + ([brand_id] if tab == "role" else []),
                 )
                 return [
@@ -227,6 +336,6 @@ def read_each_fact_groups(
                     cursor.execute(
                         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                     )
-            result = _read_groups(brand_id, tab, start, end, bucket, tz, at)
+            result = _read_groups(brand_id, tab, start, end, bucket, tz, at, stable_snapshot=owns_snapshot)
             budget.remaining_ms()
             return result

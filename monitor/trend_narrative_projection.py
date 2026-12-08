@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from django.db.models import Prefetch
 from django.urls import reverse
@@ -17,15 +19,19 @@ from django.utils.translation import gettext, override
 from core.models import (
     Brand,
     BrandTrendNarrative,
+    OriginalContentSource,
     TrendNarrative,
     TrendNarrativeSubject,
+    TrendNarrativeRun,
     TrendNarrativeVisibleRun,
 )
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
 from monitor.trend_narrative_coverage import selected_coverage
 from x_monitor.config import HeadlineNarrativeConfig, load_config
 
 _ZH_LOCALES = frozenset({"zh_cn", "zh-cn", "zh_hans", "zh-hans"})
 _JA_LOCALES = frozenset({"ja", "ja-jp"})
+_PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 def project_trend_narrative(
@@ -33,6 +39,7 @@ def project_trend_narrative(
     *,
     locale: str,
     selected_brand_keys: Sequence[str] | None = None,
+    hourly_roster: Sequence[str] | None = None,
     now=None,
     computed_at: str | None = None,
     config: HeadlineNarrativeConfig | None = None,
@@ -47,6 +54,16 @@ def project_trend_narrative(
     is_ja = str(locale).casefold() in _JA_LOCALES
     selected = _normalize_selected_brands(selected_brand_keys)
 
+    hourly = hourly_roster is not None
+    if hourly:
+        selected_set = set(selected) if selected is not None else None
+        hourly_keys = [
+            key for key in _unique_strings(hourly_roster)
+            if selected_set is None or key in selected_set
+        ]
+    else:
+        hourly_keys = None
+
     if not active_config.serving_active:
         return _disabled_projection(
             window_days=window_days,
@@ -55,7 +72,7 @@ def project_trend_narrative(
             is_ja=is_ja,
         )
 
-    if active_config.publication_source == "legacy_only":
+    if active_config.publication_source == "legacy_only" and not hourly:
         if is_ja:
             return _empty_v3_projection(
                 window_days=window_days,
@@ -74,17 +91,26 @@ def project_trend_narrative(
             config=active_config,
         )
 
+    visible_runs = TrendNarrativeVisibleRun.objects.filter(window_days=window_days)
+    outcomes = BrandTrendNarrative.objects.all()
+    sources = OriginalContentSource.objects.select_related("post").only(
+        "id", "text_id", "position", "url_snapshot", "author_label_snapshot", "post_id", "post__created_at",
+    )
+    if hourly:
+        visible_runs = visible_runs.filter(run__workflow_key=HOURLY_WORKFLOW)
+        outcomes = outcomes.filter(brand_key_snapshot__in=hourly_keys)
     visible = (
-        TrendNarrativeVisibleRun.objects.filter(window_days=window_days)
+        visible_runs
         .select_related("run")
+        .defer("run__snapshot", "run__config_snapshot", "run__decisions", "run__outcome")
         .prefetch_related(
             Prefetch(
                 "run__brand_narratives",
-                queryset=BrandTrendNarrative.objects.select_related(
+                queryset=outcomes.select_related(
                     "brand", "last_good__brand"
                 ).prefetch_related(
-                    "localized_texts__sources",
-                    "last_good__localized_texts__sources",
+                    Prefetch("localized_texts__sources", queryset=sources),
+                    Prefetch("last_good__localized_texts__sources", queryset=sources),
                     "localized_subject_labels",
                     "last_good__localized_subject_labels",
                 ).defer(
@@ -104,11 +130,14 @@ def project_trend_narrative(
             )
         )
         .first()
+        if not hourly or hourly_keys
+        else None
     )
     if visible is not None:
         return _project_visible_run(
             visible,
             selected_brand_keys=selected,
+            hourly_keys=hourly_keys,
             is_zh=is_zh,
             is_ja=is_ja,
             now=requested_at,
@@ -116,7 +145,7 @@ def project_trend_narrative(
             config=active_config,
         )
 
-    if active_config.legacy_fallback_enabled and not is_ja:
+    if active_config.legacy_fallback_enabled and not is_ja and not hourly:
         legacy = _project_legacy_trend_narrative(
             window_days,
             selected_brand_keys=selected,
@@ -132,6 +161,7 @@ def project_trend_narrative(
     return _empty_v3_projection(
         window_days=window_days,
         selected_brand_keys=selected,
+        hourly_keys=hourly_keys,
         is_zh=is_zh,
         is_ja=is_ja,
         now=requested_at,
@@ -261,42 +291,49 @@ def _project_visible_run(
     now,
     computed_at: str,
     config: HeadlineNarrativeConfig,
+    hourly_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Project rows from exactly the run captured by the visible pointer."""
     run = visible.run
     outcomes = {row.brand_key_snapshot: row for row in run.brand_narratives.all()}
-    manifest = _unique_strings(run.brand_manifest)
-    manifest_set = set(manifest)
-    ranked = [key for key in _unique_strings(run.internal_order) if key in manifest_set]
-    ranked_set = set(ranked)
-    ranked.extend(key for key in manifest if key not in ranked_set)
     explicit = selected_brand_keys is not None
-    if explicit:
-        selected_set = set(selected_brand_keys)
-        candidates = [key for key in ranked if key in selected_set]
-        candidate_set = set(candidates)
-        candidates.extend(
-            key for key in selected_brand_keys if key not in candidate_set
-        )
+    if hourly_keys is not None:
+        candidates = chosen = hourly_keys
     else:
-        candidates = ranked
-
-    # A one- or two-brand saved view always keeps those explicit brands.
-    # Default and truncated sets demote deterministic empty/data-quality rows
-    # so a usable narrative is not displaced by a terminal placeholder.
-    if not explicit or len(candidates) > 2:
-        rank_index = {key: index for index, key in enumerate(candidates)}
-        candidates.sort(
-            key=lambda key: (
-                _non_narrative_sort_key(outcomes.get(key)),
-                rank_index[key],
-            )
-        )
-    chosen = candidates[:2]
+        manifest = _unique_strings(run.brand_manifest)
+        manifest_set = set(manifest)
+        ranked = [key for key in _unique_strings(run.internal_order) if key in manifest_set]
+        ranked_set = set(ranked)
+        ranked.extend(key for key in manifest if key not in ranked_set)
+        if explicit:
+            selected_set = set(selected_brand_keys)
+            candidates = [key for key in ranked if key in selected_set]
+            candidate_set = set(candidates)
+            candidates.extend(key for key in selected_brand_keys if key not in candidate_set)
+        else:
+            candidates = ranked
+        # Legacy ranked readers keep at most two cards and demote empty rows.
+        if not explicit or len(candidates) > 2:
+            candidates.sort(key=lambda key: _non_narrative_sort_key(outcomes.get(key)))
+        chosen = candidates[:2]
     missing = [key for key in chosen if key not in outcomes]
     current_brands = {
         brand.nickname: brand for brand in Brand.objects.filter(nickname__in=missing)
     }
+    day_dossiers = {}
+    if hourly_keys is not None and run.window_days == 1 and not (is_zh or is_ja):
+        run_ids = set()
+        for row in outcomes.values():
+            if row.status == BrandTrendNarrative.Status.APPROVED:
+                run_ids.add(row.run_id)
+            elif row.last_good_id:
+                run_ids.add(row.last_good.run_id)
+        day_dossiers = {
+            (run_id, dossier["brand_key"]): dossier
+            for run_id, snapshot in TrendNarrativeRun.objects.filter(pk__in=run_ids)
+            .values_list("pk", "snapshot")
+            for dossier in snapshot.get("dossiers", [])
+        }
     items = [
         _per_brand_item(
             outcomes.get(key),
@@ -307,6 +344,8 @@ def _project_visible_run(
             is_ja=is_ja,
             now=now,
             config=config,
+            day_dossiers=day_dossiers,
+            hourly_facts_as_of=run.facts_as_of if hourly_keys is not None else None,
         )
         for key in chosen
     ]
@@ -337,11 +376,13 @@ def _empty_v3_projection(
     is_ja: bool = False,
     now,
     computed_at: str,
+    hourly_keys: list[str] | None = None,
 ) -> dict[str, Any]:
-    selected = selected_brand_keys or []
+    selected = hourly_keys if hourly_keys is not None else selected_brand_keys or []
+    shown = selected if hourly_keys is not None else selected[:2]
     brands = {
         brand.nickname: brand
-        for brand in Brand.objects.filter(nickname__in=selected[:2])
+        for brand in Brand.objects.filter(nickname__in=shown)
     }
     items = [
         _per_brand_item(
@@ -354,7 +395,7 @@ def _empty_v3_projection(
             now=now,
             config=None,
         )
-        for key in selected[:2]
+        for key in shown
     ]
     return _v3_projection(
         window_days=window_days,
@@ -423,6 +464,10 @@ def _v3_projection(
         "window_days": window_days,
         "computed_at": computed_at,
         "facts_as_of": facts_as_of,
+        "facts_as_of_label": (
+            _absolute_time(datetime.fromisoformat(facts_as_of), is_zh=is_zh, is_ja=is_ja)
+            if facts_as_of else ""
+        ),
         "state": state,
         "state_label": _v3_state_label(state, is_zh=is_zh, is_ja=is_ja),
         "items": items,
@@ -462,6 +507,47 @@ def _v2_compatibility(*, body: str, items: list[dict[str, Any]]) -> dict[str, An
     }
 
 
+def _collection_coverage(outcome: BrandTrendNarrative | None) -> tuple[int, int]:
+    coverage = outcome.provenance.get("collection_coverage") if outcome is not None else None
+    if isinstance(coverage, dict):
+        missing = coverage.get("missing_microseconds")
+        expected = coverage.get("expected_microseconds")
+        if type(missing) is int and type(expected) is int and expected > 0 and 0 <= missing <= expected:
+            return missing, expected
+    return 0, 0
+
+
+def _collection_coverage_note(missing: int, expected: int, *, is_zh: bool, is_ja: bool) -> str:
+    if not missing:
+        return ""
+    tenths = 1000 * missing // expected
+    with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+        if not tenths:
+            return gettext("Less than 0.1% of expected collection time is missing.")
+        return gettext("%(share)s of expected collection time is missing.") % {"share": f"{tenths / 10:g}%"}
+
+
+def _observed_count_copy(observed_count: Any, *, display_name: str, is_zh: bool, is_ja: bool) -> str:
+    if not isinstance(observed_count, dict):
+        return ""
+    count = observed_count.get("post_count")
+    if type(count) is not int or count < 0:
+        return ""
+    try:
+        lower, upper = (datetime.fromisoformat(observed_count[key]) for key in ("start_at", "end_at"))
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if lower.tzinfo is None or upper.tzinfo is None or lower >= upper:
+        return ""
+    start, end = (point.astimezone(_PACIFIC) for point in (lower, upper))
+    if is_zh:
+        return f"从{start:%m月%d日 %H:%M %Z}到{end:%m月%d日 %H:%M %Z}，共采集到{count}条关于{display_name}的帖子。"
+    if is_ja:
+        return f"{start:%m月%d日 %H:%M %Z}から{end:%m月%d日 %H:%M %Z}までに、{display_name}に関する投稿を{count}件収集しました。"
+    noun = "post" if count == 1 else "posts"
+    return f"Collected {count} {noun} about {display_name} from {start:%b %-d, %-I:%M %p %Z} to {end:%b %-d, %-I:%M %p %Z}."
+
+
 def _per_brand_item(
     outcome: BrandTrendNarrative | None,
     *,
@@ -472,20 +558,28 @@ def _per_brand_item(
     is_ja: bool = False,
     now,
     config: HeadlineNarrativeConfig | None,
+    day_dossiers: dict | None = None,
+    hourly_facts_as_of: datetime | None = None,
 ) -> dict[str, Any]:
     served = outcome
     state = "unavailable"
-    if outcome is not None:
+    missing, expected = _collection_coverage(outcome)
+    mostly_missing = missing * 2 > expected
+    if mostly_missing:
+        state = "data_quality_unavailable"
+    elif outcome is not None:
         if outcome.status == BrandTrendNarrative.Status.HELD and outcome.last_good:
             served = outcome.last_good
             state = "stale"
         elif outcome.status == BrandTrendNarrative.Status.APPROVED:
-            stale = (
-                outcome.verified_at is None
-                or now
-                >= outcome.verified_at
-                + timedelta(minutes=config.stale_minutes[window_days] if config else 0)
-            )
+            verified_at = outcome.verified_at
+            if hourly_facts_as_of is not None:
+                fresh_at = min(hourly_facts_as_of, verified_at) if verified_at else None
+                stale_after = timedelta(hours=2)
+            else:
+                fresh_at = verified_at
+                stale_after = timedelta(minutes=config.stale_minutes[window_days] if config else 0)
+            stale = fresh_at is None or now >= fresh_at + stale_after
             state = "stale" if stale else "available"
         elif outcome.status == BrandTrendNarrative.Status.NO_CONTENT:
             state = "no_content"
@@ -526,10 +620,15 @@ def _per_brand_item(
         if outcome is not None
         else fallback_brand is not None
     )
-    verified_at = served.verified_at if served is not None else None
+    verified_at = served.verified_at if served is not None and not mostly_missing else None
     source_links = []
     attempted_at = outcome.attempted_at if outcome is not None else None
-    if state in {"available", "stale"} and served is not None:
+    if mostly_missing:
+        with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+            headline = gettext("More than 50% of expected data is missing")
+        secondary = ""
+        identifier = f"brand-trend:{outcome.pk}"
+    elif state in {"available", "stale"} and served is not None:
         locale_code = "zh-cn" if is_zh else "ja" if is_ja else "en"
         localized = {
             row.locale: row for row in served.localized_texts.all()
@@ -540,7 +639,17 @@ def _per_brand_item(
             secondary = locale_row.secondary
             from monitor.original_content import source_payload
 
-            source_links = source_payload(locale_row)
+            source_links = []
+            for source, citation in zip(source_payload(locale_row), locale_row.sources.all(), strict=True):
+                if urlsplit(source["url"]).scheme != "https":
+                    continue
+                if citation.post_id and citation.post.created_at:
+                    published = citation.post.created_at.astimezone(_PACIFIC)
+                    source["published_pt"] = (
+                        f"{published.year}年{published.month}月{published.day}日 {published:%H:%M %Z}"
+                        if is_zh or is_ja else f"{published:%b %-d at %-I:%M %p %Z}"
+                    )
+                source_links.append(source)
         elif is_ja:
             state = "unavailable"
             headline, secondary = _terminal_copy(
@@ -549,12 +658,36 @@ def _per_brand_item(
         else:
             headline = served.headline_zh_cn if is_zh else served.headline_en
             secondary = served.secondary_zh_cn if is_zh else served.secondary_en
+        served_coverage = served.provenance.get("collection_coverage")
+        if isinstance(served_coverage, dict) and served_coverage.get("omit_secondary") is True:
+            secondary = ""
+        day_dossier = (day_dossiers or {}).get((served.run_id, brand_key))
+        if day_dossier is not None:
+            headline = _relative_day_headline(headline, day_dossier, now)
         identifier = f"brand-trend:{served.pk}"
     else:
-        headline, secondary = _terminal_copy(
-            state, display_name=display_name, is_zh=is_zh, is_ja=is_ja
-        )
+        observed_count = outcome.provenance.get("observed_count") if outcome is not None else None
+        headline = _observed_count_copy(observed_count, display_name=display_name, is_zh=is_zh, is_ja=is_ja)
+        if headline:
+            state, secondary = "observed_count", ""
+        else:
+            headline, secondary = _terminal_copy(
+                state,
+                display_name=display_name,
+                is_zh=is_zh,
+                is_ja=is_ja,
+                attempted=outcome is not None,
+            )
         identifier = f"brand-trend:{outcome.pk}" if outcome is not None else None
+    coverage_note = "" if mostly_missing else _collection_coverage_note(missing, expected, is_zh=is_zh, is_ja=is_ja)
+    if served is not outcome:
+        saved_note = _collection_coverage_note(*_collection_coverage(served), is_zh=is_zh, is_ja=is_ja)
+        with override("zh-hans" if is_zh else "ja" if is_ja else "en"):
+            current_label = gettext("Current window")
+            saved_label = gettext("Saved recap")
+        coverage_note = " ".join(f"{label}: {note}" for label, note in (
+            (saved_label, saved_note), (current_label, coverage_note),
+        ) if note)
     freshness = _freshness_projection(
         verified_at=verified_at,
         attempted_at=attempted_at,
@@ -575,6 +708,7 @@ def _per_brand_item(
         ),
         "headline": headline,
         "secondary": secondary,
+        **({"coverage_note": coverage_note} if coverage_note else {}),
         "source_count": len(source_links),
         "sources": source_links,
         "verified_at": _iso(verified_at),
@@ -583,8 +717,59 @@ def _per_brand_item(
     }
 
 
+def _hours_ago(timestamp: datetime, now: datetime) -> str:
+    hours = (now - timestamp).total_seconds() / 3600
+    if hours < 0:
+        return ""
+    if hours < 1:
+        minutes = int(hours * 60 + 0.5)
+        if not minutes:
+            return "just now"
+        return f"about {minutes} minute{'s' if minutes != 1 else ''} ago"
+    rounded = int(hours + 0.5)
+    return f"about {rounded} hour{'s' if rounded != 1 else ''} ago"
+
+
+def _relative_day_headline(headline: str, dossier: dict, now: datetime) -> str:
+    """Adapt only exact English date strings bound by the saved writer packet."""
+    from monitor.trend_narrative_packet import project_dossier
+
+    raw = dossier.get("finance_context") or {}
+    windows = raw.get("peak_windows") or ([raw["focus_window"]] if raw.get("focus_window") else [])
+    if not windows:
+        return headline
+    projected = project_dossier(dossier, window_days=1)["finance_context"]
+    projected_windows = projected.get("peak_windows") or [projected["focus_window"]]
+    sources = {row["evidence_id"]: row for row in dossier.get("evidence", [])}
+    for window, projected_window in zip(windows, projected_windows, strict=True):
+        end = datetime.fromisoformat(window["end_at"])
+        elapsed = _hours_ago(end, now)
+        period = projected_window["period_pt"]
+        if elapsed:
+            headline = headline.replace(period, f"in the interval ending {elapsed} ({period})", 1)
+        announcement = projected_window.get("announcement")
+        if not announcement:
+            continue
+        source = sources[announcement["evidence_id"]]
+        published = datetime.fromisoformat(source["created_at"]).astimezone(_PACIFIC)
+        elapsed = _hours_ago(published, now)
+        if elapsed:
+            date_text = announcement["posted_pt"]
+            relative = f"{elapsed} ({published:%-I:%M %p %Z})"
+            headline = headline.replace(f"On {date_text},", relative[:1].upper() + relative[1:] + ",", 1)
+            headline = headline.replace(f"on {date_text}", relative, 1)
+            headline = headline.replace(f"at {date_text}", relative, 1)
+            headline = headline.replace(date_text, relative, 1)
+    return headline
+
+
 def _terminal_copy(
-    state: str, *, display_name: str, is_zh: bool, is_ja: bool = False
+    state: str,
+    *,
+    display_name: str,
+    is_zh: bool,
+    is_ja: bool = False,
+    attempted: bool = True,
 ) -> tuple[str, str]:
     if state == "no_content":
         if is_ja:
@@ -620,6 +805,24 @@ def _terminal_copy(
                 "这一时间段的来源数据不完整，因此未对讨论量作出判断。"
                 if is_zh
                 else "Source data for this window is incomplete; no claim about conversation volume was made."
+            ),
+        )
+    if not attempted:
+        if is_ja:
+            return (
+                f"{display_name}のトレンド分析は現在利用できません。",
+                "この期間の定期トレンド分析はまだ公開されていません。",
+            )
+        return (
+            (
+                f"{display_name}的趋势摘要暂不可用。"
+                if is_zh
+                else f"{display_name}'s trend summary is unavailable."
+            ),
+            (
+                "该时段尚未发布定时趋势摘要。"
+                if is_zh
+                else "No scheduled summary has been published for this window yet."
             ),
         )
     if is_ja:
@@ -721,6 +924,7 @@ def _item_state_label(
         "available": ("可用", "Available"),
         "unavailable": ("暂不可用", "Unavailable"),
         "no_content": ("无内容", "No content"),
+        "observed_count": ("已采集数量", "Observed count"),
         "data_quality_unavailable": ("数据不完整", "Data unavailable"),
     }
     if is_ja:
@@ -728,6 +932,7 @@ def _item_state_label(
             "available": "利用可能",
             "unavailable": "利用不可",
             "no_content": "投稿なし",
+            "observed_count": "収集件数",
             "data_quality_unavailable": "データ不足",
         }[state]
     zh, en = labels[state]
@@ -740,6 +945,7 @@ def _v3_state_label(state: str, *, is_zh: bool, is_ja: bool = False) -> str:
         "stale": ("过期", "Stale"),
         "unavailable": ("暂不可用", "Unavailable"),
         "no_content": ("无内容", "No content"),
+        "observed_count": ("已采集数量", "Observed count"),
         "data_quality_unavailable": ("数据不完整", "Data unavailable"),
         "mixed": ("混合状态", "Mixed"),
     }
@@ -749,6 +955,7 @@ def _v3_state_label(state: str, *, is_zh: bool, is_ja: bool = False) -> str:
             "stale": "期限切れ",
             "unavailable": "利用不可",
             "no_content": "投稿なし",
+            "observed_count": "収集件数",
             "data_quality_unavailable": "データ不足",
             "mixed": "混在",
         }[state]

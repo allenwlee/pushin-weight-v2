@@ -11,6 +11,10 @@ Registering jobs does not activate sources, provider batches or schedules.
 Reviewed recurring source roles use explicit collection authority and the existing
 hourly benchmark runner. Historical backfiller-data-source work and evidence replay
 use the same adapters and numeric writer, with separate finite jobs and budgets.
+The hourly benchmark runner (`pushinweight-benchmark`, configured through the
+Render API rather than `render.yaml`) passes each measurement contract with its own
+`--contract` flag; see [GDPx collection activation](../operations/2026-11-27-175954-gdpx-collection-activation.md)
+for adding a contract and reading the command back.
 The existing fifteen-minute X cron remains the only harvest scheduler, and its
 runtime receipt adapter and recovery controller have separate ownership.
 
@@ -83,6 +87,7 @@ Production must remain refresh-inert: `render.yaml` declares neither
 | `pushinweight-staging-jobs` | Manual-only careers cron and base for explicitly invoked refresh jobs |
 | `pushinweight-staging-harvest` | Dormant cron; manual Trigger Run only |
 | `pushinweight-staging-headlines` | Queue-only `trend-narratives` worker, concurrency one |
+| `pushinweight-staging-finance-trend-summary` | Candidate enqueue-only cron, dormant schedule and enqueue disabled after Blueprint sync |
 | `pushinweight-staging-synthesis` | Database-queue worker for demand-triggered trilingual post synthesis |
 | `pushinweight-staging-headlines-broker` | Broker, envelope watermark, and queue state |
 | `pushinweight-staging-db` | Posts, cursors, backlog, enrichment claims, headline ledgers, synthesis demands, and artifacts |
@@ -106,17 +111,11 @@ network client. The immutable execution envelope is one call, one page, five
 results, one total search pass, zero HTTP retries, no metrics refresh, and
 staging `5/5/0` aggregate/current/carryover enrichment claims.
 
-Staging and production currently use the same provider account and therefore
-the same shared provider quota. Database and broker isolation prevent cursor,
-claim, and queue corruption; they do not create quota headroom. Confirm budget
-authorization immediately before every Trigger Run for both the Twitter search
-and the separately dispatched headline-provider work. The checked-in headline
-guardrails are per brand: 25 calls, 500,000 input tokens, 180,000 output
-tokens, and USD 1.00 at the pinned pricing revision, across at most 25 expected
-brands. Verify those effective values with `headline_status --json` and the
-candidate config before authorizing the attempt. A rate/quota refusal is a
-failed acceptance, advances no cursor, dispatches no headline work, and has no
-automatic retry.
+Staging and production share provider quota. The staging harvest trigger uses
+the bounded Twitter search and enrichment contract above. Its completed
+harvest callback can still submit the independent editorial handoff. The
+hourly Finance Trend Summary has its own scheduler and provider controls.
+Authorize and reconcile each trial through its own scope.
 
 The full acceptance, evidence, secret-rotation, suspension, and reactivation
 procedure is
@@ -172,7 +171,8 @@ Production harvesting is synchronous and has one scheduler:
 | `pushinweight-harvest` | Render cron, `*/15 * * * *`, `python manage.py run_cycle --scheduled` |
 | `pushinweight-db-shadow` | PostgreSQL used by the deployed web/cron services |
 | `pushinweight-headlines-broker` | Available owned Key Value broker for `trend-narratives` |
-| `pushinweight-headlines` | Active queue-only worker for `trend-narratives`, concurrency/prefetch one |
+| `pushinweight-headlines` | Active queue-only worker (`standard` plan, 2 GB) for `trend-narratives` (editorial, Chatter, product releases), concurrency/prefetch one |
+| `pushinweight-finance-trend-summary` | Direct hourly Render cron (`10 * * * *`), `python manage.py run_finance_trend_summary`, runs Finance Trend Summary end-to-end against `pushinweight-db-shadow` and DeepInfra without Celery |
 | `pushinweight-synthesis` | PostgreSQL-only worker for demand-triggered trilingual post synthesis |
 | legacy `pushinweight-worker` | Suspended; old SHA; do not reactivate |
 | legacy `pushinweight-beat` | Suspended; old SHA; do not reactivate |
@@ -181,21 +181,43 @@ Production harvesting is synchronous and has one scheduler:
 scheduled harvesting. It does not. Render cron is authoritative; production
 must have exactly one active harvest scheduler and zero active beat services.
 
-## Per-brand trend narrative worker
+## Hourly Finance Trend Summary
 
 The additive `render.yaml` declares the desired topology:
 
 | Resource | Purpose |
 |---|---|
 | `pushinweight-headlines-broker` | Owned persistent/no-eviction Key Value broker |
-| `pushinweight-headlines` | Dedicated Celery worker consuming only `trend-narratives`, concurrency/prefetch one |
+| `pushinweight-headlines` | Dedicated Celery worker (`standard`, 2 GB) consuming only `trend-narratives` (editorial, Chatter, product releases), concurrency/prefetch one |
+| `pushinweight-finance-trend-summary` | Direct hourly Render cron (`10 * * * *`) executing `python manage.py run_finance_trend_summary` end-to-end without Celery |
 
-The web, harvest, and headline services share the all-brand packet-v3
-revision; the broker and dedicated worker are present. A run makes one rank
-call, then editor and critic calls over deterministic batches of at most five
-eligible brands. After staged production proof, the checked-in Blueprint keeps
-all three controls live under the recorded control revision. Disable the
-relevant control first when following the rollback matrix below.
+The Blueprint schedules `pushinweight-finance-trend-summary` at minute 10 of
+every UTC hour so the top-of-hour harvest has time to commit. Its command,
+`python manage.py run_finance_trend_summary`, connects directly to
+`pushinweight-db-shadow` (`ORIGINAL_CONTENT_STORAGE=shared`) and DeepInfra
+(`DEEPINFRA_API_KEY`) with no Celery broker dependency, so `pushinweight-headlines`
+backlog or memory pressure cannot stall hourly Finance Trend Summary runs. It
+reads collection receipts and prepares, reviews, and publishes summaries for
+the four chart windows (`1`, `7`, `30`, `365`). Browser requests read the saved
+results.
+
+Staging keeps the candidate scheduler's schedule at `0 0 31 2 *` and
+`X_MONITOR_HEADLINE_ENQUEUE_ENABLED=False` and
+`X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED=False` at rest. Enable enqueue and
+provider calls for a bounded verification only after checking that the candidate
+SHA and staging database are ready. A manually triggered command before minute
+10 reports that the current slot is waiting for collection. Restore the disabled
+trial controls after verification.
+
+Before applying the production scheduler, verify that the service is running
+the candidate SHA with `X_MONITOR_HOURLY_FINANCE_SUMMARY=True`,
+`ORIGINAL_CONTENT_STORAGE=shared`, `DATABASE_URL` bound to
+`pushinweight-db-shadow`, and `DEEPINFRA_API_KEY`. The harvest keeps its
+15-minute schedule and independent editorial handoff. Its old
+`X_MONITOR_HEADLINE_ENQUEUE_ENABLED` setting is false so even an older harvest
+revision stops submitting the legacy producer. The shared `trend-narratives`
+queue continues to carry editorial, Chatter, and product-release work on
+`pushinweight-headlines`.
 
 The worker command intentionally omits beat and consumes no default/harvest
 queue:
@@ -228,7 +250,7 @@ These controls are independent and fail closed:
 | Service | Variable | Blueprint value after production proof |
 |---|---|---|
 | web | `X_MONITOR_HEADLINE_SERVING_ENABLED` | `True` |
-| harvest cron | `X_MONITOR_HEADLINE_ENQUEUE_ENABLED` | `True` |
+| hourly summary cron | `X_MONITOR_HEADLINE_ENQUEUE_ENABLED` / `X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED` | `True` |
 | headline worker | `X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED` | `True` |
 | synthesis worker | `X_MONITOR_SYNTHESIS_PROVIDER_CALLS_ENABLED` | `True` |
 
@@ -412,10 +434,9 @@ Retiring the old user caused a short outage until the new internal connection
 URL was applied directly and all three services were redeployed. Never use
 deploy status alone as the retirement gate.
 
-The headline route is pinned to DeepSeek V4 via
-`https://api.deepseek.com/anthropic` + `deepseek-v4-flash`. Scheduled
-classification uses `deepseek-ai/DeepSeek-V4-Flash-0731` through DeepInfra's
-direct OpenAI-compatible endpoint. Literal translation and on-demand commentary
+The hourly summary and scheduled classification use
+`deepseek-ai/DeepSeek-V4-Flash-0731` through DeepInfra's direct
+OpenAI-compatible endpoint. Literal translation and on-demand commentary
 use `google/gemma-4-31B-it-turbo` through that same direct DeepInfra endpoint.
 These routes read only `DEEPINFRA_API_KEY`; OpenRouter is not a fallback.
 MiniMax remains a separately configured route using
@@ -430,78 +451,33 @@ promotion. They do not include account bios, profile images, database secrets,
 or provider credentials. Treat DeepInfra's processing and retention terms as
 part of the release review whenever this payload changes.
 
-## Cost and freshness contract
+## Summary activation and rollback
 
-- Each due `1/7/30/365d` window creates an independent all-brand run. A run
-  with `B` eligible brands makes `1 + 2 * ceil(B / 5)` physical requests: one
-  rank call and paired editor/critic calls for five-brand batches. With 20
-  eligible brands that is nine calls.
-- SDK retries, Celery automatic retries, public regeneration, arbitrary filter
-  narratives, and repair calls are disabled.
-- Cadences are 30 minutes, 1 hour, 6 hours, and 24 hours respectively. Stale
-  limits are twice those intervals.
-- Semantically unchanged bucket-coordinate/timestamp drift advances the
-  durable checked tuple with zero version and zero provider request. A changed
-  analytical vector, candidate, evidence set, prompt, model route, or
-  publication epoch is generation-relevant.
-- Browser loads, locale/filter changes, the 60-second refresh, and repeated
-  window switching read PostgreSQL only.
-- A failed or invalid output never replaces current copy.
+1. Verify the exact candidate SHA on web and the existing shared worker. Keep
+   the hourly cron disabled until both are ready and the worker rejects legacy
+   summary envelopes before a provider send.
+2. Check the three separate switches for enqueueing, provider calls, and
+   serving, plus the hourly workflow flag and the control revision. Confirm
+   that the cron is bound to the correct broker and worker. An exact-SHA
+   deploy does not apply a missing service or its Blueprint settings.
+3. Prove the broker handoff with providers disabled. For bounded provider
+   proof, inspect the hourly slot, four window outcomes, coverage skips,
+   provider reservations, usage and terminal statuses. Verify the homepage
+   and individual dashboards from the same saved window data.
+4. After activation, observe two consecutive hourly slots. Check their saved
+   cutoffs, recorded costs and queue latency. Confirm harvest still commits,
+   current editorial jobs still run, and the retired lane makes no new
+   reservations or outbound calls.
 
-Inspect state without calling the provider:
+Disable enqueueing to stop new hourly slots. Disable summary provider calls
+to stop additional sends, retaining recorded calls for reconciliation. Serve
+the last saved eligible summaries or the availability state during rollback.
+Keep the harvest summary enqueue flag false. Preserve the shared worker,
+broker, unaffected tasks and stored history.
 
 ```bash
-python manage.py headline_status
 python manage.py headline_status --json
 ```
-
-## Ordered activation gates
-
-Stop at any failed gate. Record timestamp, deployed SHA, service ID, operator,
-observer, and control revision.
-
-1. Disable all three controls on the currently deployed revision and drain the
-   headline queue. Capture the pre-migration ledger count/ID/current-row SQL
-   from the baseline investigation.
-2. Deploy the additive migration and code with all three controls still off.
-   Verify the physical `trend_narratives` parent, writable
-   `trend_narrative_versions` compatibility view, normalized subject table,
-   row/ID/no-rewrite invariants, legacy web fallback, baseline harvest call
-   count, one active cron, zero beat, and all three services resolving to
-   `pushinweight-db-shadow`.
-3. Reconcile the owned broker and headline-only worker. Do not touch the two
-   suspended legacy services. If the worker is absent, stop before enabling
-   enqueueing.
-4. Send one safe provider-free task. Verify only `trend-narratives` is consumed,
-   concurrency/prefetch are one, and the queue returns to zero.
-5. Enable enqueue on the cron while provider remains off. One real harvest must
-   report `provider_disabled`, create no per-brand work slots, and make zero
-   HTTP attempts.
-6. Empty the queue. Enable provider calls for one canary. Verify the persisted
-   brand manifest and exact `1 + 2 * ceil(B / 5)` call graph, HTTP starts never
-   exceed reserved calls, valid bilingual brand rows publish independently,
-   held brands retain last-good copy, and harvest external calls remain at
-   baseline.
-7. Review all four locales/windows in a real browser. Enable serving only after
-   content, freshness, link, mobile geometry, and accessibility checks pass.
-8. Observe +1h, +6h, and +24h. Queue depth must return to zero, oldest message
-   stay below 30 minutes, and no run may exceed its persisted call graph.
-
-## Rollback matrix
-
-| Incident | First action | Preserve |
-|---|---|---|
-| Cost, provider, or queue | Disable provider calls; verify worker revision; disable enqueue | Last-good database rows and serving |
-| Bad content | Disable serving and provider calls | Harvester and rows |
-| UI regression | Disable serving only | Worker evidence and rows |
-| Worker/broker outage | Disable enqueue; pause dedicated worker if needed | Web and harvester |
-
-Never remove the expanded parent/subject tables or compatibility view during
-operational rollback. The per-brand migrations refuse destructive reversal
-while durable rows or work-slot state exist; select `legacy_only` with enqueue
-and provider calls disabled instead. Do not delete rows or reactivate legacy
-worker/beat resources. Browser traffic must remain incapable of generating
-work.
 
 ## Validation commands
 

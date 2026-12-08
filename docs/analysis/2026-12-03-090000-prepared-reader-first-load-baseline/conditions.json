@@ -1,0 +1,35 @@
+{
+  "revision": "e862a06ac598093acdb1e9989fbfff2e0145a86c",
+  "fixture_revision": "532428e45a799d2832da3112872a589d1b8339c4ca25a675fe145fab8d1106b6",
+  "anchor": "2026-12-03T04:00:00+00:00",
+  "browser": "151.0.7922.34",
+  "host": "macOS-27.2.1-arm64-arm-64bit",
+  "profiles": {
+    "desktop": [
+      1440,
+      900
+    ],
+    "mobile": [
+      390,
+      844
+    ]
+  },
+  "timezone": "Asia/Tokyo",
+  "locale": "en",
+  "network": "unthrottled loopback with pinned public scripts and other external requests blocked",
+  "workload": "one fresh browser context at a time, no background arrival load",
+  "workers": 2,
+  "instances": 1,
+  "attempts_per_cell": 20,
+  "cache_state": "pre-change fixed fixture, fresh browser context per navigation",
+  "fixtures": [
+    "tests/each_performance_fixture.py",
+    "tests/each_area_fixture.py",
+    "tests/golden/v22_mockup_fixture.json",
+    "tests/fixtures/ui_assurance/each-fixture.json",
+    "tests/fixtures/general_feed_contract.json",
+    "tests/test_chatter_pool_readers.py",
+    "tests/test_original_content_consideration.py",
+    "tests/test_pulse_readers.py"
+  ]
+}

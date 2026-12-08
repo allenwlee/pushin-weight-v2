@@ -115,6 +115,60 @@ def test_web_build_waits_for_grants_after_migration_ledger_is_complete(serving_l
         verify_serving_schema(connections["default"], wait_seconds=0)
 
 
+def test_home_sentiment_falls_back_when_old_deploy_revokes_new_views(serving_login):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from core.classification_contract import CONTRACT_VERSION, TAXONOMY_VERSION
+    from core.materializations import refresh_materialization
+    from core.models import Brand, PostBrand, PostBrandClassificationState, SentimentKey
+    from monitor.home_sentiment_counts import (
+        HOME_SENTIMENT,
+        HOME_SENTIMENT_V1,
+        read_home_multibrand_sentiment_counts,
+    )
+
+    now = timezone.now()
+    brand = Brand.objects.create(nickname='a', accent_color='#001100')
+    Brand.objects.create(nickname='b', accent_color='#002200')
+    SentimentKey.objects.get_or_create(key='positive')
+    post = Post.objects.create(tweet_id='summary-grant-fixture', created_at=now-timedelta(days=3))
+    PostBrand.objects.create(post=post, brand=brand)
+    PostBrandClassificationState.objects.create(
+        post=post, brand=brand, contract_version=CONTRACT_VERSION,
+        taxonomy_version=TAXONOMY_VERSION, prompt_version='fixture', model='fixture',
+        input_context_fingerprint='a'*64, outcome='classified', sentiment_id='positive',
+    )
+    assert refresh_materialization(HOME_SENTIMENT)['status'] == 'refreshed'
+    assert refresh_materialization(HOME_SENTIMENT_V1)['status'] == 'refreshed'
+    serving, role, _owner, _report = serving_login
+    args = {
+        'brands': ['a', 'b'], 'output_brands': ['a', 'b'], 'sentiments': ['positive'],
+        'start': now-timedelta(days=365), 'end': now, 'at': now, 'timezone_name': 'UTC',
+        'promotion_mode': 'any', 'legacy_mode': 'any',
+    }
+    with patch.object(connections['default'], 'connection', serving):
+        expected = read_home_multibrand_sentiment_counts(**args)
+        assert expected is not None and sum(row['count'] for row in expected) > 0
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(
+            sql.Identifier('home_post_sentiment_facts_v2'), sql.Identifier(role)))
+    with patch.object(connections['default'], 'connection', serving):
+        # Losing only the new grant still uses the retained v1 summary.
+        assert read_home_multibrand_sentiment_counts(**args) == expected
+    with connection.cursor() as cursor:
+        for name in ('home_post_sentiment_facts', 'home_post_sentiment_facts_source'):
+            cursor.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(sql.Identifier(name), sql.Identifier(role)))
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        serving.execute('SELECT * FROM home_post_sentiment_facts LIMIT 1')
+    with patch.object(connections['default'], 'connection', serving):
+        result = read_home_multibrand_sentiment_counts(**args)
+        assert result is None
+        # The failed summary read rolled back its transaction before fallback.
+        assert Post.objects.count() >= 0
+
+
 def test_reconciliation_refuses_to_repurpose_owner():
     with connection.cursor() as cursor:
         cursor.execute("SELECT current_user")
@@ -327,3 +381,38 @@ def test_affiliation_source_writer_requires_authorized_connection(serving_login)
         transaction.atomic(),
     ):
         write_source_evidence(evidence, extracted_claim_data={"role": "Changed"})
+
+
+def test_classification_projection_grants_and_fallback(serving_login):
+    from datetime import timedelta
+    from django.utils import timezone
+    from core.classification_contract import CONTRACT_VERSION, TAXONOMY_VERSION
+    from core.materializations import refresh_materialization
+    from core.models import Brand, PostBrand, PostBrandClassificationState, PostBrandSignal, PostTypeKey, SentimentKey
+    from monitor.home_sentiment_counts import HOME_CLASSIFICATION, HOME_SENTIMENT, read_home_multibrand_sentiment_counts
+
+    now = timezone.now()
+    brand = Brand.objects.create(nickname='classification-grant', accent_color='#123456')
+    PostTypeKey.objects.get_or_create(key='releases_updates')
+    SentimentKey.objects.get_or_create(key='positive')
+    post = Post.objects.create(tweet_id='classification-grant-fixture', created_at=now-timedelta(days=3))
+    PostBrand.objects.create(post=post, brand=brand)
+    PostBrandClassificationState.objects.create(
+        post=post, brand=brand, contract_version=CONTRACT_VERSION, taxonomy_version=TAXONOMY_VERSION,
+        prompt_version='fixture', model='fixture', input_context_fingerprint='a'*64, outcome='classified',
+    )
+    PostBrandSignal.objects.create(post=post, brand=brand, post_type_id='releases_updates', sentiment_id='positive')
+    assert refresh_materialization(HOME_SENTIMENT)['status'] == 'refreshed'
+    assert refresh_materialization(HOME_CLASSIFICATION)['status'] == 'refreshed'
+    serving, role, _owner, _report = serving_login
+    args = {'brands': [brand.pk], 'output_brands': [brand.pk], 'sentiments': None,
+            'post_types': ['releases_updates'], 'start': now-timedelta(days=365), 'end': now,
+            'at': now, 'timezone_name': 'UTC', 'promotion_mode': 'any', 'legacy_mode': 'any'}
+    with patch.object(connections['default'], 'connection', serving):
+        expected = read_home_multibrand_sentiment_counts(**args)
+        assert expected and sum(row['count'] for row in expected) == 1
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(
+            sql.Identifier('home_post_classification_facts'), sql.Identifier(role)))
+    with patch.object(connections['default'], 'connection', serving):
+        assert read_home_multibrand_sentiment_counts(**args) == expected

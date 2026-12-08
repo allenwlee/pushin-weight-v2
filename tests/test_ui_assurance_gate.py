@@ -40,7 +40,16 @@ def candidate_args(mode="candidate", target=SOURCE):
 @pytest.fixture
 def runners(monkeypatch, tmp_path):
     calls = []
+    declaration = tmp_path / "tests/fixtures/performance_assurance/declaration.json"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text(json.dumps({"scenarios": []}))
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
     monkeypatch.setattr(gate, "EVIDENCE_PATH", tmp_path / "evidence.json")
+    monkeypatch.setattr(gate, "EACH_EVIDENCE_PATH", tmp_path / "each-evidence.json")
+    monkeypatch.setattr(gate, "EACH_RUNTIME_PATH", tmp_path / "each-runtime.json")
+    monkeypatch.setattr(gate, "candidate_declaration", lambda root, revision: "bound.json")
+    monkeypatch.setattr(gate, "require_candidate_checkout", lambda root, revision: None)
+    monkeypatch.setattr(gate, "assess_each_runtime", lambda: SimpleNamespace(status="clean"))
     monkeypatch.setattr(
         gate,
         "build_evidence",
@@ -144,6 +153,11 @@ def test_not_required_keeps_product_checks_and_never_measures(runners, capsys):
     )
     assert any("assurance-assess" in command for command in runners)
     assert any("pytest" in command for command in runners)
+    assert any(
+        "tests/test_pulse_browser.py" in command
+        and "tests/test_pulse_pipeline_browser.py" in command
+        for command in runners
+    )
     assert not any(
         any(arg.startswith("performance-") for arg in command) for command in runners
     )

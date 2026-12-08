@@ -285,7 +285,7 @@ def test_real_scheduled_cycle_reaches_discovery_once_without_changing_queries(
         X_MONITOR_CYCLE_SKIP_FETCH=False, X_MONITOR_LLM_PAUSE_SECONDS=0
     ):
         expected_queries = [
-            call.query_string for call in cycle_mod.plan_calls_for_cycle(cfg, scheduled_exclusions=True)
+            call.query_string for call in cycle_mod.plan_calls_for_cycle(cfg)
         ]
         result = CycleRunner(
             cfg=cfg,

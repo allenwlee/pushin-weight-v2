@@ -20,11 +20,11 @@ def test_cycle_and_backfill_planners_scope_exclusions_to_meta(settings):
     runner = CycleRunner(cfg=cfg, dry_run=True, cycle_kind='scheduled')
     scheduled = {c.call_id: c for c in runner._plan_calls()}
     assert not runner._errors
-    # The backfill command uses this shared planner with scheduled_exclusions=False.
+    # Backfills and scheduled collection use the same planner.
     backfill = {c.call_id: c for c in plan_calls_for_cycle(cfg)}
     assert len(scheduled) == len(backfill) == 16
     b1 = scheduled['B1'].query_string
-    assert backfill['B1'].query_string == b1.removesuffix(' -from:xxyweb3')
+    assert backfill['B1'].query_string == b1
     assert len((b1 + TIME_BOUNDS).encode('utf-8')) <= 512
     terms = [diff.canonical(b) for b in branches(b1)]
     assert any({'meta', 'model', '-$meta', '-"meta analysis"'} <= b for b in terms)

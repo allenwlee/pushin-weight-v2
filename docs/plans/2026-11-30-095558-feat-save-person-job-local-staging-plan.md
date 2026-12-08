@@ -1,0 +1,85 @@
+---
+title: feat/save-person-job-local-staging plan
+artifact_contract: ce-unified-plan/v1
+artifact_readiness: implementation-ready
+product_contract_source: ollija-annotate-plan
+execution: code
+ollija:
+  change_id: feat-save-person-job-local-staging-2026-11-30-095558
+  branch: feat/save-person-job-local-staging
+  workflow: plan
+  delivery_target: on-request
+  delivery_selected_by_user: false
+---
+
+# Save-person-job staging move
+
+## Plain-English Summary
+
+Copy the dedicated Render staging database to a private PostgreSQL 18 instance on fuchitalee. Check that the local copy contains the same data before directing future staging imports there. Retain the Render database for the separately authorized retirement decision.
+
+## Product Contract
+
+The normal saved-person-role apply command accepts a fresh inventory bound to the local staging database. The existing production checks continue to govern production. Older staging packets remain evidence and cannot be applied to the new target.
+
+## Implementation
+
+- U1. Export a repeatable-read snapshot of Render resource `dpg-dbona93m8hqs73ef70mg-a` using PostgreSQL 18 tools. Save the private archive and snapshot manifest under `~/.local/share/pushinweight/save-person-job-staging/`. Restore into PostgreSQL 18 on port 55483 using its private Unix socket and database `pushinweight_save_person_job_local`. Compare schema, migration rows, per-table counts and row digests, and sequence states. Preserve the source. There are zero application tables added or retired.
+- U2. Update `core/management/commands/apply_saved_person_job_roles.py` so local staging requires the exact resource token, socket, port, database and server-side staging marker. Preserve the explicit production gate. Bind newly captured staging evidence to the local resource, socket, port and name. Verify staging acceptance and rejection of mismatched or obsolete bindings in `tests/test_apply_saved_person_job_roles.py`. Verify the real local guard with a read-only check.
+- U3. Put the connection and start procedures in the plan and record the verified identity in the originating G2 record. Keep original evidence and the delivery checkout intact. Use a pull request for maintained code, as selected by LFG. The local checkout runs the local operator command.
+
+## Local operation
+
+Run from the worktree on fuchitalee. The socket directory is private to the host operator. Start the PostgreSQL instance after a reboot with the command below, or use the existing running instance. Do not reuse the socket for tests.
+
+```sh
+stage_dir="$HOME/.local/share/pushinweight/save-person-job-staging"
+/opt/homebrew/opt/postgresql@18/bin/pg_ctl -D "$stage_dir/cluster" -l "$stage_dir/postgres.log" -w start
+export DATABASE_URL="postgresql:///pushinweight_save_person_job_local?host=$stage_dir/socket&port=55483"
+export PUSHINWEIGHT_SAVE_PERSON_JOB_DB_RESOURCE=save-person-job-local
+```
+
+Capture a fresh read-only inventory and prepare the packet from the worktree. Replace the manifest and scope paths with the inputs reviewed for this import. The preview command copies the inventory binding and calculates the new packet digest.
+
+```sh
+project_python="/Users/fuchitalee/development/pushin-weight-v2/.venv/bin/python"
+"$project_python" "$stage_dir/capture_local_inventory.py" ./local-inventory.json
+"$project_python" manage.py save_person_job manifest.json --inventory ./local-inventory.json --scope scope.json --output ./local-preview.html
+```
+
+Apply the resulting `local-preview.json` with `--confirm-resource save-person-job-local` alongside the existing partial-scope and digest confirmations.
+
+## Verification
+
+- Render snapshot at 2026-11-30T18:56:59.526230+09:00 JST (local receipt directory `2026-11-30-185658`). Schema matched after normalizing PostgreSQL dump formatting and equivalent expression rendering. Order-independent COPY row hashes matched all 243 tables. The 134 sequence states and 274 migration records matched.
+- Applied only existing checkout migrations to the local copy. Django migration check passed. Original-column payloads matched in 16 cohort tables after migrations, including source posts, name evidence, staff intakes and media. The restored cohort contains 1,078 people, 1,078 account links, 1,334 affiliations, 1,433 affiliation evidence rows and 1,883 account profile snapshots. The five historical holds remain in the original receipts.
+- 35 importer tests passed on a separate PostgreSQL 18 test instance. A normally prepared zero-person packet passed the live local guard. Both the Render-bound control and a mismatched captured database were rejected. The zero-person apply created a report only.
+
+## Delivery Exceptions
+
+The requested staging environment is the task-owned local instance. Render staging and production release machinery are outside this move. LFG authorizes a code pull request. Render resource retirement requires separate owner direction.
+
+<!-- BEGIN OLLIJA DELIVERY GUIDE -->
+## Ollija Delivery Guide
+
+Generated by `ollija annotate-plan`; do not edit between the markers. Delivery policy lives in `AGENTS.md` under "Plans and delivery". Project facts (host, repository, branches, environments, URLs and blueprints) live in `.ollija/project.yaml`. Record owner exceptions under Delivery Exceptions below.
+
+- Plan: `/Users/fuchitalee/development/pushin-weight-v2/.worktrees/feat/save-person-job-local-staging/docs/plans/2026-11-30-095558-feat-save-person-job-local-staging-plan.md`
+- Branch: `feat/save-person-job-local-staging`
+- Change: `feat-save-person-job-local-staging-2026-11-30-095558`
+- Active worktree: `/Users/fuchitalee/development/pushin-weight-v2/.worktrees/feat/save-person-job-local-staging`
+- Workflow: `plan`
+- Delivery target: `on-request`
+- Route: `staged`
+- Owner selection recorded: `false`
+
+### Placement
+
+This worktree is inside the Ollija release worktree area. Reuse it for the whole change. Do not create a second worktree or plan for this branch.
+
+### Delivery steps
+
+Target is not authorized until the owner selects it. Wait for a later explicit release request; do not commit, push, stage, or promote on this guide alone.
+
+Occupied staging: if a staged route finds `staging` in use by an unrelated release while production is authorized, follow the occupied-staging default in `AGENTS.md`.
+<!-- END OLLIJA DELIVERY GUIDE -->

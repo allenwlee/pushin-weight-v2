@@ -46,6 +46,7 @@ _HOME_CHART_BRAND_PRIORITY = (
     "llama",
     "deepseek",
     "qwen",
+    "nemo_megatron",
     "minimax",
     "glm",
     "mimo",
@@ -55,7 +56,6 @@ _HOME_CHART_BRAND_PRIORITY = (
     "stepfun",
     "ernie",
     "hunyuan",
-    "nemo_megatron",
     "doubao",
     "yi",
     "sensechat",
@@ -514,6 +514,54 @@ class PublicTrackedBrandsBrowserTests(StaticLiveServerTestCase):
             PostBrand.objects.create(post=post, brand_id=nickname)
         _clear_home_pulse_cache()
 
+    def test_trend_summary_follows_the_visible_pills_and_preserves_default_scope(self):
+        from x_monitor.config import HeadlineNarrativeConfig
+
+        serving = patch(
+            "monitor.trend_narrative_projection._load_config",
+            return_value=HeadlineNarrativeConfig(
+                serving_enabled=True, activation_state="owner_override",
+            ),
+        )
+        serving.start()
+        self.addCleanup(serving.stop)
+        _record_current_harvest()
+        expected = [key for key in _live_brand_nicknames() if key in self.tracked]
+        if "stepfun" in expected and "step" in expected:
+            expected.remove("step")
+        assert len(expected) == 21
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page(viewport=VIEWPORTS["mobile"], timezone_id="Asia/Tokyo")
+            try:
+                page.goto(f"{self.live_server_url}/?locale=en", wait_until="networkidle")
+                cards = page.locator("[data-pw-headline-item]")
+                expect(cards).to_have_count(21)
+                assert cards.evaluate_all("nodes => nodes.map(n => n.dataset.pwBrandKey)") == expected
+
+                cards.last.scroll_into_view_if_needed()
+                box = cards.last.bounding_box()
+                assert box and box["height"] > 0 and 0 <= box["y"] < VIEWPORTS["mobile"]["height"]
+
+                with page.expect_response(lambda r: "/chart.html?" in r.url):
+                    page.locator('[data-pw-window-btn="7"]').click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", "7")
+                expect(cards).to_have_count(21)
+
+                last = page.locator(f'[data-pw-pulse-entry="{expected[-1]}"]')
+                first = page.locator(f'[data-pw-pulse-entry="{expected[0]}"]')
+                last.click()
+                expect(cards).to_have_count(1)
+                expect(cards.first).to_have_attribute("data-pw-brand-key", expected[-1])
+                first.click()
+                expect(cards).to_have_count(2)
+                assert cards.evaluate_all("nodes => nodes.map(n => n.dataset.pwBrandKey)") == [
+                    expected[0], expected[-1],
+                ]
+            finally:
+                browser.close()
+
     def test_one_meta_deselection_recovers_from_script_and_chart_gateway_errors(self):
         _record_current_harvest()
         with sync_playwright() as playwright:
@@ -564,6 +612,65 @@ class PublicTrackedBrandsBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(len(charts), 2)
                 self.assertEqual(charts[0], charts[1])
                 self.assertEqual(len(documents), 1)
+            finally:
+                browser.close()
+
+    def test_general_can_open_while_home_chart_recount_times_out(self):
+        from threading import Event
+        from time import monotonic
+
+        from django.db import connection
+
+        from monitor.each_request_budget import current_budget
+        from monitor.views import _build_home_chart_payload
+
+        started, recover = Event(), Event()
+
+        def slow_source(execute, sql, params, many, context):
+            if 'COUNT(' in sql and 'FROM "posts_brands"' in sql:
+                started.set()
+                return execute("SELECT pg_sleep(4)", None, False, context)
+            return execute(sql, params, many, context)
+
+        def trace_payload(window_days, *args, **kwargs):
+            if window_days != 30 or recover.is_set():
+                return _build_home_chart_payload(window_days, *args, **kwargs)
+            budget = current_budget()
+            budget.deadline = min(budget.deadline, monotonic() + 2)
+            with connection.execute_wrapper(slow_source):
+                return _build_home_chart_payload(window_days, *args, **kwargs)
+
+        with (
+            patch("monitor.views._build_home_chart_payload", side_effect=trace_payload),
+            patch("monitor.home_count_summary.read_home_counts", return_value=None),
+            sync_playwright() as playwright,
+        ):
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=VIEWPORTS["desktop"], timezone_id="Asia/Tokyo")
+                response = page.goto(f"{self.live_server_url}/?window=7&locale=en")
+                self.assertEqual(response.status, 200)
+                with page.expect_response(lambda r: "/chart.html?" in r.url and r.status == 503) as failed:
+                    page.locator('[data-pw-window-btn="30"]').click()
+                    self.assertTrue(started.wait(timeout=5), "30-day source recount never reached PostgreSQL")
+                    general = browser.new_page()
+                    general_response = general.goto(f"{self.live_server_url}/general/?lang=en")
+                    self.assertEqual(general_response.status, 200)
+                    self.assertEqual(general.locator("[data-panel]").count(), 4)
+                self.assertEqual(failed.value.status, 503)
+                page.wait_for_function(
+                    "() => document.querySelector('[data-pw-chart]').dataset.pwRefreshFailed === 'true'",
+                    timeout=10000,
+                )
+                self.assertEqual(
+                    page.locator("canvas[data-home]").evaluate("c => JSON.parse(c.dataset.home).window_days"),
+                    7,
+                )
+                recover.set()
+                page.locator('[data-pw-window-btn="30"]').click()
+                page.wait_for_function(
+                    "() => JSON.parse(document.querySelector('canvas[data-home]').dataset.home).window_days === 30",
+                )
             finally:
                 browser.close()
 
@@ -2941,8 +3048,9 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                 browser.close()
 
     def test_per_brand_narratives_render_bilingually_as_semantic_cards(self) -> None:
-        """The active DTO v3 paints two readable cards on desktop and mobile."""
+        """An explicit two-brand filter reads hourly cards on desktop and mobile."""
         from core.models import Brand, BrandTrendNarrative, TrendNarrativeRun
+        from monitor.trend_narrative_constants import HOURLY_WORKFLOW
         from monitor.trend_narrative_lifecycle import (
             activate_trend_narrative_run,
             prepare_brand_trend_narrative,
@@ -2963,6 +3071,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
             brands.append(brand)
         run = TrendNarrativeRun.objects.create(
             source_cycle_id="browser-u6-per-brand",
+            workflow_key=HOURLY_WORKFLOW,
             window_days=1,
             facts_as_of=now,
             packet_schema_version=3,
@@ -3051,7 +3160,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                         page = context.new_page()
                         try:
                             response = page.goto(
-                                self.live_server_url,
+                                f"{self.live_server_url}/?brands=minimax,deepseek",
                                 wait_until="networkidle",
                             )
                             self.assertIsNotNone(response)
@@ -3144,6 +3253,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                             self.assertTrue(secondary.is_hidden())
                             self.assertEqual(detail.inner_text(), expected_more)
                             detail.click()
+                            old_card = cards.nth(0).element_handle()
                             with page.expect_response(
                                 lambda response: "/chart.html" in response.url
                                 and response.status == 200
@@ -3151,22 +3261,20 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                                 page.evaluate(
                                     "() => document.dispatchEvent(new CustomEvent('pw:filter-change'))"
                                 )
+                            page.wait_for_function(
+                                "card => !card.isConnected", arg=old_card
+                            )
                             refreshed_secondary = cards.nth(0).locator(
                                 "[data-pw-headline-item-secondary]"
                             )
-                            self.assertTrue(refreshed_secondary.is_hidden())
-                            self.assertEqual(
-                                cards.nth(0)
-                                .locator("[data-pw-headline-detail]")
-                                .get_attribute("aria-expanded"),
-                                "false",
+                            self.assertTrue(refreshed_secondary.is_visible())
+                            refreshed_detail = cards.nth(0).locator("[data-pw-headline-detail]")
+                            self.assertEqual(refreshed_detail.get_attribute("aria-expanded"), "true")
+                            self.assertEqual(refreshed_detail.inner_text(), expected_less)
+                            self.assertTrue(
+                                refreshed_detail.evaluate("node => document.activeElement === node")
                             )
-                            self.assertEqual(
-                                cards.nth(0)
-                                .locator("[data-pw-headline-detail]")
-                                .inner_text(),
-                                expected_more,
-                            )
+                            self.assertEqual(sibling_detail.get_attribute("aria-expanded"), "false")
                             for index in range(2):
                                 bounds = cards.nth(index).bounding_box()
                                 self.assertIsNotNone(bounds)
@@ -3186,10 +3294,40 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
 
     def test_anonymous_filters_window_and_pulse_share_one_request_state(self) -> None:
         """One V22 action emits one immutable state to feed and chart."""
+        from core.materializations import refresh_materialization
+        from monitor.each_chart_facts import EACH_FACTS
+        from monitor.home_sentiment_counts import (
+            HOME_CLASSIFICATION, HOME_SENTIMENT, read_home_multibrand_sentiment_counts, read_home_sentiment_counts,
+        )
         from tests.test_chart_harvest_coverage import record_harvest
 
         now = datetime.now(UTC)
         record_harvest(now, finished_at=now, staggered=False)
+        self.assertEqual(refresh_materialization(EACH_FACTS, force=True)["status"], "refreshed")
+        self.assertEqual(refresh_materialization(HOME_SENTIMENT, force=True)["status"], "refreshed")
+        self.assertEqual(refresh_materialization(HOME_CLASSIFICATION, force=True)["status"], "refreshed")
+        saved_reads = []
+        multibrand_reads = []
+
+        def capture_multibrand_read(**kwargs):
+            result = read_home_multibrand_sentiment_counts(**kwargs)
+            if result is not None:
+                multibrand_reads.append(kwargs)
+            return result
+
+        multibrand_patch = patch("monitor.home_sentiment_counts.read_home_multibrand_sentiment_counts", side_effect=capture_multibrand_read)
+        multibrand_patch.start()
+        self.addCleanup(multibrand_patch.stop)
+
+        def capture_saved_read(**kwargs):
+            result = read_home_sentiment_counts(**kwargs)
+            if result is not None:
+                saved_reads.append(kwargs)
+            return result
+
+        reader_patch = patch("monitor.home_sentiment_counts.read_home_sentiment_counts", side_effect=capture_saved_read)
+        reader_patch.start()
+        self.addCleanup(reader_patch.stop)
 
         def request_state(url: str) -> tuple[dict[str, object], int]:
             query = parse_qs(urlparse(url).query)
@@ -3203,6 +3341,12 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                 context = browser.new_context(viewport=VIEWPORTS["desktop"], timezone_id="Asia/Tokyo")
                 _freeze_clock(context)
                 page = context.new_page()
+                # Synthesis polls are unrelated to this filter-state test and
+                # may otherwise outlive the page while its database is flushed.
+                page.route(
+                    "**/api/v2/post-synthesis-demands/",
+                    lambda route: route.fulfill(json={"results": []}),
+                )
                 requests: list[str] = []
                 page.on(
                     "request",
@@ -3314,7 +3458,84 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                         "fixture feed IDs and chart totals must change together",
                     )
 
+                    feed_response, _ = act(page.locator("[data-pw-window-btn='7']").click)
+                    filters, window = request_state(feed_response.url)
+                    self.assertEqual(window, 7)
+                    self.assertNotIn("positive", filters["sentiment"])
+                    for selected_window in (7, 30, 365):
+                        if selected_window != 7:
+                            feed_response, _ = act(
+                                page.locator(f"[data-pw-window-btn='{selected_window}']").click
+                            )
+                        page.wait_for_function(
+                            """days => { const chart = JSON.parse(document.querySelector('canvas.home-chart').dataset.home);
+                              return chart.window_days === days && Array.isArray(chart.applied_filters.sentiment)
+                                && !chart.applied_filters.sentiment.includes('positive')
+                                && Number(document.querySelector('[data-pw-pulse]').dataset.pwWindow) === days; }""",
+                            arg=selected_window,
+                        )
+                        chart_payload = page.evaluate(
+                            "() => JSON.parse(document.querySelector('canvas.home-chart').dataset.home)"
+                        )
+                        self.assertEqual(
+                            sum(chart_payload["totals"].values()), len(feed_response.json()["rows"])
+                        )
+                    self.assertTrue(any(
+                        read['brands'] is None and 'positive' not in read['sentiments']
+                        and read['end'] - read['start'] >= timedelta(days=364)
+                        for read in multibrand_reads
+                    ))
+                    type_pill = page.locator('[data-group="post_types"]')
+                    type_pill.press("Enter")
+                    type_choice = dropdown.locator('input[data-pw-filter-group="post_types"]:checked').first
+                    self.assertEqual(type_choice.count(), 1)
+                    before_type_reads = len(multibrand_reads)
+                    feed_response, _ = act(type_choice.uncheck)
+                    type_state, window = request_state(feed_response.url)
+                    self.assertEqual(window, 365)
+                    self.assertIsInstance(type_state['post_types'], list)
+                    page.wait_for_function(
+                        "() => Array.isArray(JSON.parse(document.querySelector('canvas.home-chart').dataset.home).applied_filters.post_types)"
+                    )
+                    chart_payload = page.evaluate(
+                        "() => JSON.parse(document.querySelector('canvas.home-chart').dataset.home)"
+                    )
+                    self.assertEqual(sum(chart_payload['totals'].values()), len(feed_response.json()['rows']))
+                    self.assertTrue(any(read.get('post_types') is not None for read in multibrand_reads[before_type_reads:]))
+                    type_pill.press("Escape")
+                    product_pill = page.locator('[data-group="product_labels"]')
+                    product_pill.press("Enter")
+                    product_choice = dropdown.locator('input[data-pw-filter-group="product_labels"]:checked').first
+                    self.assertEqual(product_choice.count(), 1)
+                    before_product_reads = len(multibrand_reads)
+                    feed_response, _ = act(product_choice.uncheck)
+                    product_state, window = request_state(feed_response.url)
+                    self.assertEqual(window, 365)
+                    self.assertIsInstance(product_state['product_labels'], list)
+                    self.assertIsInstance(product_state['post_types'], list)
+                    self.assertIsInstance(product_state['sentiment'], list)
+                    self.assertNotIn('positive', product_state['sentiment'])
+                    page.wait_for_function(
+                        "() => Array.isArray(JSON.parse(document.querySelector('canvas.home-chart').dataset.home).applied_filters.product_labels)"
+                    )
+                    chart_payload = page.evaluate(
+                        "() => JSON.parse(document.querySelector('canvas.home-chart').dataset.home)"
+                    )
+                    self.assertEqual(sum(chart_payload['totals'].values()), len(feed_response.json()['rows']))
+                    self.assertTrue(any(
+                        read.get('product_labels') is not None and read.get('post_types') is not None
+                        and read.get('sentiments') is not None
+                        for read in multibrand_reads[before_product_reads:]
+                    ))
+                    act(dropdown.locator('[data-dd-action="all"]').click)
+                    product_pill.press("Escape")
+                    type_pill.press("Enter")
+                    act(dropdown.locator('[data-dd-action="all"]').click)
+                    type_pill.press("Escape")
+                    sentiment_pill.press("Enter")
+                    act(dropdown.locator('[data-dd-action="all"]').click)
                     sentiment_pill.press("Escape")
+                    act(page.locator("[data-pw-window-btn='1']").click)
                     residuals_by_group = {
                         "sentiment": ["__unclassified__"],
                         "post_types": ["other", "__unclassified__"],
@@ -3348,6 +3569,11 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                         self.assertEqual(selected[group], [])
                         page.locator(f'[data-group="{group}"]').press("Escape")
 
+                    for group in residuals_by_group:
+                        page.locator(f'[data-group="{group}"]').press("Enter")
+                        act(dropdown.locator('[data-dd-action="all"]').click)
+                        page.locator(f'[data-group="{group}"]').press("Escape")
+
                     pulse = page.locator("[data-pw-pulse-entry]").first
                     self.assertEqual(pulse.evaluate("element => element.parentElement.tagName"), "LI")
                     self.assertEqual(pulse.get_attribute("aria-pressed"), "false")
@@ -3363,6 +3589,36 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                     checked_brands = page.locator('[data-pw-filter-group="brands"]:checked')
                     self.assertEqual(checked_brands.count(), 1)
                     self.assertEqual(checked_brands.first.get_attribute("value"), nickname)
+
+                    sentiment_pill.press("Enter")
+                    positive = dropdown.locator('input[value="positive"]')
+                    act(positive.uncheck)
+                    sentiment_pill.press("Escape")
+                    feed_response, _ = act(page.locator("[data-pw-window-btn='7']").click)
+                    filters, window = request_state(feed_response.url)
+                    self.assertEqual(window, 7)
+                    self.assertEqual(filters["brands"], [nickname])
+                    for selected_window in (7, 30, 365):
+                        if selected_window != 7:
+                            feed_response, _ = act(
+                                page.locator(f"[data-pw-window-btn='{selected_window}']").click
+                            )
+                        page.wait_for_function(
+                            """([nickname, days]) => { const chart = JSON.parse(document.querySelector('canvas.home-chart').dataset.home);
+                              return chart.window_days === days && chart.applied_filters.brands.includes(nickname)
+                                && Array.isArray(chart.applied_filters.sentiment) && !chart.applied_filters.sentiment.includes('positive')
+                                && Number(document.querySelector('[data-pw-pulse]').dataset.pwWindow) === days; }""",
+                            arg=[nickname, selected_window],
+                        )
+                        chart_payload = page.evaluate(
+                            "() => JSON.parse(document.querySelector('canvas.home-chart').dataset.home)"
+                        )
+                        self.assertGreater(sum(chart_payload["totals"].values()), 0)
+                        self.assertEqual(
+                            sum(chart_payload["totals"].values()), len(feed_response.json()["rows"])
+                        )
+                    self.assertGreaterEqual(len(saved_reads), 3)
+                    act(page.locator("[data-pw-window-btn='1']").click)
 
                     act(lambda: page.locator(f'[data-pw-pulse-entry="{nickname}"]').press("Enter"))
                     self.assertEqual(page.evaluate("() => window.pwFilter.get().brands"), "__all__")
@@ -3384,6 +3640,7 @@ class HomeV22BrowserTests(StaticLiveServerTestCase):
                     page.wait_for_function(
                         "() => JSON.parse(document.querySelector('canvas.home-chart').dataset.home).window_days === 7"
                     )
+                    page.wait_for_load_state("networkidle")
                 finally:
                     context.close()
             finally:
@@ -6350,6 +6607,7 @@ class HomeV22MetadataParityBrowserTests(StaticLiveServerTestCase):
                         globe.hover()
                         popover = page.locator('#pw-feed-inspection-popover')
                         self.assertEqual(popover.locator('.inspection-words').inner_text(), '言語・翻訳・解説待ち（目安1〜5分）')
+                        expect(popover.locator('.inspection-visual svg')).to_be_visible()
                         trigger_rect = globe.bounding_box()
                         popover_rect = popover.bounding_box()
                         self.assertIsNotNone(trigger_rect)
@@ -6361,9 +6619,21 @@ class HomeV22MetadataParityBrowserTests(StaticLiveServerTestCase):
                             trigger_rect["x"] - (popover_rect["x"] + popover_rect["width"]),
                         )
                         self.assertGreaterEqual(clearance, 11.5)
-                        self.assertGreater(
-                            popover.locator('.inspection-visual svg').evaluate('node => node.getBoundingClientRect().width'),
-                            globe.locator('svg').evaluate('node => node.getBoundingClientRect().width'),
+                        # Pointer events can replace the tooltip's cloned SVG.
+                        # Measure the current tooltip and trigger in the same frame.
+                        page.wait_for_function(
+                            """tweetId => {
+                                const row = document.querySelector('[data-tweet-id="' + CSS.escape(tweetId) + '"]');
+                                const globe = row?.querySelector('.post-language-tag.processing-status');
+                                const popover = document.getElementById('pw-feed-inspection-popover');
+                                const original = globe?.querySelector('svg');
+                                const enlarged = popover?.querySelector('.inspection-visual svg');
+                                return globe?.getAttribute('aria-describedby') === popover?.id
+                                    && original && enlarged
+                                    && enlarged.getBoundingClientRect().width > original.getBoundingClientRect().width;
+                            }""",
+                            arg=self.fixture["replacement_id"],
+                            timeout=5_000,
                         )
                         follower = row.locator('.follower-magnitude')
                         follower.hover()
@@ -6954,6 +7224,84 @@ class HomeV22MetadataParityBrowserTests(StaticLiveServerTestCase):
                         refreshed_text.locator(".post-language-tag").inner_text(),
                         "en",
                     )
+                finally:
+                    context.close()
+            finally:
+                browser.close()
+
+    @patch("monitor.views._tracked_home_brand_nicknames")
+    def test_desktop_pulse_brand_columns_and_right_axis_after_refresh(self, tracked):
+        for nickname in _HOME_CHART_BRAND_PRIORITY[:21]:
+            Brand.objects.get_or_create(nickname=nickname, defaults={"display_name": nickname})
+        tracked.return_value = tuple(_live_brand_nicknames())
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(ignore_default_args=["--hide-scrollbars"])
+            try:
+                for locale, width in (("en", 1440), ("ja", 950), ("zh_hans", 1440), ("en", 390)):
+                    context = self._anonymous_context(browser)
+                    page = context.new_page()
+                    page.set_viewport_size({"width": width, "height": 960})
+                    try:
+                        page.goto(f"{self.live_server_url}/?locale={locale}", wait_until="networkidle")
+                        for window in (1, 7):
+                            if window == 7:
+                                page.locator('[data-pw-window-btn="7"]').click()
+                                page.wait_for_function("() => JSON.parse(document.querySelector('canvas[data-home]').dataset.home).window_days === 7")
+                            page.wait_for_function("() => Boolean(window.Chart?.getChart(document.querySelector('canvas[data-home]')))")
+                            pulse = page.locator('[data-pw-pulse]')
+                            with self.subTest(component="scrollbar", locale=locale, width=width, window=window):
+                                geometry = pulse.evaluate("n=>({overflow:n.scrollWidth>n.clientWidth,bar:n.offsetHeight-n.clientHeight})")
+                                self.assertTrue(geometry["overflow"])
+                                if width >= 900:
+                                    self.assertGreaterEqual(geometry["bar"], 6)
+                                    pulse.hover()
+                                    page.mouse.wheel(10000, 0)
+                                    page.wait_for_function("() => document.querySelector('[data-pw-pulse]').scrollLeft > 0")
+                                else:
+                                    self.assertEqual(geometry["bar"], 0)
+                            with self.subTest(component="brand-order", locale=locale, width=width, window=window):
+                                self.assertEqual(pulse.locator('[data-pw-pulse-entry]').evaluate_all("nodes=>nodes.slice(0,4).map(n=>n.dataset.pwPulseEntry)"), ["llama", "deepseek", "qwen", "nemo_megatron"])
+                            page.locator('[data-group="brands"]').click()
+                            dropdown = page.locator('body > .filter-dropdown.is-portaled')
+                            with self.subTest(component="columns", locale=locale, width=width, window=window):
+                                boxes = dropdown.locator('[data-tier-grid="open"] label').evaluate_all("nodes=>nodes.map(n=>({key:n.querySelector('input').value,x:n.getBoundingClientRect().x,y:n.getBoundingClientRect().y}))")
+                                visual = sorted(boxes, key=lambda b: (round(b["x"]), b["y"]))
+                                self.assertEqual([b["key"] for b in visual], [b["key"] for b in boxes])
+                                self.assertEqual([b["key"] for b in visual[:4]], ["llama", "deepseek", "qwen", "nemo_megatron"])
+                                self.assertLessEqual(dropdown.evaluate("n=>n.scrollWidth-n.clientWidth"), 1)
+                                inputs = dropdown.locator('[data-tier-grid="open"] input')
+                                inputs.first.focus()
+                                page.keyboard.press("Tab")
+                                self.assertEqual(page.evaluate("document.activeElement.value"), "deepseek")
+                            page.locator('[data-group="brands"]').click()
+                            with self.subTest(component="right-axis", locale=locale, width=width, window=window):
+                                axis = page.evaluate("""() => {
+                                  const chart=Chart.getChart(document.querySelector('canvas[data-home]'));
+                                  return {ticks:chart.scales.y.options.grid.drawTicks,grid:chart.scales.y.options.grid.drawOnChartArea,labels:chart.scales.y.ticks.map(t=>t.label),height:chart.chartArea.height};
+                                }""")
+                                self.assertFalse(axis["ticks"])
+                                self.assertTrue(axis["grid"])
+                                self.assertTrue(axis["labels"])
+                                self.assertGreater(axis["height"], 100)
+                            page.evaluate("window.scrollTo(0, 0)")
+                            destination = _artifact_dir()
+                            destination.mkdir(parents=True, exist_ok=True)
+                            page.screenshot(path=str(destination / f'home-{locale}-{width}-{window}.png'))
+                    finally:
+                        context.close()
+                tracked.return_value = ("qwen",)
+                context = self._anonymous_context(browser)
+                page = context.new_page()
+                page.set_viewport_size({"width": 1440, "height": 960})
+                try:
+                    page.goto(f"{self.live_server_url}/?locale=en", wait_until="networkidle")
+                    geometry = page.locator('[data-pw-pulse]').evaluate("n=>({overflow:n.scrollWidth>n.clientWidth,bar:n.offsetHeight-n.clientHeight})")
+                    self.assertFalse(geometry["overflow"])
+                    self.assertEqual(geometry["bar"], 0)
+                    page.locator('[data-group="brands"]').click()
+                    menu = page.locator('body > .filter-dropdown.is-portaled')
+                    self.assertEqual(menu.locator('[data-tier-grid="open"] input').evaluate_all("nodes=>nodes.map(n=>n.value)"), ["qwen"])
+                    self.assertLessEqual(menu.evaluate("n=>n.scrollWidth-n.clientWidth"), 1)
                 finally:
                     context.close()
             finally:

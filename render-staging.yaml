@@ -25,6 +25,9 @@ services:
       # Keep serving assets and health checks while a request waits on PostgreSQL.
       - key: WEB_CONCURRENCY
         value: "2"
+      # Supply a staging-owned URL only when testing prepared reads.
+      - key: PREPARED_READER_CACHE_URL
+        sync: false
       - key: PYTHON_VERSION
         value: 3.12.0
       - key: DEBUG
@@ -83,6 +86,8 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
       - key: X_MONITOR_HEADLINE_SERVING_ENABLED
         value: "True"
       - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
@@ -90,7 +95,7 @@ services:
       - key: X_MONITOR_HEADLINE_PUBLICATION_SOURCE
         value: prefer_per_brand
       - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: staging-v24-integrated-ja-demand-20260911
+        value: staging-finance-trend-summary-v1
       - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
         value: "False"
       - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
@@ -160,12 +165,14 @@ services:
         sync: false
       - key: DEEPINFRA_API_KEY
         sync: false
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
       - key: X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED
         value: "False"
       - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
         value: owner_override
       - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: staging-v24-integrated-ja-demand-20260911
+        value: staging-finance-trend-summary-v1
       - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
         value: "False"
       - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
@@ -641,15 +648,8 @@ services:
         sync: false
       - key: DEEPINFRA_API_KEY
         sync: false
+      # Older deployed builds must also leave harvest-triggered headlines disabled.
       - key: X_MONITOR_HEADLINE_ENQUEUE_ENABLED
-        value: "False"
-      - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
-        value: owner_override
-      - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: staging-v24-integrated-ja-demand-20260911
-      - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
-        value: "False"
-      - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
         value: "False"
       - key: X_MONITOR_LITERAL_TRANSLATION_V2_ENABLED
         value: "True"
@@ -679,6 +679,52 @@ services:
         value: "False"
       - key: X_MONITOR_SYNTHESIS_PREWARM_PER_CYCLE
         value: "0"
+
+  # Manual staging proof. The scheduled writer stays dormant after sync.
+  - type: cron
+    name: pushinweight-staging-finance-trend-summary
+    repo: https://github.com/allenwlee/pushin-weight-v2
+    branch: staging
+    autoDeployTrigger: "off"
+    runtime: python
+    region: oregon
+    plan: starter
+    schedule: "0 0 31 2 *"
+    buildCommand: ./build.sh
+    startCommand: python manage.py run_finance_trend_summary
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: DEBUG
+        value: "False"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: X_MONITOR_DEPLOYMENT_ENVIRONMENT
+        value: staging
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pushinweight-staging-db
+          property: connectionString
+      - key: PW_SERVING_DATABASE_ROLE
+        value: pushinweight_web_serving
+      - key: DEEPINFRA_API_KEY
+        sync: false
+      - key: ORIGINAL_CONTENT_STORAGE
+        value: shared
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
+      - key: X_MONITOR_HEADLINE_ENQUEUE_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
+        value: owner_override
+      - key: X_MONITOR_HEADLINE_CONTROL_REVISION
+        value: staging-finance-trend-summary-v1
+      - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
+        value: "True"
 
   # Official recruiting sites are a separate source family. This staging
   # cron is manual-only and cannot invoke X harvesting or any LLM worker.

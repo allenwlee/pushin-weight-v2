@@ -102,6 +102,7 @@ class TrendFactThresholds:
     min_authors: int = 10
     contested_ratio: Decimal = Decimal("0.80")
     minimum_coverage: Decimal = Decimal("0.75")
+    long_window_allowance_bps: int = 100
     surging_ratio: Decimal = Decimal("1.50")
     rising_ratio: Decimal = Decimal("1.15")
     steady_ratio: Decimal = Decimal("0.85")
@@ -287,11 +288,24 @@ def build_finance_context(
     enough = sum(row[3] for row in complete) >= thresholds.min_posts
     middle = median(rates)
     bursts = [index for index in range(1, len(rates) - 1)
-              if middle > 0 and rates[index] >= middle * thresholds.episode_peak_ratio
+              if middle > 0 and rates[index] >= middle * Decimal("1.5")
               and rates[index] > rates[index - 1] and rates[index] > rates[index + 1]]
+    # The observed window maximum may sit at an edge, where a fall on both
+    # sides cannot yet be established. Keep it distinct from interior peaks.
+    peaks = sorted(set(bursts) | {peak_index})
+    if enough and bursts and len(peaks) >= 2:
+        strongest = sorted(sorted(peaks, key=lambda index: (-rates[index], index))[:2])
+        context["peak_windows"] = []
+        for index in strongest:
+            lower, upper, rate, _ = complete[index]
+            fact_id = peak_id if index == peak_index else add(
+                "secondary_peak_post_rate", rate, "posts_per_hour", lower, upper,
+                basis="local_peak_at_least_1_5x_window_median_rate",
+            )
+            context["peak_windows"].append(phase("peak", index, index, [fact_id]))
     if enough and len(bursts) >= 2:
         burst_id = add("separated_peak_count", len(bursts), "peaks", start, end,
-                       basis="local_peaks_at_least_3x_window_median_rate")
+                       basis="local_peaks_at_least_1_5x_window_median_rate")
         context["phases"].append(phase("repeated_bursts", bursts[0], bursts[-1], [burst_id]))
     elif enough and peak_index > 0 and rates[0] > 0 and peak / rates[0] >= thresholds.episode_peak_ratio:
         context["phases"].append(phase("buildup", 0, peak_index - 1, [peak_id]))
@@ -314,6 +328,12 @@ def build_finance_context(
 
 def fetch_finance_observations(
     brand_keys: Sequence[str], *, window_days: int, as_of: datetime,
+    observed_at: datetime | None = None,
+    include_fine: bool = False,
+    include_history: bool = True,
+    include_participation: bool = True,
+    timeout_ms: int = 10_000,
+    verified_intervals: Mapping[str, Sequence[tuple[datetime, datetime]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One bounded aggregate read; never infer historical collection receipts.
 
@@ -321,7 +341,16 @@ def fetch_finance_observations(
     The savepoint allows this optional family to report resource_limited after
     a statement timeout without losing the surrounding read-only snapshot.
     """
+    from monitor.home_count_summary import home_counts_usable_boundary
+    from monitor.trend_narrative_coverage import covers_interval
+
     _validate_window(window_days)
+    if (
+        not isinstance(timeout_ms, int)
+        or isinstance(timeout_ms, bool)
+        or not (1_000 <= timeout_ms <= 60_000)
+    ):
+        raise ValueError("invalid_statement_timeout")
     keys = sorted(set(brand_keys))
     if len(keys) > 100:
         raise ValueError("finance_brand_cap_exceeded")
@@ -335,42 +364,276 @@ def fetch_finance_observations(
          min(cutoff, start + timedelta(seconds=schedule.coarse_bucket_seconds * (index + 1))),
          "current") for index in range(schedule.coarse_bucket_count)
     ]
-    if window_days in {1, 7}:
+    has_fine = include_fine and (window_days == 1 or verified_intervals is not None)
+    if has_fine:
+        bounds += [
+            (start + timedelta(seconds=schedule.fine_bucket_seconds * index),
+             start + timedelta(seconds=schedule.fine_bucket_seconds * (index + 1)), "fine")
+            for index in range(schedule.fine_bucket_count)
+        ]
+    has_history = include_history and verified_intervals is None and not observed_at and window_days in {1, 7}
+    history_start_index = len(bounds) + 1
+    if has_history:
         bounds += [(start - timedelta(weeks=week), cutoff - timedelta(weeks=week), "history")
                    for week in range(1, 9)]
     # No raw post text escapes this aggregation. Quotations sharing a parent
     # are one source; otherwise identical normalized source text is one source.
-    sql = """
-        WITH bounds AS (
-            SELECT * FROM unnest(%s::timestamptz[], %s::timestamptz[])
-                WITH ORDINALITY AS b(start_at, end_at, idx)
-        )
-        SELECT pb.brand_id::text, b.idx, count(*)::bigint,
-               count(DISTINCT p.author_id)::bigint,
-               count(DISTINCT coalesce(
-                   p.quoted_status_id::text,
-                   nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
-                   p.tweet_id::text
-               ))::bigint
-        FROM bounds b
-        JOIN posts p ON p.created_at >= b.start_at AND p.created_at < b.end_at
-                    AND p.fetched_at <= %s::timestamptz
-        JOIN posts_brands pb ON pb.post_id = p.tweet_id
-        WHERE pb.brand_id::text = ANY(%s::text[])
-        GROUP BY pb.brand_id, b.idx
-        ORDER BY pb.brand_id, b.idx
-    """
+    with_breadth = verified_intervals is None and include_participation
+    participation_index = len(bounds) + 1
     result = {key: {"status": "available", "series": [], "history": [], "participation": {}}
               for key in keys}
     # Current full-window breadth cannot be obtained by summing bucket-distinct
     # counts. Add that exact interval to the same query instead.
-    bounds.append((start, cutoff, "participation"))
+    if with_breadth:
+        bounds.append((start, cutoff, "participation"))
+    eligible = None
+    observation_cutoff = _as_utc(observed_at) if observed_at else cutoff
+    if verified_intervals is not None:
+        eligible = {(key, index) for key in keys
+                    for index, (lower, upper, _) in enumerate(bounds, start=1)
+                    if covers_interval(verified_intervals[key], lower, upper)}
+        if not eligible:
+            return result
+        brand_ids, bucket_ids = map(list, zip(*sorted(eligible), strict=True))
+    mv_eligible = (
+        not has_history
+        and not with_breadth
+        and start.timestamp() % 900 == 0
+        and cutoff.timestamp() % 900 == 0
+    )
     try:
         with transaction.atomic(), connection.cursor() as cursor:
             cursor.execute("SELECT current_setting('statement_timeout')")
             original_timeout = cursor.fetchone()[0]
-            cursor.execute("SELECT set_config('statement_timeout', '10000', true)")
-            cursor.execute(sql, [[row[0] for row in bounds], [row[1] for row in bounds], cutoff, keys])
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [str(timeout_ms)])
+            boundary = (
+                home_counts_usable_boundary(
+                    cursor, start=start, end=cutoff, observation_cutoff=observation_cutoff,
+                )
+                if mv_eligible
+                else None
+            )
+            if boundary is not None:
+                # Every coarse/fine bucket duration across 1d/7d/30d/365d is an exact
+                # multiple of 900s, so 15-minute aligned windows never straddle a bin.
+                combined_cte = """
+                    combined AS (
+                        SELECT h.brand_id::text AS brand_id,
+                               EXTRACT(EPOCH FROM h.bucket_start - %s::timestamptz) AS offset_seconds,
+                               h.post_count::bigint AS n
+                        FROM home_brand_time_counts h
+                        WHERE h.brand_id = ANY(%s::varchar[] COLLATE case_insensitive)
+                          AND h.bucket_start >= %s::timestamptz
+                          AND h.bucket_start < %s::timestamptz
+                        UNION ALL
+                        SELECT pb.brand_id::text AS brand_id,
+                               EXTRACT(EPOCH FROM pt.created_at - %s::timestamptz) AS offset_seconds,
+                               1::bigint AS n
+                        FROM posts pt
+                        CROSS JOIN LATERAL (
+                            SELECT brand_id FROM posts_brands
+                            WHERE post_id = pt.tweet_id AND brand_id = ANY(%s::text[])
+                            OFFSET 0
+                        ) pb
+                        WHERE pt.created_at >= %s::timestamptz
+                          AND pt.created_at < %s::timestamptz
+                          AND pt.fetched_at <= %s::timestamptz
+                    )
+                """
+                mv_end = min(boundary, cutoff)
+                args: list[Any] = [
+                    start, keys, start, mv_end,
+                    start, keys, mv_end, cutoff, observation_cutoff,
+                ]
+                if has_fine:
+                    bucket_cte = """
+                        bucketed AS (
+                            SELECT c.brand_id, b.idx, c.n
+                            FROM combined c
+                            CROSS JOIN LATERAL (VALUES
+                                (1 + floor(c.offset_seconds / %s)::bigint),
+                                (%s + 1 + floor(c.offset_seconds / %s)::bigint)
+                            ) AS b(idx)
+                        )
+                    """
+                    args.extend([
+                        schedule.coarse_bucket_seconds,
+                        schedule.coarse_bucket_count,
+                        schedule.fine_bucket_seconds,
+                    ])
+                else:
+                    bucket_cte = """
+                        bucketed AS (
+                            SELECT c.brand_id,
+                                   (1 + floor(c.offset_seconds / %s)::bigint) AS idx,
+                                   c.n
+                            FROM combined c
+                        )
+                    """
+                    args.append(schedule.coarse_bucket_seconds)
+                if verified_intervals is not None:
+                    sql = f"""
+                        WITH eligible AS (
+                            SELECT * FROM unnest(%s::text[], %s::bigint[]) AS e(brand_id, idx)
+                        ), {combined_cte}, {bucket_cte}
+                        SELECT b.brand_id, b.idx, sum(b.n)::bigint, 0::bigint AS authors, 0::bigint AS sources
+                        FROM bucketed b
+                        JOIN eligible e ON e.brand_id = b.brand_id AND e.idx = b.idx
+                        GROUP BY b.brand_id, b.idx
+                        ORDER BY b.brand_id, b.idx
+                    """
+                    args = [brand_ids, bucket_ids, *args]
+                else:
+                    sql = f"""
+                        WITH {combined_cte}, {bucket_cte}
+                        SELECT b.brand_id, b.idx, sum(b.n)::bigint, 0::bigint AS authors, 0::bigint AS sources
+                        FROM bucketed b
+                        GROUP BY b.brand_id, b.idx
+                        ORDER BY b.brand_id, b.idx
+                    """
+            elif verified_intervals is not None:
+                # Compute each post's bucket index(es) before joining eligible on
+                # (brand_id, idx) so PostgreSQL never reorders into a brand-only
+                # Cartesian join against eligible buckets.
+                if has_fine:
+                    sql = """
+                        WITH eligible AS (
+                            SELECT * FROM unnest(%s::text[], %s::bigint[]) AS e(brand_id, idx)
+                        ), bucketed AS (
+                            SELECT pb.brand_id, b.idx
+                            FROM posts p
+                            JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                            CROSS JOIN LATERAL (VALUES
+                                (1 + floor(EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) / %s)::bigint),
+                                (%s + 1 + floor(EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) / %s)::bigint)
+                            ) AS b(idx)
+                            WHERE p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz
+                              AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+                        )
+                        SELECT b.brand_id, b.idx, count(*)::bigint, 0 AS authors, 0 AS sources
+                        FROM bucketed b
+                        JOIN eligible e ON e.brand_id = b.brand_id AND e.idx = b.idx
+                        GROUP BY b.brand_id, b.idx
+                        ORDER BY b.brand_id, b.idx
+                    """
+                    args = [brand_ids, bucket_ids, start, schedule.coarse_bucket_seconds,
+                            schedule.coarse_bucket_count, start, schedule.fine_bucket_seconds,
+                            start, cutoff, observation_cutoff, keys]
+                else:
+                    sql = """
+                        WITH eligible AS (
+                            SELECT * FROM unnest(%s::text[], %s::bigint[]) AS e(brand_id, idx)
+                        ), bucketed AS (
+                            SELECT pb.brand_id,
+                                   (1 + floor(EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) / %s)::bigint) AS idx
+                            FROM posts p
+                            JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                            WHERE p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz
+                              AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+                        )
+                        SELECT b.brand_id, b.idx, count(*)::bigint, 0 AS authors, 0 AS sources
+                        FROM bucketed b
+                        JOIN eligible e ON e.brand_id = b.brand_id AND e.idx = b.idx
+                        GROUP BY b.brand_id, b.idx
+                        ORDER BY b.brand_id, b.idx
+                    """
+                    args = [brand_ids, bucket_ids, start, schedule.coarse_bucket_seconds,
+                            start, cutoff, observation_cutoff, keys]
+            else:
+                # Read [start, cutoff) once via created_at range index instead of
+                # joining posts against a multi-interval bounds table (which can force
+                # a full-table Seq Scan on posts).
+                if with_breadth:
+                    ctes = [
+                        """current_posts AS MATERIALIZED (
+                            SELECT pb.brand_id::text AS brand_id,
+                                   EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) AS offset_seconds,
+                                   p.author_id,
+                                   coalesce(
+                                       p.quoted_status_id::text,
+                                       nullif(md5(lower(regexp_replace(btrim(coalesce(p.text, '')), '\\s+', ' ', 'g'))), md5('')),
+                                       p.tweet_id::text
+                                   ) AS source_sig
+                            FROM posts p
+                            JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                            WHERE p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz
+                              AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+                        )"""
+                    ]
+                else:
+                    ctes = [
+                        """current_posts AS MATERIALIZED (
+                            SELECT pb.brand_id::text AS brand_id,
+                                   EXTRACT(EPOCH FROM p.created_at - %s::timestamptz) AS offset_seconds
+                            FROM posts p
+                            JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                            WHERE p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz
+                              AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+                        )"""
+                    ]
+                args = [start, start, cutoff, observation_cutoff, keys]
+                if has_fine:
+                    bucket_branch = """
+                        SELECT c.brand_id, b.idx, count(*)::bigint AS cnt, 0::bigint AS authors, 0::bigint AS sources
+                        FROM current_posts c
+                        CROSS JOIN LATERAL (VALUES
+                            (1 + floor(c.offset_seconds / %s)::bigint),
+                            (%s + 1 + floor(c.offset_seconds / %s)::bigint)
+                        ) AS b(idx)
+                        GROUP BY c.brand_id, b.idx
+                    """
+                    bucket_args: list[Any] = [
+                        schedule.coarse_bucket_seconds,
+                        schedule.coarse_bucket_count,
+                        schedule.fine_bucket_seconds,
+                    ]
+                else:
+                    bucket_branch = """
+                        SELECT c.brand_id, (1 + floor(c.offset_seconds / %s)::bigint) AS idx,
+                               count(*)::bigint AS cnt, 0::bigint AS authors, 0::bigint AS sources
+                        FROM current_posts c
+                        GROUP BY c.brand_id, 2
+                    """
+                    bucket_args = [schedule.coarse_bucket_seconds]
+                branches = [bucket_branch]
+                branch_args: list[Any] = [*bucket_args]
+                if with_breadth:
+                    branches.append("""
+                        SELECT c.brand_id, %s::bigint AS idx, count(*)::bigint AS cnt,
+                               count(DISTINCT c.author_id)::bigint AS authors,
+                               count(DISTINCT c.source_sig)::bigint AS sources
+                        FROM current_posts c
+                        GROUP BY c.brand_id
+                    """)
+                    branch_args.append(participation_index)
+                if has_history:
+                    ctes.append(
+                        """history_bounds AS (
+                            SELECT * FROM unnest(%s::timestamptz[], %s::timestamptz[], %s::bigint[]) AS h(start_at, end_at, idx)
+                        )"""
+                    )
+                    hist_rows = bounds[history_start_index - 1 : history_start_index - 1 + 8]
+                    args.extend([
+                        [row[0] for row in hist_rows],
+                        [row[1] for row in hist_rows],
+                        list(range(history_start_index, history_start_index + len(hist_rows))),
+                    ])
+                    branches.append("""
+                        SELECT h.brand_id, hb.idx, h.cnt, 0::bigint AS authors, 0::bigint AS sources
+                        FROM history_bounds hb
+                        CROSS JOIN LATERAL (
+                            SELECT pb.brand_id::text AS brand_id, count(*)::bigint AS cnt
+                            FROM posts p
+                            JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                            WHERE p.created_at >= hb.start_at AND p.created_at < hb.end_at
+                              AND p.fetched_at <= %s::timestamptz AND pb.brand_id = ANY(%s::text[])
+                            GROUP BY pb.brand_id
+                        ) h
+                    """)
+                    branch_args.extend([observation_cutoff, keys])
+                sql = f"WITH {', '.join(ctes)} {' UNION ALL '.join(branches)} ORDER BY 1, 2"
+                args.extend(branch_args)
+            cursor.execute(sql, args)
             rows = cursor.fetchall()
             cursor.execute("SELECT set_config('statement_timeout', %s, true)", [original_timeout])
     except OperationalError as exc:
@@ -382,10 +645,14 @@ def fetch_finance_observations(
               for key, index, count, authors, sources in rows}
     for key in keys:
         for index, (lower, upper, kind) in enumerate(bounds, start=1):
+            if eligible is not None and (key, index) not in eligible:
+                continue
             count, authors, sources = values.get((key, index), (0, 0, 0))
             row = {"start_at": _iso_utc(lower), "end_at": _iso_utc(upper), "post_count": count}
             if kind == "current":
                 result[key]["series"].append(row)
+            elif kind == "fine":
+                result[key].setdefault("fine", []).append(row)
             elif kind == "history":
                 # These are observed counts, not evidence of coverage or scope
                 # stability. Neither CallState nor AppliedConfigSnapshot keeps
@@ -397,6 +664,11 @@ def fetch_finance_observations(
                     "status": "available", "post_count": count,
                     "distinct_authors": authors, "deduplicated_sources": sources,
                 }
+        if verified_intervals is None and not with_breadth:
+            result[key]["participation"] = {
+                "status": "count_only",
+                "post_count": sum(row["post_count"] for row in result[key]["series"]),
+            }
     return result
 
 
@@ -834,7 +1106,7 @@ def _fetch_trend_candidate_series(
                     "coverage_counts": [0] * schedule.coarse_bucket_count,
                     "labels": {},
                 }
-                for family in _METADATA_FAMILY_KEYS
+                for family in (*_METADATA_FAMILY_KEYS, "audience_topic", "geopolitics")
             },
         }
         for key in normalized_keys
@@ -1076,10 +1348,11 @@ def _metadata_series_rows(
     window_start: datetime,
     as_of: datetime,
     schedule: TrendWindowSchedule,
+    observed_at: datetime | None = None,
 ) -> list[dict[str, Any]]:
     post_type_crosswalk = taxonomy_crosswalk_rows("post_type")
     product_crosswalk = taxonomy_crosswalk_rows("product_label")
-    sql = """
+    sql = f"""
         WITH post_type_crosswalk AS (
             SELECT * FROM unnest(%s::text[], %s::text[])
                 AS mapping(source_key, canonical_key)
@@ -1093,7 +1366,7 @@ def _metadata_series_rows(
             FROM unnest(%s::text[]) WITH ORDINALITY AS item(brand_key, position)
             GROUP BY brand_key
         ),
-        base AS (
+        base AS MATERIALIZED (
             SELECT
                 r.position,
                 r.brand_key,
@@ -1103,21 +1376,25 @@ def _metadata_series_rows(
                     extract(epoch FROM (p.created_at - %s::timestamptz))
                     / %s::integer
                 )::integer AS bucket_index
-            FROM requested r
-            JOIN posts_brands pb ON pb.brand_id::text = r.brand_key
-            JOIN posts p ON p.tweet_id = pb.post_id
+            FROM posts p
+            CROSS JOIN LATERAL (
+                SELECT brand_id
+                FROM posts_brands
+                WHERE post_id = p.tweet_id
+                  AND brand_id = ANY(%s::varchar[] COLLATE case_insensitive)
+                OFFSET 0
+            ) pb
+            JOIN requested r
+              ON pb.brand_id = r.brand_key::varchar COLLATE case_insensitive
             WHERE p.created_at >= %s::timestamptz
               AND p.created_at < %s::timestamptz
+              {"AND p.fetched_at <= %s::timestamptz" if observed_at else ""}
         ),
-        all_states AS (
-            SELECT b.*, state.contract_version, state.taxonomy_version
-            FROM base b
-            JOIN posts_brands_classification_states state
-              ON state.post_id = b.tweet_id
-             AND state.brand_id = b.brand_id
-        ),
-        current_states AS (
-            SELECT b.*, state.outcome,
+        all_states AS MATERIALIZED (
+            SELECT b.*,
+                   state.contract_version,
+                   state.taxonomy_version,
+                   state.outcome,
                    nullif(state.sentiment::text, '') AS sentiment,
                    nullif(state.china_nationalism::text, '') AS china_nationalism,
                    nullif(state.us_nationalism::text, '') AS us_nationalism
@@ -1125,8 +1402,13 @@ def _metadata_series_rows(
             JOIN posts_brands_classification_states state
               ON state.post_id = b.tweet_id
              AND state.brand_id = b.brand_id
-             AND state.contract_version = %s
-             AND state.taxonomy_version = ANY(%s::text[])
+        ),
+        current_states AS MATERIALIZED (
+            SELECT position, brand_key, brand_id, tweet_id, bucket_index,
+                   outcome, sentiment, china_nationalism, us_nationalism
+            FROM all_states
+            WHERE contract_version = %s
+              AND taxonomy_version = ANY(%s::text[])
         ),
         current_scalar_labels AS (
             SELECT state.position, state.brand_key, state.tweet_id,
@@ -1195,7 +1477,7 @@ def _metadata_series_rows(
             UNION ALL
             SELECT * FROM historical_nationalism_labels
         ),
-        metadata_edges AS (
+        metadata_edges AS MATERIALIZED (
             SELECT DISTINCT state.position, state.brand_key, state.tweet_id,
                             state.bucket_index, 'post_type'::text AS family,
                             mapping.canonical_key AS label_key
@@ -1217,6 +1499,19 @@ def _metadata_series_rows(
             JOIN product_crosswalk mapping
               ON mapping.source_key = product.product_label_key::text
             WHERE state.outcome = 'classified'
+            UNION ALL
+            SELECT b.position, b.brand_key, b.tweet_id, b.bucket_index,
+                   'audience_topic'::text, topic.key
+            FROM base b
+            JOIN posts_brands_audience_topics assignment
+              ON assignment.post_id = b.tweet_id AND assignment.brand_id = b.brand_id
+            JOIN audience_topic_concepts topic ON topic.id = assignment.concept_id
+            UNION ALL
+            SELECT b.position, b.brand_key, b.tweet_id, b.bucket_index,
+                   'geopolitics'::text, assignment.geopolitical_mode_key
+            FROM base b
+            JOIN posts_brands_geopolitical_modes assignment
+              ON assignment.post_id = b.tweet_id AND assignment.brand_id = b.brand_id
             UNION ALL
             SELECT DISTINCT scalar.position, scalar.brand_key, scalar.tweet_id,
                             scalar.bucket_index, scalar.family, scalar.label_key
@@ -1264,8 +1559,10 @@ def _metadata_series_rows(
         list(candidate_keys),
         window_start,
         schedule.coarse_bucket_seconds,
+        list(candidate_keys),
         window_start,
         as_of,
+        *([observed_at] if observed_at else []),
         CONTRACT_VERSION,
         list(COMPATIBLE_TAXONOMY_VERSIONS),
     ]

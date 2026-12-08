@@ -23,11 +23,11 @@ def allow_fixture_uses(spec):
     spec["methodology"]["source_use_policy"] = {"x": policy}
 
 
-def comparison():
+def comparison(preset="fixture"):
     _, spec = setup_spec()
     subject = spec["mappings"][0]["subject_id"]
     spec["methodology"]["comparisons"] = {
-        "fixture": {
+        preset: {
             "title": "Fixture product",
             "launch_anchor": {
                 "product_subject_id": subject,
@@ -54,6 +54,30 @@ def comparison():
     }
     allow_fixture_uses(spec)
     return configure_collection(spec)
+
+
+@pytest.mark.parametrize("route", ["benchmark_pulse", "benchmark_series"])
+@override_settings(BENCHMARK_METRICS_ENABLED=True)
+def test_deepseek_response_never_builds_on_request(client, monkeypatch, route):
+    preset = "deepseek-response"
+    contract = comparison(preset)
+    url = reverse(route, args=[contract.pk, preset])
+    client.cookies["locale"] = "en"
+    monkeypatch.setattr(
+        "monitor.benchmark_views.build_comparison",
+        lambda *args: pytest.fail("Visitor request started a benchmark build"),
+    )
+    for params in ({}, {"start": "2026-09-10", "end": "2026-09-12"}):
+        response = client.get(url, params)
+        assert response.status_code == 503
+        assert "no-store" in response.headers["Cache-Control"]
+        if route == "benchmark_pulse":
+            assert b"Historical charts are not available yet." in response.content
+            assert b"benchmark-pulse.js" not in response.content
+        else:
+            assert response.json() == {"error": "Historical charts are not available yet."}
+    with override_settings(BENCHMARK_METRICS_ENABLED=False):
+        assert client.get(url).status_code == 404
 
 
 def test_feature_is_disabled_by_default(client):

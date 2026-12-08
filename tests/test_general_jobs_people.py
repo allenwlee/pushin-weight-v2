@@ -105,6 +105,64 @@ def test_jobs_use_fetch_age_with_exact_24_hour_boundary_and_multiple_facts():
     assert items[0]["age_seconds"] == pytest.approx(23.999 * 3600)
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("section,post_type", [("jobs", "job_listings"), ("moving", "personnel_changes")])
+def test_recent_classified_lookup_matches_existing_pagination(monkeypatch, section, post_type):
+    from monitor import general_readers
+
+    for index in range(12):
+        classified_post(f"ordered-{index:02d}", post_type, age=index // 3, brand="qwen")
+    classified_post("different-brand", post_type, brand="mistral")
+
+    def collect():
+        result, cursor = [], None
+        for _ in range(4):
+            page = general_feed(section, brands=["qwen"], limit=3, cursor=cursor, as_of=NOW)
+            result.extend(item["id"] for item in page["items"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return result
+        pytest.fail("Pagination did not finish within the expected four pages")
+
+    actual = collect()
+    monkeypatch.setattr(general_readers, "_recent_classified_candidates", lambda *args: None)
+    assert actual == collect()
+    assert actual == [f"ordered-{index:02d}" for index in range(12)]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_jobs_skip_recent_history_scan_while_moving_retains_it(monkeypatch):
+    from monitor import general_readers
+
+    classified_post("jobs-direct", "job_listings")
+    classified_post("moving-recent", "personnel_changes")
+    calls = []
+    original = general_readers._recent_classified_candidates
+
+    def observed(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(general_readers, "_recent_classified_candidates", observed)
+    assert general_feed("jobs", as_of=NOW)["items"][0]["id"] == "jobs-direct"
+    assert calls == []
+    assert general_feed("moving", as_of=NOW)["items"][0]["id"] == "moving-recent"
+    assert len(calls) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("section,post_type", [("jobs", "job_listings"), ("moving", "personnel_changes")])
+def test_recent_classified_lookup_falls_back_for_sparse_brand(monkeypatch, section, post_type):
+    from monitor import general_readers
+
+    older = classified_post("sparse-classified", post_type, age=50, brand="qwen")
+    for index in range(8):
+        classified_post(f"new-other-{index}", post_type, age=index + 1, brand="mistral")
+    monkeypatch.setattr(general_readers, "_RECENT_CLASSIFIED_SCAN_LIMIT", 5)
+    page = general_feed(section, brands=["qwen"], as_of=NOW, limit=2)
+    assert [item["id"] for item in page["items"]] == [older.pk]
+
+
 def test_people_require_source_linked_nonrejected_nonsuperseded_claims_and_label_uncertainty():
     post = classified_post("3201", "personnel_changes")
     confirmed = affiliation(post, "confirmed")

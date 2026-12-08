@@ -318,7 +318,7 @@ EXPECTED_AFTER_QUERIES = {
     if call_id != "A"
 }
 
-EXPECTED_AFTER_QUERY_LENGTHS = {'B1': 340, 'C1': 437, 'C2': 365, 'C3': 410, 'C4': 252, 'B2': 428, 'B3': 347, 'B4': 311, 'C5': 404, 'B5': 233, 'B6': 362, 'C6': 371, 'B7': 243, 'B8': 413, 'B9': 421}
+EXPECTED_AFTER_QUERY_LENGTHS = {'B1': 344, 'C1': 441, 'C2': 369, 'C3': 416, 'C4': 254, 'B2': 434, 'B3': 353, 'B4': 325, 'C5': 408, 'B5': 241, 'B6': 370, 'C6': 375, 'B7': 247, 'B8': 419, 'B9': 423}
 
 
 @pytest.fixture(scope="module")

@@ -2058,3 +2058,37 @@ def test_size_guard_fails_with_a_safe_code():
         canonical_snapshot_json(oversized, enforce_limit=True)
 
     assert str(exc_info.value) == "trend_snapshot_too_large"
+
+
+def test_peak_sampler_finds_official_announcement_outside_recent_reservoir():
+    brand = Brand.objects.create(nickname="peakbrand")
+    official = Account.objects.create(author_id="peak-official", handle="PeakBrandHQ")
+    public = Account.objects.create(author_id="peak-public", handle="reader")
+    role, _ = Role.objects.get_or_create(key="official")
+    BrandAccount.objects.create(brand=brand, account=official, role=role)
+    start = AS_OF - timedelta(days=3)
+    announcement_time = start + timedelta(hours=1)
+    announcement = Post.objects.create(tweet_id="p-earlier", author=official, author_handle="PeakBrandHQ",
+                                       created_at=announcement_time, text="Introducing PeakBrand Vision.")
+    posts = [announcement]
+    for index in range(8):
+        posts.append(Post.objects.create(tweet_id=f"p-later-{index}", author=public,
+                                         created_at=announcement_time + timedelta(minutes=5 + index),
+                                         text=f"PeakBrand discussion example {index}."))
+    future = Post.objects.create(tweet_id="p-too-late", author=official, author_handle="PeakBrandHQ",
+                                 created_at=start, text="Introducing PeakBrand Search.")
+    PostBrand.objects.bulk_create([PostBrand(post=p, brand=brand) for p in [*posts, future]])
+    Post.objects.filter(pk__in=[p.pk for p in posts]).update(fetched_at=AS_OF)
+    Post.objects.filter(pk=future.pk).update(fetched_at=AS_OF + timedelta(minutes=1))
+    peak = {"start_at": start.isoformat(), "end_at": AS_OF.isoformat()}
+    dossier = {"brand_key": brand.pk, "outcome": "narrative_eligible", "evidence": [],
+               "source_row_provenance": {"candidate_id": "single-peak-fixture"},
+               "finance_context": {"peak_windows": [peak]}}
+    trend_candidates._attach_peak_evidence(
+        {"window_days": 30, "dossiers": [dossier]}, as_of=AS_OF,
+        policy=trend_candidates.DEFAULT_EVIDENCE_SELECTION_POLICY,
+        brand_aliases={brand.pk: ["PeakBrand"]},
+    )
+    selected = {e["evidence_id"]: e for e in dossier["evidence"]}
+    assert selected[peak["announcement_id"]]["post_id"] == announcement.pk
+    assert future.pk not in {e["post_id"] for e in selected.values()}

@@ -34,7 +34,21 @@ from core.models import (
 )
 
 RULESET = "product-crosswalk-v1"
-SOURCES = ("github", "openrouter", "arena", "opencode")
+SOURCES = ("github", "openrouter", "arena", "opencode", "gdpx")
+
+
+STATIC_EVIDENCE_URLS = {
+    "arena": "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset",
+    "gdpx": "https://gdpx.semianalysis.com/",
+}
+
+
+def _unmatch(candidate, reason):
+    """Mark a candidate unmatched and re-seal its input digest."""
+    candidate.update(decision="unmatched", reasons=[reason])
+    candidate["input_sha256"] = digest(
+        {k: v for k, v in candidate.items() if k != "input_sha256"}
+    )
 MAX_CANDIDATES = 5
 MAX_ENVELOPE_BYTES = 32768
 logger = logging.getLogger(__name__)
@@ -229,6 +243,22 @@ def _native(observation, scope, row_index=None, documents=None, evidence_pin=Non
         return None
     repo = listing
     label, publisher, repo_pin = identifier, None, None
+    gdpx = {}
+    if source == "gdpx":
+        # KTD14: the display name is the label; the slug never matches a name.
+        if not (
+            listing.get("id") == identifier
+            and isinstance(listing.get("name"), str)
+            and listing["name"].strip()
+        ):
+            return None
+        label = listing["name"]
+        gdpx = {
+            "publisher_hint": listing.get("lab"),
+            "review_only_variant": bool(listing.get("specialist"))
+            or "abliterated" in identifier.casefold()
+            or "abliterated" in label.casefold(),
+        }
     if source == "github":
         owner = repo.get("owner", {})
         if not (
@@ -260,6 +290,7 @@ def _native(observation, scope, row_index=None, documents=None, evidence_pin=Non
         "publisher_account_key": str(publisher.pk) if publisher else None,
         "repo": repo_pin,
         "publication_row_index": row_index,
+        **gdpx,
     }
 
 
@@ -633,6 +664,11 @@ def preview_pending_target(*, target_id, product_key):
 
 def _native_inventory(sources, cutoff):
     records, partial = {}, []
+    # One GDPx daily run's selected publication archive is shared by every
+    # model observation in that run (up to MAX_MODELS). Cache it here, keyed
+    # by payload_archive_id, so observation_object_documents reads, parses
+    # and checksum-verifies it once per run instead of once per observation.
+    archive_cache = {}
     for source in sources:
         base = (
             CollectionObservation.objects.filter(
@@ -641,7 +677,7 @@ def _native_inventory(sources, cutoff):
                 observed_at__lte=cutoff,
                 run__status__in=["success", "partial"],
             )
-            .select_related("run__job", "legacy_archive")
+            .select_related("run__job", "legacy_archive", "run__payload_archive")
             .only(
                 "id",
                 "run_id",
@@ -650,10 +686,17 @@ def _native_inventory(sources, cutoff):
                 "observed_at",
                 "observation_key",
                 "observation_kind",
+                "category_key",
+                "config_key",
                 "legacy_archive_id",
                 "legacy_archive__body",
                 "legacy_archive__content_sha256",
                 "run__job__source_id",
+                "run__job__purpose",
+                "run__payload_sha256",
+                "run__payload_archive_id",
+                "run__payload_archive__body",
+                "run__payload_archive__content_sha256",
             )
         )
         if source == "github":
@@ -682,6 +725,15 @@ def _native_inventory(sources, cutoff):
                     ),
                 ),
             ]
+        elif source == "gdpx":
+            # Published cells only; endpoint checks and publication markers
+            # carry no model labels.
+            scopes = [
+                (
+                    "model_id",
+                    base.filter(source_subject_kind="model", observation_kind__isnull=True),
+                )
+            ]
         else:
             scopes = [
                 (
@@ -696,7 +748,7 @@ def _native_inventory(sources, cutoff):
                 .distinct("source_identifier")
             )
             for observation in _pages(latest[:10001]):
-                documents = observation_object_documents(observation)
+                documents = observation_object_documents(observation, archive_cache=archive_cache)
                 if len(json.dumps(documents, sort_keys=True, separators=(",", ":")).encode()) > MAX_ENVELOPE_BYTES:
                     partial.append(
                         {"source": source, "scope": scope, "reason": "oversized_evidence"}
@@ -728,7 +780,7 @@ def _native_inventory(sources, cutoff):
                         {"source": source, "reason": "embedded_publication_cap"}
                     )
                     break
-                documents = observation_object_documents(observation)
+                documents = observation_object_documents(observation, archive_cache=archive_cache)
                 if len(json.dumps(documents, sort_keys=True, separators=(",", ":")).encode()) > MAX_ENVELOPE_BYTES:
                     partial.append(
                         {"source": source, "reason": "oversized_embedded_publication"}
@@ -835,21 +887,26 @@ def _candidate(product, native, *, origin_target_id=None):
     }
     if origin_target_id is not None:
         row["origin_target_id"] = origin_target_id
-    row["evidence_url"] = (
-        f"https://github.com/{native['observed_label']}"
-        if native["source"] == "github"
-        else f"https://openrouter.ai/{native['identifier']}"
-        if native["source"] == "openrouter"
-        else "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset"
-        if native["source"] == "arena"
-        else "https://opencode.ai/data"
-    )
+    if native["source"] == "github":
+        row["evidence_url"] = f"https://github.com/{native['observed_label']}"
+    elif native["source"] == "openrouter":
+        row["evidence_url"] = f"https://openrouter.ai/{native['identifier']}"
+    else:
+        row["evidence_url"] = STATIC_EVIDENCE_URLS.get(
+            native["source"], "https://opencode.ai/data"
+        )
     from core.collection_identity import qualified_catalog_ownership
 
     if publisher is None or not qualified_catalog_ownership(publisher, product=product):
         row["decision"], row["reasons"] = (
             "unmatched",
             ["publisher_ownership_unqualified"],
+        )
+    if native.get("review_only_variant"):
+        # R13: specialist and abliterated rows never link to a base product.
+        row["decision"], row["reasons"] = (
+            "unmatched",
+            ["specialist_or_abliterated_variant"],
         )
     # A structured explicit provider cross-reference is stronger than spelling.
     refs = (
@@ -939,10 +996,7 @@ def preview_matches(*, brand_ids, sources=SOURCES, cutoff=None):
                     {"product_key": str(product.product_key), "reason": "candidate_cap"}
                 )
                 for candidate in candidates[:MAX_CANDIDATES]:
-                    candidate.update(decision="unmatched", reasons=["candidate_cap"])
-                    candidate["input_sha256"] = digest(
-                        {k: v for k, v in candidate.items() if k != "input_sha256"}
-                    )
+                    _unmatch(candidate, "candidate_cap")
             output.append(
                 {
                     "product_key": str(product.product_key),
@@ -979,12 +1033,13 @@ def preview_matches(*, brand_ids, sources=SOURCES, cutoff=None):
                     candidate["identifier"],
                 )
                 if len(claims[key]) > 1:
-                    candidate.update(
-                        decision="unmatched", reasons=["competing_product_identity"]
-                    )
-                    candidate["input_sha256"] = digest(
-                        {k: v for k, v in candidate.items() if k != "input_sha256"}
-                    )
+                    _unmatch(candidate, "competing_product_identity")
+            # GDPx publishes one id per model, so two ids sharing a product
+            # name are ambiguous rather than spellings of one identity.
+            gdpx = [c for c in product["candidates"] if c["source"] == "gdpx"]
+            if len(gdpx) > 1:
+                for candidate in gdpx:
+                    _unmatch(candidate, "competing_source_identity")
 
     def sort_key(row):
         confidence = max(

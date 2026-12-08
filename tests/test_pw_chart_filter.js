@@ -144,9 +144,9 @@ function payloadV3(windowDays, brands) {
     selection: {
       mode: 'explicit',
       requested_count: brands.length,
-      returned_count: Math.min(2, brands.length),
-      truncated: brands.length > 2,
-      summary: brands.length > 2 ? '2 of ' + brands.length + ' selected' : '',
+      returned_count: brands.length,
+      truncated: false,
+      summary: '',
     },
     body: brands[0] + ' conversation focused on hands-on use.',
     body_prefix: '',
@@ -270,7 +270,23 @@ function makeNode() {
     rel: '',
     parentNode: null,
     get firstChild() { return this.children[0] || null; },
+    getBoundingClientRect() { return { top: 0, bottom: 0 }; },
+    get dataset() { return { pwBrandKey: attrs['data-pw-brand-key'] }; },
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+    replaceChildren(...children) {
+      this.children = [];
+      children.flatMap((child) => child.isFragment ? child.children : [child])
+        .forEach((child) => this.appendChild(child));
+    },
+    querySelectorAll(selector) {
+      const [, attr, expected] = /^\[([^=\]]+)(?:="([^"]+)")?\]$/.exec(selector);
+      return this.children.flatMap((child) => [
+        ...(child.getAttribute(attr) !== null && (expected === undefined || child.getAttribute(attr) === expected) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    removeAttribute(name) { delete attrs[name]; },
     removeChild(child) { this.children = this.children.filter((item) => item !== child); },
     insertBefore(child) { return this.appendChild(child); },
     getAttribute(name) {
@@ -433,6 +449,7 @@ function makeSandbox(options = {}) {
       if (selector === '[data-pw-headline-status]') return options.noRoot || options.legacy ? null : headline.status;
       return null;
     },
+    createDocumentFragment() { return { ...makeNode(), isFragment: true }; },
     createElement(tagName) {
       const node = makeNode();
       node.tagName = String(tagName || 'span').toUpperCase();
@@ -975,6 +992,15 @@ function flush() { return new Promise((resolve) => setTimeout(resolve, 10)); }
     'replacement headlines use the collapsed zh-CN disclosure label');
   assert(cards.headline.bodyParent.hidden,
     'DTO v3 hides the legacy shared-headline body');
+
+  const brands = Array.from({length: 21}, (_, index) => 'brand-' + index);
+  const allCards = makeSandbox();
+  allCards.fetchQueue.push(response(payloadV3(7, brands)));
+  allCards.document.dispatchEvent(new allCards.sandbox.CustomEvent('pw:filter-change', { detail: {} }));
+  await flush();
+  assert(allCards.headline.items.children.length === 21 &&
+    allCards.headline.items.children[20].dataset.pwBrandKey === 'brand-20',
+    'DTO v3 accepts and renders the full 21-brand roster');
 
   console.log('--- latest response wins atomically ---');
   const race = makeSandbox();

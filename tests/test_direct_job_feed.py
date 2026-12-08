@@ -37,7 +37,6 @@ def _job(*, brand: Brand, title: str, seen_at=None) -> JobListing:
         application_route_kind="direct_url",
         title=title,
         description_text="Build frontier models",
-        locations=["Hangzhou"],
         first_seen_at=seen_at,
         last_seen_at=seen_at,
         posted_at=seen_at,
@@ -107,7 +106,7 @@ def test_direct_job_legacy_brand_table_is_source_aware():
 def test_home_chart_counts_direct_jobs_with_the_same_filter_contract():
     now = timezone.now()
     brand = Brand.objects.create(nickname="qwen", display_name="Qwen")
-    _job(brand=brand, title="Chart role", seen_at=now - timedelta(minutes=2))
+    _job(brand=brand, title="Chart role", seen_at=now - timedelta(minutes=7))
     projection = [
         {
             "nickname": "qwen",

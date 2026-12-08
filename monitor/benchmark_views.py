@@ -1,15 +1,20 @@
 """Opt-in, read-only aggregate comparisons; never fetch providers on a request."""
 
 from django.conf import settings
-from django.http import Http404, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, render
-from django.utils.translation import gettext
+from django.utils.translation import gettext, gettext_lazy
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
 
 from core.benchmark_attribution import UseNotPermitted, enforce_use
 from core.benchmark_metric_series import build_comparison
 from core.models import MetricCollectionContract
+
+# This preset's Arena history read exhausted web workers. There is no published
+# result for the web views to serve while the on-request build is suspended.
+_UNAVAILABLE_PRESET = "deepseek-response"
+_UNAVAILABLE_MESSAGE = gettext_lazy("Historical charts are not available yet.")
 
 
 def pulse_labels():
@@ -79,6 +84,10 @@ def _authorize(request, contract, result, use):
 @never_cache
 def pulse(request, contract_id, preset):
     contract = _contract(contract_id, preset)
+    if preset == _UNAVAILABLE_PRESET:
+        return HttpResponse(
+            _UNAVAILABLE_MESSAGE, content_type="text/plain; charset=utf-8", status=503
+        )
     comparisons = contract.methodology["comparisons"]
     try:
         result = build_comparison(
@@ -120,6 +129,8 @@ def pulse(request, contract_id, preset):
 @never_cache
 def series(request, contract_id, preset):
     contract = _contract(contract_id, preset)
+    if preset == _UNAVAILABLE_PRESET:
+        return JsonResponse({"error": _UNAVAILABLE_MESSAGE}, status=503)
     try:
         result = build_comparison(
             contract, preset, request.GET.get("start"), request.GET.get("end")

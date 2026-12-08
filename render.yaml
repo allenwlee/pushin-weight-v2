@@ -12,6 +12,15 @@ services:
     maxmemoryPolicy: noeviction
     persistenceMode: journal-snapshot
 
+  # Derived public results use their own store, independent of queue health.
+  - type: keyvalue
+    name: pushinweight-prepared-readers
+    region: oregon
+    plan: starter
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+    persistenceMode: journal-snapshot
+
   # --------------------------------------------------------------------------
   # Django web service
   # --------------------------------------------------------------------------
@@ -26,6 +35,11 @@ services:
       # Keep serving assets and health checks while a request waits on PostgreSQL.
       - key: WEB_CONCURRENCY
         value: "2"
+      - key: PREPARED_READER_CACHE_URL
+        fromService:
+          type: keyvalue
+          name: pushinweight-prepared-readers
+          property: connectionString
       - key: PULSE_CONTROL_R2_BUCKET
         value: pushinweight-media-production
       - key: X_MONITOR_CLASSIFIER_PIPELINE
@@ -62,6 +76,8 @@ services:
           type: keyvalue
           name: pushinweight-headlines-broker
           property: connectionString
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
       - key: X_MONITOR_HEADLINE_SERVING_ENABLED
         value: "True"
       - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
@@ -69,9 +85,9 @@ services:
       - key: X_MONITOR_HEADLINE_PUBLICATION_SOURCE
         value: prefer_per_brand
       - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: v24-integrated-ja-demand-20260911
+        value: finance-trend-summary-v1
       - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
-        value: "True"
+        value: "False"
       - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
         value: "True"
       - key: X_MONITOR_SYNTHESIS_CONTROL_REVISION
@@ -129,7 +145,7 @@ services:
   - type: worker
     name: pushinweight-headlines
     runtime: python
-    plan: starter
+    plan: standard
     buildCommand: ./build.sh
     startCommand: >-
       celery -A project worker -l INFO -Q trend-narratives --concurrency=1
@@ -176,14 +192,16 @@ services:
         sync: false
       - key: PUSHINWEIGHT_X_LIST_ENCRYPTION_KEY
         sync: false
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
       - key: X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED
         value: "True"
       - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
         value: owner_override
       - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: v24-integrated-ja-demand-20260911
+        value: finance-trend-summary-v1
       - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
-        value: "True"
+        value: "False"
       - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
         value: "True"
 
@@ -626,16 +644,9 @@ services:
           type: keyvalue
           name: pushinweight-headlines-broker
           property: connectionString
+      # Older deployed builds must also leave harvest-triggered headlines disabled.
       - key: X_MONITOR_HEADLINE_ENQUEUE_ENABLED
-        value: "True"
-      - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
-        value: owner_override
-      - key: X_MONITOR_HEADLINE_CONTROL_REVISION
-        value: v24-integrated-ja-demand-20260911
-      - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
-        value: "True"
-      - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
-        value: "True"
+        value: "False"
       - key: X_MONITOR_LITERAL_TRANSLATION_V2_ENABLED
         value: "True"
       # Legacy jobs/personnel packs stay off. Rare-type extra search is on
@@ -687,6 +698,49 @@ services:
       # TWITTERAPI_IO_SCHEDULED_API_KEY and TWITTERAPI_IO_ON_DEMAND_API_KEY.
       - fromGroup: pushinweight-secrets
 
+  # Run one hourly summary slot directly through publication after the top-of-hour harvest.
+  - type: cron
+    name: pushinweight-finance-trend-summary
+    runtime: python
+    region: oregon
+    plan: starter
+    schedule: "10 * * * *"
+    buildCommand: ./build.sh
+    startCommand: python manage.py run_finance_trend_summary
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: DEBUG
+        value: "False"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: X_MONITOR_DEPLOYMENT_ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pushinweight-db-shadow
+          property: connectionString
+      - key: PW_SERVING_DATABASE_ROLE
+        value: pushinweight_web_serving
+      - key: DEEPINFRA_API_KEY
+        sync: false
+      - key: ORIGINAL_CONTENT_STORAGE
+        value: shared
+      - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
+        value: "True"
+      - key: X_MONITOR_HEADLINE_ENQUEUE_ENABLED
+        value: "True"
+      - key: X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED
+        value: "True"
+      - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
+        value: owner_override
+      - key: X_MONITOR_HEADLINE_CONTROL_REVISION
+        value: finance-trend-summary-v1
+      - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
+        value: "True"
+
   # Provider-free derived counts; normal daily publication at 00:07 UTC.
   - type: cron
     name: pushinweight-home-counts
@@ -697,6 +751,11 @@ services:
     buildCommand: ./build.sh
     startCommand: python manage.py refresh_home_counts
     envVars:
+      - key: PREPARED_READER_CACHE_URL
+        fromService:
+          type: keyvalue
+          name: pushinweight-prepared-readers
+          property: connectionString
       - key: PYTHON_VERSION
         value: 3.12.0
       - key: DEBUG

@@ -16,6 +16,7 @@ from core.models import (
     TrendNarrativeSubject,
     TrendNarrativeVisibleRun,
 )
+from monitor.trend_narrative_constants import HOURLY_WORKFLOW
 from monitor.trend_narrative_lifecycle import (
     activate_trend_narrative_run,
     mark_transport_completed,
@@ -64,10 +65,12 @@ def _per_brand_run(
     cycle: str = "u5-run",
     facts_as_of: datetime = NOW,
     internal_order: list[str] | None = None,
+    workflow_key: str | None = None,
 ) -> TrendNarrativeRun:
     keys = [brand.nickname for brand in brands]
     return TrendNarrativeRun.objects.create(
         source_cycle_id=cycle,
+        workflow_key=workflow_key,
         window_days=1,
         facts_as_of=facts_as_of,
         packet_schema_version=3,
@@ -728,6 +731,12 @@ def test_ten_window_requests_are_database_only_and_apply_only_brand_selection(
     monkeypatch,
 ):
     _publish()
+    brands = tuple(_brand(f"filter-{index}").nickname for index in range(10))
+    monkeypatch.setattr("monitor.views._tracked_home_brand_nicknames", lambda: brands)
+    monkeypatch.setattr(
+        "monitor.trend_narrative_demand.record_trend_narrative_demand",
+        lambda *_args, **_kwargs: pytest.fail("web request wrote narrative demand"),
+    )
     monkeypatch.setattr(
         "monitor.trend_narrative_projection._load_config",
         lambda: _config(),
@@ -1187,7 +1196,7 @@ def test_u5_chart_endpoint_threads_brand_filter_to_dto_v3(client, monkeypatch):
     deepseek = _brand("deepseek", "DeepSeek")
     minimax = _brand("minimax", "MiniMax")
     run = _per_brand_run(
-        [deepseek, minimax], internal_order=["deepseek", "minimax"]
+        [deepseek, minimax], internal_order=["deepseek", "minimax"], workflow_key=HOURLY_WORKFLOW
     )
     _per_brand_outcome(run, deepseek)
     minimax_row = _per_brand_outcome(run, minimax)
@@ -1221,3 +1230,418 @@ def test_u5_chart_endpoint_threads_brand_filter_to_dto_v3(client, monkeypatch):
         f"brand-trend:{minimax_row.pk}"
     ]
     assert narrative["items"][0]["brand"]["key"] == "minimax"
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+def test_hourly_each_refresh_reads_the_same_saved_summary_as_home(client, monkeypatch):
+    deepseek = _brand("deepseek", "DeepSeek")
+    minimax = _brand("minimax", "MiniMax")
+    run = _per_brand_run([deepseek, minimax], workflow_key=HOURLY_WORKFLOW)
+    _per_brand_outcome(run, deepseek)
+    mini = _per_brand_outcome(run, minimax, headline_en="MiniMax reaches a measured peak.")
+    assert activate_trend_narrative_run(run.pk, now=NOW + timedelta(seconds=1))
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+    monkeypatch.setattr(
+        "monitor.trend_narrative_demand.record_visible_trend_narrative_demand",
+        lambda *_args, **_kwargs: pytest.fail("Each refresh wrote narrative demand"),
+    )
+    response = client.get("/api/v2/dashboard/each/headline/", {
+        "brand": "minimax", "window": 1, "locale": "en",
+    })
+    assert response.status_code == 200
+    assert mini.headline_en in response.json()["html"]
+    home = client.get("/chart/", {
+        "filters": json.dumps({"brands": ["minimax"]}), "window": 1, "locale": "en",
+    })
+    assert home.status_code == 200
+    assert home.json()["trend_narrative"]["items"][0]["headline"] == mini.headline_en
+    assert home.json()["trend_narrative"]["facts_as_of"] == NOW.isoformat()
+    assert 'data-pw-brand-key="deepseek"' not in response.json()["html"]
+
+    yearly = client.get("/api/v2/dashboard/each/headline/", {
+        "brand": "minimax", "window": 365, "locale": "en",
+    })
+    assert yearly.status_code == 200
+    assert mini.headline_en not in yearly.json()["html"]
+    assert 'data-pw-brand-key="minimax"' in yearly.json()["html"]
+    assert "trend summary is unavailable" in yearly.json()["html"]
+
+
+def test_relative_launch_time_refreshes_with_now_and_uses_pacific_dst():
+    from monitor.trend_narrative_projection import _relative_day_headline
+
+    for date, zone in (("2026-12-03", "PST"), ("2026-07-03", "PDT")):
+        offset = "-08:00" if zone == "PST" else "-07:00"
+        day = datetime.fromisoformat(f"{date}T07:15:00{offset}")
+        start, end = day - timedelta(hours=1), day + timedelta(hours=2)
+        peak_period = f"{day:%b %-d} 6:15 AM {zone}–9:15 AM {zone}"
+        headline = (
+            f"MiniMax posts peaked {peak_period}. "
+            f"On {day:%b %-d} at 7:15 AM {zone}, @MiniMax_AI introduced a model."
+        )
+        dossier = {
+            "brand_key": "minimax",
+            "finance_context": {"focus_window": {
+                "start_at": start.isoformat(), "end_at": end.isoformat(),
+                "fact_ids": [], "announcement_id": "e:launch",
+            }},
+            "evidence": [{
+                "evidence_id": "e:launch", "created_at": day.isoformat(),
+                "handle_snapshot": "MiniMax_AI",
+            }],
+        }
+        first = _relative_day_headline(headline, dossier, day + timedelta(hours=17))
+        later = _relative_day_headline(headline, dossier, day + timedelta(hours=19))
+        assert f"about 15 hours ago ({peak_period})" in first
+        assert f"About 17 hours ago (7:15 AM {zone})" in first
+        assert f"About 19 hours ago (7:15 AM {zone})" in later
+        assert "@MiniMax_AI introduced a model." in later
+        assert _relative_day_headline(headline, {}, day) == headline
+
+
+def test_hourly_cards_expire_after_two_hours_even_for_a_30_day_chart():
+    from types import SimpleNamespace
+
+    from monitor.trend_narrative_projection import _per_brand_item
+
+    outcome = SimpleNamespace(
+        pk=1, brand_id=None, status=BrandTrendNarrative.Status.APPROVED,
+        run_id=1, verified_at=NOW + timedelta(minutes=10), attempted_at=NOW,
+        headline_en="Posts reached a peak.", secondary_en="Posts discussed a release.",
+        provenance={}, error_code="", localized_texts=SimpleNamespace(all=lambda: []),
+        _prefetched_objects_cache={"localized_subject_labels": []},
+    )
+    def state(after):
+        return _per_brand_item(
+            outcome, fallback_brand=None, brand_key="test", window_days=30,
+            is_zh=False, now=NOW + after, config=_config(), hourly_facts_as_of=NOW,
+        )["state"]
+
+    assert state(timedelta(hours=1, minutes=59)) == "available"
+    assert state(timedelta(hours=2)) == "stale"
+
+
+def _record_collection_coverage(row, *, missing, expected=100_000_000, observed_count=None, omit_secondary=False):
+    row.provenance = {
+        **row.provenance,
+        "collection_coverage": {
+            "missing_microseconds": missing,
+            "expected_microseconds": expected,
+            "omit_secondary": omit_secondary,
+        },
+    }
+    if observed_count is not None:
+        row.provenance["observed_count"] = observed_count
+    row.save(update_fields=["provenance"])
+
+
+@pytest.mark.parametrize(
+    ("missing", "locale", "expected"),
+    [
+        (0, "en", ""),
+        (1, "en", "Less than 0.1% of expected collection time is missing."),
+        (4_000_000, "zh_hans", "有4%的预期采集时间缺少数据。"),
+        (4_000_000, "ja", "予定収集時間の4%でデータが欠けています。"),
+        (50_000_000, "en", "50% of expected collection time is missing."),
+    ],
+)
+def test_partial_collection_disclosure_depends_on_saved_coverage(missing, locale, expected):
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand)
+    _record_collection_coverage(row, missing=missing)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale=locale, now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert card.get("coverage_note", "") == expected
+    assert card["state"] == "available"
+
+
+def test_mostly_missing_coverage_overrides_previously_saved_copy():
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand)
+    _record_collection_coverage(row, missing=50_000_001)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale="en", now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert card["state"] == "data_quality_unavailable"
+    assert card["headline"] == "More than 50% of expected data is missing"
+    assert not card.get("coverage_note") and card["secondary"] == "" and card["sources"] == []
+
+
+def test_count_only_partial_recap_uses_observed_interval_in_pacific_time():
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    row = _per_brand_outcome(run, brand, status=BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE)
+    _record_collection_coverage(row, missing=40_000_000, observed_count={
+        "post_count": 0, "start_at": (NOW - timedelta(hours=1)).isoformat(), "end_at": NOW.isoformat(),
+    })
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+
+    card = project_trend_narrative(1, locale="en", now=NOW, hourly_roster=[brand.pk], config=_config())["items"][0]
+
+    assert "0 posts" in card["headline"]
+    assert "4:00 AM PDT" in card["headline"] and "5:00 AM PDT" in card["headline"]
+    assert card["coverage_note"] == "40% of expected collection time is missing."
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+def test_chart_refresh_supports_tabs_running_the_previous_summary_renderer(client, monkeypatch):
+    brand = _brand("minimax", "MiniMax")
+    run = _per_brand_run([brand], workflow_key=HOURLY_WORKFLOW)
+    _record_collection_coverage(_per_brand_outcome(run, brand), missing=55_000_000)
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+
+    def item_for(**params):
+        response = client.get("/chart.html", {"window": 1, "locale": "en", **params})
+        assert response.status_code == 200
+        encoded = response.content.decode().split("data-home='", 1)[1].split("'", 1)[0]
+        return json.loads(unescape(encoded))["trend_narrative"]["items"][0]
+
+    legacy = item_for()
+    current = item_for(summary_coverage="1")
+    assert legacy["headline"] == current["headline"] == "More than 50% of expected data is missing"
+    assert legacy["state"] == current["state"] == "data_quality_unavailable"
+    assert legacy["secondary"].strip()
+    assert current["secondary"] == ""
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("locale", "headline", "disclosure", "blanket"),
+    [
+        ("en", "MiniMax changed this week.", "10% of expected collection time is missing.",
+         "More than 50% of expected data is missing"),
+        ("zh_hans", "MiniMax本周出现变化。", "有10%的预期采集时间缺少数据。", "超过50%的预期数据缺失"),
+        ("ja", "MiniMaxの話題が変化しました。", "予定収集時間の10%でデータが欠けています。",
+         "収集予定データの50%超が欠けています"),
+    ],
+)
+def test_collection_coverage_disclosure_follows_window_on_home_and_each(
+    request, settings, monkeypatch, locale, headline, disclosure, blanket,
+):
+    from playwright.sync_api import expect, sync_playwright
+
+    settings.SECURE_SSL_REDIRECT = False
+    live_server = request.getfixturevalue("live_server")
+
+    mini = _brand("minimax", "MiniMax")
+    deep = _brand("deepseek", "DeepSeek")
+    partial = _per_brand_run([mini, deep], workflow_key=HOURLY_WORKFLOW)
+    _record_collection_coverage(_per_brand_outcome(partial, mini), missing=10_000_000, omit_secondary=True)
+    _record_collection_coverage(_per_brand_outcome(partial, deep), missing=55_000_000)
+    assert activate_trend_narrative_run(partial.pk, now=NOW)
+    mostly_missing = _per_brand_run([mini, deep], cycle="mostly-missing", workflow_key=HOURLY_WORKFLOW)
+    mostly_missing.window_days = 7
+    mostly_missing.save(update_fields=["window_days"])
+    for brand in (mini, deep):
+        _record_collection_coverage(_per_brand_outcome(mostly_missing, brand), missing=55_000_000)
+    assert activate_trend_narrative_run(mostly_missing.pk, now=NOW)
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            cases = (
+                (f"/?locale={locale}&window=1", '[data-pw-window-btn="7"]', "minimax", "7"),
+                (f"/dashboard/each?brand=minimax&locale={locale}&window=1", '[data-pw-pulse-entry="deepseek"]', "deepseek", "1"),
+            )
+            for path, control, selected, window in cases:
+                assert page.goto(live_server.url + path, wait_until="domcontentloaded").ok
+                mini_card = page.locator('[data-pw-headline-item][data-pw-brand-key="minimax"]')
+                expect(mini_card.locator("[data-pw-headline-item-title]")).to_have_text(headline)
+                note = mini_card.locator("[data-pw-headline-coverage]")
+                expect(note).to_be_visible()
+                expect(note).to_have_text(disclosure)
+                expect(mini_card.locator("[data-pw-headline-detail]")).to_have_count(0)
+                page.locator(control).click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", window)
+                card = page.locator(f'[data-pw-headline-item][data-pw-brand-key="{selected}"]')
+                expect(card.locator("[data-pw-headline-item-title]")).to_have_text(blanket)
+                expect(card.locator("[data-pw-headline-coverage]")).to_have_count(0)
+                expect(card.locator("[data-pw-headline-detail]")).to_have_count(0)
+                back = '[data-pw-window-btn="1"]' if window == "7" else '[data-pw-pulse-entry="minimax"]'
+                page.locator(back).click()
+                expect(mini_card.locator("[data-pw-headline-item-title]")).to_have_text(headline)
+                expect(note).to_be_visible()
+                expect(note).to_have_text(disclosure)
+        finally:
+            browser.close()
+
+
+def test_stale_recap_discloses_its_own_coverage_and_current_coverage_separately():
+    from types import SimpleNamespace
+
+    from monitor.trend_narrative_projection import _per_brand_item
+
+    saved = SimpleNamespace(
+        pk=1, brand_id=None, status=BrandTrendNarrative.Status.APPROVED, run_id=1,
+        verified_at=NOW - timedelta(hours=1), attempted_at=NOW - timedelta(hours=1),
+        headline_en="An earlier, dated recap.", secondary_en="Older detail.", error_code="",
+        provenance={"collection_coverage": {"missing_microseconds": 45, "expected_microseconds": 100}},
+        localized_texts=SimpleNamespace(all=lambda: []),
+        _prefetched_objects_cache={"localized_subject_labels": []},
+    )
+    latest = SimpleNamespace(
+        pk=2, brand_id=None, status=BrandTrendNarrative.Status.HELD, last_good=saved, attempted_at=NOW,
+        error_code="critic_hold",
+        provenance={"collection_coverage": {"missing_microseconds": 10, "expected_microseconds": 100}},
+    )
+    card = _per_brand_item(latest, fallback_brand=None, brand_key="test", window_days=30,
+                           is_zh=False, now=NOW, config=_config(), hourly_facts_as_of=NOW)
+    assert card["headline"] == saved.headline_en
+    assert card["coverage_note"] == ("Saved recap: 45% of expected collection time is missing. "
+                                     "Current window: 10% of expected collection time is missing.")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("locale", "unpublished_secondary", "held_secondary"),
+    [
+        (
+            "en",
+            "No scheduled summary has been published for this window yet.",
+            "The latest review attempt did not produce a publishable narrative.",
+        ),
+        (
+            "zh_cn",
+            "该时段尚未发布定时趋势摘要。",
+            "最近一次审核未生成可发布的趋势摘要。",
+        ),
+        (
+            "ja",
+            "この期間の定期トレンド分析はまだ公開されていません。",
+            "最新の確認では公開可能な分析を生成できませんでした。",
+        ),
+    ],
+)
+def test_unpublished_first_run_distinguished_from_reviewed_hold_across_locales(
+    client, monkeypatch, locale, unpublished_secondary, held_secondary
+):
+    from monitor import trend_narrative_projection as proj
+    from monitor import views
+
+    brand = _brand("llama", "Meta")
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr(proj, "_load_config", lambda: _config())
+    views._HOME_CHART_CACHE.clear()
+
+    # 1. No visible run published yet -> unpublished pending copy on both chart API and rendered dashboard card.
+    res_unpub = client.get("/chart/", {"filters": json.dumps({"brands": ["llama"]}), "window": 1, "locale": locale})
+    assert res_unpub.status_code == 200
+    card_unpub = res_unpub.json()["trend_narrative"]["items"][0]
+    assert card_unpub["state"] == "unavailable"
+    assert card_unpub["attempted_at"] is None
+    assert card_unpub["secondary"] == unpublished_secondary
+    dash_unpub = client.get("/api/v2/dashboard/each/headline/", {"brand": "llama", "window": 1, "locale": locale})
+    assert dash_unpub.status_code == 200
+    assert unpublished_secondary in dash_unpub.json()["html"]
+    assert held_secondary not in dash_unpub.json()["html"]
+
+    # 2. A published run actually evaluated Meta and held/rejected it -> reviewed-hold copy.
+    run = _per_brand_run(
+        [brand],
+        cycle="hourly-finance:1796641200",
+        workflow_key=HOURLY_WORKFLOW,
+    )
+    _per_brand_outcome(
+        run,
+        brand,
+        status=BrandTrendNarrative.Status.HELD,
+        error_code="output_contract_invalid",
+    )
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    views._HOME_CHART_CACHE.clear()
+
+    res_held = client.get("/chart/", {"filters": json.dumps({"brands": ["llama"]}), "window": 1, "locale": locale})
+    assert res_held.status_code == 200
+    card_held = res_held.json()["trend_narrative"]["items"][0]
+    assert card_held["state"] == "unavailable"
+    assert card_held["attempted_at"] is not None
+    assert card_held["secondary"] == held_secondary
+    dash_held = client.get("/api/v2/dashboard/each/headline/", {"brand": "llama", "window": 1, "locale": locale})
+    assert dash_held.status_code == 200
+    assert held_secondary in dash_held.json()["html"]
+    assert unpublished_secondary not in dash_held.json()["html"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unpublished_vs_reviewed_hold_copy_renders_in_browser_on_home_and_each(
+    request, settings, monkeypatch
+):
+    from playwright.sync_api import expect, sync_playwright
+
+    from monitor import views
+
+    settings.SECURE_SSL_REDIRECT = False
+    live_server = request.getfixturevalue("live_server")
+    brand = _brand("llama", "Meta")
+    run = _per_brand_run([brand], cycle="hourly-finance:1796641200", workflow_key=HOURLY_WORKFLOW)
+    _per_brand_outcome(
+        run,
+        brand,
+        status=BrandTrendNarrative.Status.HELD,
+        error_code="output_contract_invalid",
+    )
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+    views._HOME_CHART_CACHE.clear()
+
+    cases = (
+        (
+            "en",
+            "The latest review attempt did not produce a publishable narrative.",
+            "No scheduled summary has been published for this window yet.",
+        ),
+        (
+            "zh_hans",
+            "最近一次审核未生成可发布的趋势摘要。",
+            "该时段尚未发布定时趋势摘要。",
+        ),
+        (
+            "ja",
+            "最新の確認では公開可能な分析を生成できませんでした。",
+            "この期間の定期トレンド分析はまだ公開されていません。",
+        ),
+    )
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            for locale, held_copy, unpub_copy in cases:
+                assert page.goto(
+                    f"{live_server.url}/?locale={locale}&window=1",
+                    wait_until="domcontentloaded",
+                ).ok
+                card = page.locator('[data-pw-headline-item][data-pw-brand-key="llama"]')
+                secondary = card.locator("[data-pw-headline-item-secondary]")
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(held_copy)
+                page.locator('[data-pw-window-btn="7"]').click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", "7")
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(unpub_copy)
+
+                assert page.goto(
+                    f"{live_server.url}/dashboard/each?brand=llama&locale={locale}&window=1",
+                    wait_until="domcontentloaded",
+                ).ok
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(held_copy)
+                assert page.goto(
+                    f"{live_server.url}/dashboard/each?brand=llama&locale={locale}&window=7",
+                    wait_until="domcontentloaded",
+                ).ok
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(unpub_copy)
+        finally:
+            browser.close()

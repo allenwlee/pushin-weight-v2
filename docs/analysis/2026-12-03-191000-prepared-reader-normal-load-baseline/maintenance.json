@@ -1,0 +1,6 @@
+{
+  "exit_code": 0,
+  "duration_ms": 805.690917186439,
+  "stdout": "{\"cutoff\": \"2026-12-03T00:00:00+00:00\", \"generation\": 234, \"materializations\": {\"each.brand_post_facts.v1\": {\"cutoff\": \"2026-12-02T00:00:00+00:00\", \"generation\": 607, \"status\": \"refreshed\"}, \"home.brand_time_counts.v1\": {\"cutoff\": \"2026-12-03T00:00:00+00:00\", \"generation\": 234, \"status\": \"refreshed\"}, \"home.post_classification_facts.v3\": {\"cutoff\": \"2026-12-03T09:45:00+00:00\", \"dirty_ids\": 208, \"reason\": \"bounded_dirty\", \"status\": \"skipped\"}}, \"status\": \"refreshed\"}\n",
+  "stderr": ""
+}

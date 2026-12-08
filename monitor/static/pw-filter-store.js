@@ -260,6 +260,24 @@
   var stored = readStoredPreferences();
   var state = storageEnabled ? clone(serverState) : hydrateFromControlPanel(clone(serverState));
   var urlFilterKeys = explicitFilterKeys();
+  var hasExplicitLegacyMode = urlFilterKeys.indexOf('unsanctioned') !== -1;
+  var hasExplicitBrandSelection = urlFilterKeys.indexOf('brands') !== -1;
+
+  function readRequestFilters(filters) {
+    if (!body || body.getAttribute('data-pw-default-home-policy') !== 'true' || hasExplicitLegacyMode ||
+        Number(filters.window) !== 1 || filters.unsanctioned !== 'any' ||
+        filters.untracked_brand_promotions !== 'off' ||
+        !Array.isArray(serverState.brands) || !Array.isArray(filters.brands) ||
+        serverState.brands.length !== filters.brands.length ||
+        !serverState.brands.every(function (brand) { return filters.brands.indexOf(brand) !== -1; }) ||
+        MULTI_VALUE_KEYS.some(function (key) { return key !== 'brands' && filters[key] !== '__all__'; })) {
+      return filters;
+    }
+    var request = clone(filters);
+    delete request.unsanctioned;
+    return request;
+  }
+
   urlFilterKeys.forEach(function (key) { state[key] = clone(serverState[key]); });
   var pulseBrands = [];
   var lenses = normalizeLenses(stored && stored.lens);
@@ -372,19 +390,27 @@
   }
 
   function setFilter(key, value) {
+    if (key === 'unsanctioned') hasExplicitLegacyMode = true;
     if (key === 'window') value = Number(value);
-    if (key === 'brands') pulseBrands = [];
+    if (key === 'brands') {
+      pulseBrands = [];
+      hasExplicitBrandSelection = true;
+    }
     state[key] = clone(value);
     syncControlPanelGroup(key);
     emitChange(key);
   }
 
   function syncFromControls(group) {
+    if (group === 'unsanctioned') hasExplicitLegacyMode = true;
     var panel = getFilterPanel();
     if (!panel) return;
     var value = valueFromControls(panel, group);
     if (value === undefined) return;
-    if (group === 'brands') pulseBrands = [];
+    if (group === 'brands') {
+      pulseBrands = [];
+      hasExplicitBrandSelection = true;
+    }
     state[group] = value;
     emitChange(group);
   }
@@ -459,6 +485,7 @@
         : null;
       if (!button) return;
       var nickname = button.getAttribute('data-pw-pulse-entry');
+      hasExplicitBrandSelection = true;
       var selectedIndex = pulseBrands.indexOf(nickname);
       if (selectedIndex === -1) pulseBrands.push(nickname);
       else pulseBrands.splice(selectedIndex, 1);
@@ -474,6 +501,8 @@
 
   window.pwFilter = {
     get: function () { return clone(state); },
+    readRequestFilters: readRequestFilters,
+    usesDefaultSummaryScope: function () { return !hasExplicitBrandSelection; },
     getPulseBrands: function () { return clone(pulseBrands); },
     getPreferences: function () { return preferencePayload(); },
     getPreference: function (key) { return preferencePayload()[key]; },

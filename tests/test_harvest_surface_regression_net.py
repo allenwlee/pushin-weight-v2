@@ -45,7 +45,7 @@ from pathlib import Path
 import pytest
 
 from x_monitor.config import load_config
-from x_monitor.harvest_policy import load_policy, active_excluded_author_handles
+from x_monitor.harvest_policy import load_policy
 from x_monitor.harvest_preview import build_preview
 from x_monitor.queries import X_LENGTH_CAP
 from x_monitor.query_plan import MIN_FAVES_FOR_LIST_CALL, plan_calls
@@ -124,9 +124,9 @@ EXPECTED_COVERED_BRANDS = {
 TIME_OPERATOR_OVERHEAD = len(" since_time:1784700000 until_time:1784700060")
 EXPECTED_TIME_OPERATOR_OVERHEAD = 44
 
-# B1 is the longest query in the current tracked production policy.
+# B8 is the longest query in the current tracked production policy.
 TIGHTEST_CALL_ID = "B8"
-EXPECTED_TIGHTEST_HEADROOM = 1
+EXPECTED_TIGHTEST_HEADROOM = 9
 
 
 @pytest.fixture(scope="module")
@@ -160,7 +160,6 @@ def planned_calls(cfg, policy, policy_specs):
         cfg.x_monitor_list_id,
         policy_specs,
         primary_keywords=primary_keywords_from_policy(policy),
-        excluded_author_handles=active_excluded_author_handles(policy),
     )
 
 

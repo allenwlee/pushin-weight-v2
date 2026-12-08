@@ -71,7 +71,6 @@ Tests assert their absence (see test_query_plan_uniform.py).
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -409,14 +408,18 @@ def _build_query(
                 " " not in terms[0] or terms[0].startswith('"')
             ) else f"({' OR '.join(terms)})"
 
+        def conjunction(left: str, right: str) -> str:
+            # Keep the alias and its context together in the packed OR query.
+            return f"({left} {right})"
+
         alternatives = []
         if parts:
             if spec.co_occurrence:
-                alternatives.append(f"{primary} {grouped(spec.co_occurrence)}")
+                alternatives.append(conjunction(primary, grouped(spec.co_occurrence)))
             else:
                 alternatives.extend(part[1:-1] for part in parts)
         direct_context = [
-            f"{grouped(tokens)} {grouped([context_group((term,)) for term in context])}"
+            conjunction(grouped(tokens), grouped([context_group((term,)) for term in context]))
             for context, tokens in contextual.items()
         ]
         # The same alias/context pairs can be grouped from either side. For
@@ -431,7 +434,7 @@ def _build_query(
         for term, tokens in by_term.items():
             by_aliases.setdefault(tuple(dict.fromkeys(tokens)), []).append(term)
         factored_context = [
-            f"{grouped(list(tokens))} {grouped([context_group((term,)) for term in terms])}"
+            conjunction(grouped(list(tokens)), grouped([context_group((term,)) for term in terms]))
             for tokens, terms in by_aliases.items()
         ]
         alternatives.extend(min(
@@ -472,7 +475,6 @@ def plan_calls(
     x_query_specs: list[XQuerySpec] | None = None,
     *,
     primary_keywords: dict[str, list[str]] | None = None,
-    excluded_author_handles: tuple[str, ...] = (),
     validate_query_lengths: bool = True,
 ) -> list[PlannedCall]:
     """Build the per-cycle call list.
@@ -525,16 +527,6 @@ def plan_calls(
             "list-based; no fallback to per-brand account calls)."
         )
 
-    # The policy loader validates entries, but keep this public planner safe
-    # when a caller supplies handles directly. A suffix is applied only here,
-    # after each query kind has used the uniform renderer.
-    if len(excluded_author_handles) != len(set(excluded_author_handles)) or any(
-        not isinstance(handle, str) or not re.fullmatch(r"[a-z0-9_]{1,15}", handle)
-        for handle in excluded_author_handles
-    ):
-        raise ValueError("excluded_author_handles must be unique normalized X handles")
-    exclusion_suffix = "".join(f" -from:{handle}" for handle in excluded_author_handles)
-
     result: list[PlannedCall] = []
 
     # Call A — synthesized from the configured list ID. It is NOT
@@ -547,7 +539,7 @@ def plan_calls(
     )
     call_a_query = _build_query(
         call_a_spec, x_monitor_list_id=x_monitor_list_id
-    ) + exclusion_suffix
+    )
     if validate_query_lengths:
         assert_under_length_cap(call_a_query)
     result.append(
@@ -566,7 +558,7 @@ def plan_calls(
             spec,
             x_monitor_list_id=x_monitor_list_id,
             primary_keywords=primary_keywords,
-        ) + exclusion_suffix
+        )
         if validate_query_lengths:
             assert_under_length_cap(call_query)
         # Pick a placeholder brand_id for raw-file naming

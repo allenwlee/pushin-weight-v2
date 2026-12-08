@@ -1,10 +1,11 @@
 """Durable rolling selection over the official receipts archived by capture runs."""
 
+import logging
 from datetime import timedelta
 from uuid import uuid4
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from core.models import OriginalContent, OriginalContentCall, OriginalContentRun
@@ -38,6 +39,65 @@ from .chatter_windows import (
 from .config import EditorialConfig
 from .persistence import CapacityHeld
 from .providers import json_call, request_fingerprint, request_payload
+
+
+logger = logging.getLogger(__name__)
+RANKING_MAX_WAIT = 2 * QUARTER
+PENDING_RANK_PHASES = ("queued", "ranking")
+
+
+def scoped_decisions(scope):
+    return runs_in_trial(OriginalContentRun.objects.filter(scope_key=DECISION_SCOPE), scope)
+
+
+def ranking_predecessors(run, decisions):
+    return decisions.filter(
+        interval__lt=run.interval, outcome__trends__phase__in=PENDING_RANK_PHASES
+    )
+
+
+def expired_rankings(runs, now):
+    completed = OriginalContentCall.objects.filter(
+        run_id=OuterRef("pk"), stage=WINDOW_RANK_STAGE, state="completed",
+    )
+    return runs.filter(interval__lte=now - RANKING_MAX_WAIT).exclude(
+        claim_owner__gt="", lease_until__gt=now,
+    ).filter(~Exists(completed))
+
+
+def ranking_recovery_ready(run, decisions, now):
+    predecessors = ranking_predecessors(run, decisions)
+    if predecessors.exclude(pk__in=expired_rankings(predecessors, now)).exists():
+        return False
+    state = checkpoint(run)
+    return bool(state.freeze_at or _manifest(run, now) is not None)
+
+
+def _hold_expired_ranking(run, state, scope):
+    if run.provider_calls.filter(stage=WINDOW_RANK_STAGE).exists():
+        reason = "ranking_send_requires_reconciliation"
+    elif state.error_code == "ranking_capacity_busy":
+        reason = "ranking_capacity_expired"
+    else:
+        reason = "ranking_window_expired"
+    held = state.model_copy(update={
+        "phase": "held", "error_code": reason, "deferred_until": None,
+    })
+    run.outcome = {**run.outcome, "phase": "held", "trends": held.model_dump(mode="json")}
+    run.discovery_state = "failed"
+    run.execution_state = "failed"
+    run.fence += 1
+    run.claim_owner = ""
+    run.lease_until = None
+    run.save(update_fields=[
+        "outcome", "discovery_state", "execution_state", "fence",
+        "claim_owner", "lease_until", "updated_at",
+    ])
+    logger.info(
+        "Chatter ranking held run_id=%s interval=%s scope=%s reason=%s",
+        run.pk, run.interval, scope, reason,
+    )
+    return {"status": "held", "run_id": run.pk, "error_code": reason}
 
 
 def _manifest(run, now):
@@ -427,7 +487,13 @@ def decide_window(run_id, *, transport=None, resume=False):
                 "status": "held" if state.phase == "held" else "already_dispatched",
                 "run_id": run.pk,
             }
-        decisions = OriginalContentRun.objects.filter(scope_key=DECISION_SCOPE)
+        trial = run.config_snapshot["editorial"]["chatter"].get("trial") or {}
+        scope = trial.get("scope")
+        decisions = scoped_decisions(scope)
+        if state.phase in PENDING_RANK_PHASES and expired_rankings(
+            decisions.filter(pk=run.pk), now
+        ).exists():
+            return _hold_expired_ranking(run, state, scope)
         if (
             decisions.filter(
                 interval__gt=run.interval, outcome__trends__freeze_at__isnull=False
@@ -441,20 +507,14 @@ def decide_window(run_id, *, transport=None, resume=False):
             run.save(update_fields=["fence", "lease_until", "execution_state"])
             _save(run, state, phase="held", error_code="newer_window_frozen")
             return {"status": "held", "run_id": run.pk}
-        trial = run.config_snapshot["editorial"]["chatter"].get("trial") or {}
-        if (
-            runs_in_trial(decisions, trial.get("scope"))
-            .filter(
-                interval__lt=run.interval,
-                outcome__trends__phase__in=["ranking", "queued"],
-            )
-            .exclude(
-                Q(claim_owner="") | Q(lease_until__lte=now),
-                outcome__trends__error_code="ranking_capacity_busy",
-                interval__lte=now - 2 * QUARTER,
-            )
-            .exists()
-        ):
+        predecessors = ranking_predecessors(run, decisions)
+        # Lock rows before checking receipts again. Provider reservation takes
+        # the same row lock, and a fenced executor cannot reserve another call.
+        expired = expired_rankings(predecessors, now)
+        for prior in expired.select_for_update():
+            if expired.filter(pk=prior.pk).exists():
+                _hold_expired_ranking(prior, checkpoint(prior), scope)
+        if predecessors.exists():
             return {"status": "waiting_previous", "run_id": run.pk}
         frozen = None if state.freeze_at else _manifest(run, now)
         if not state.freeze_at and frozen is None:
@@ -466,15 +526,6 @@ def decide_window(run_id, *, transport=None, resume=False):
         run.save(
             update_fields=["fence", "claim_owner", "lease_until", "execution_state"]
         )
-        if (
-            state.error_code == "ranking_capacity_busy"
-            and now >= run.interval + 2 * QUARTER
-            and not run.provider_calls.filter(stage=WINDOW_RANK_STAGE).exists()
-        ):
-            OriginalContentRun.objects.filter(pk=run.pk, fence=run.fence).update(
-                claim_owner=""
-            )
-            return _finish_capacity_wait(run, state)
         if can_resume:
             state = _save(run, state, phase="ranking", error_code="")
         if frozen:
@@ -502,6 +553,9 @@ def decide_window(run_id, *, transport=None, resume=False):
                 if previous
                 else None,
             )
+    logger.info(
+        "Chatter ranking started run_id=%s interval=%s scope=%s", run.pk, run.interval, scope,
+    )
     try:
         packet = _packet(run, state)
         cfg = EditorialConfig.model_validate(run.config_snapshot["editorial"])
@@ -525,13 +579,23 @@ def decide_window(run_id, *, transport=None, resume=False):
                 error_code="",
                 deferred_until=None,
             )
+        logger.info(
+            "Chatter ranking committed run_id=%s interval=%s scope=%s phase=%s",
+            run.pk, run.interval, scope, phase,
+        )
         return {"status": phase, "run_id": run.pk}
     except CapacityHeld:
-        return _defer_capacity(run, state)
+        try:
+            return _defer_capacity(run, state)
+        except ValueError:
+            return {"status": "stale", "run_id": run.pk}
     except Exception as exc:  # noqa: BLE001 - persist failure at the queued boundary
         from .chatter_chain import _failure
 
-        _save(run, state, phase="held", error_code="window_decision_failed")
+        try:
+            _save(run, state, phase="held", error_code="window_decision_failed")
+        except ValueError:
+            return {"status": "stale", "run_id": run.pk}
         return _failure(run, "decision", exc)
     finally:
         OriginalContentRun.objects.filter(pk=run.pk, fence=run.fence).update(

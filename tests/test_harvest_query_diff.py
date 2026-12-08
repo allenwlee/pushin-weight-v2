@@ -104,7 +104,7 @@ def planned_queries():
     from x_monitor.config import load_config
     cfg = load_config(ROOT / 'config.yaml')
     with override_settings(X_MONITOR_LIST_ID='2067062923525275922', X_MONITOR_CYCLE_BRAND_FILTER=''):
-        return [c for c in plan_calls_for_cycle(cfg, scheduled_exclusions=True) if c.call_id != 'A']
+        return [c for c in plan_calls_for_cycle(cfg) if c.call_id != 'A']
 
 
 @pytest.mark.parametrize('text', [

@@ -13,7 +13,6 @@ from .harvest_policy import (
     AliasContext,
     BrandPolicy,
     HarvestPolicy,
-    active_excluded_author_handles,
     normalize_policy_token,
 )
 from .queries import X_LENGTH_CAP, query_size_bytes
@@ -163,10 +162,6 @@ def _group_spec(call_id: str, blocks: list[BrandQueryBlock]) -> XQuerySpec:
 
 
 def packed_specs(policy: HarvestPolicy, selected: set[str]) -> list[XQuerySpec]:
-    suffix = (
-        "".join(f" -from:{h}" for h in active_excluded_author_handles(policy))
-        + TIME_BOUNDS
-    )
     result = []
     for pool in policy.query_pools:
         blocks = {
@@ -178,7 +173,7 @@ def packed_specs(policy: HarvestPolicy, selected: set[str]) -> list[XQuerySpec]:
         oversized = [
             name
             for name, block in blocks.items()
-            if query_size_bytes(_build_query(_group_spec("", [block])) + suffix) > X_LENGTH_CAP
+            if query_size_bytes(_build_query(_group_spec("", [block])) + TIME_BOUNDS) > X_LENGTH_CAP
         ]
         if oversized:
             raise ValueError(
@@ -198,7 +193,7 @@ def packed_specs(policy: HarvestPolicy, selected: set[str]) -> list[XQuerySpec]:
         for group in pool.groups:
             owned = [blocks[name] for name in group.blocks]
             full = _group_spec(group.call_id, owned)
-            length = query_size_bytes(_build_query(full) + suffix)
+            length = query_size_bytes(_build_query(full) + TIME_BOUNDS)
             if length > X_LENGTH_CAP:
                 raise ValueError(
                     f"query {group.call_id} ({group.name}) exceeds {X_LENGTH_CAP} "

@@ -158,7 +158,7 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
 
     replay_id = "2094999721551225268"
     replay_call = next(
-        call for call in cycle_mod.plan_calls_for_cycle(load_config(CONFIG_PATH), scheduled_exclusions=True)
+        call for call in cycle_mod.plan_calls_for_cycle(load_config(CONFIG_PATH))
         if call.call_id == "B1"
     )
     if enrichment_mode == "worker":
@@ -303,10 +303,9 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
 
     assert tuple(row["call_id"] for row in stats["planned_calls"]) == EXPECTED_PLANNER_CALL_ORDER
     captured_queries = tuple(query for query, _kwargs in api.calls)
-    assert captured_queries == tuple(
-        f"{query} -from:xxyweb3" if cycle_kind == "scheduled" else query
-        for query in CURRENT_QUERY_EXHIBIT.values()
-    ) + ((replay_call.query_string,) if enrichment_mode == "worker" else ())
+    assert captured_queries == tuple(CURRENT_QUERY_EXHIBIT.values()) + (
+        (replay_call.query_string,) if enrichment_mode == "worker" else ()
+    )
     assert all(
         kwargs["max_results"] == 2000
         and kwargs["max_pages"] == 100

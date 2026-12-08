@@ -41,7 +41,8 @@ def test_arbitrary_ranges_need_no_source_edits_or_paid_requests(planned, since, 
     definition = frozen["windows"][0]["collection_definition"]
     assert definition["scope"]["adapter"] == "x-backfill/v2"
     assert set(definition["scope"]["required_call_ids"]) == {
-        "A", "B1", "B2", "B3", "C1", "C2", "C3", "C4",
+        "A", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9",
+        "C1", "C2", "C3", "C4", "C5", "C6",
     }
     assert definition["scope"]["since_epoch"] < definition["scope"]["until_epoch"]
     assert definition["scope"]["author_scope"]["historical_membership_reconstructed"] is False
@@ -71,6 +72,17 @@ def test_multiple_windows_and_supplements_are_configuration(planned, tmp_path):
     frozen = json.loads(output.getvalue())
     assert len(frozen["windows"]) == 2
     assert frozen["queries"][-1] == ["B1", "historical-alias"]
+
+    selected = StringIO()
+    call_command("run_backfill", windows=path, call_ids=["B1"], stdout=selected)
+    frozen = json.loads(selected.getvalue())
+    assert [route for route, _ in frozen["queries"]] == ["B1", "B1"]
+    for window in frozen["windows"]:
+        scope = window["collection_definition"]["scope"]
+        assert scope["selected_call_ids"] == ["B1"]
+        assert [unit["scope_key"] for unit in scope["units"]] == ["B1", "B1:supplement:0"]
+    with pytest.raises(CommandError, match="supplemental query is outside"):
+        call_command("run_backfill", windows=path, call_ids=["B3"], stdout=StringIO())
     assert not CollectionJob.objects.exists()
 
 
@@ -236,3 +248,41 @@ def test_phase_preferences_do_not_rewrite_saved_campaign(planned, tmp_path, monk
     assert seen[0][1]["collection_concurrency"] == 4
     assert json.loads(saved.read_text()) == frozen
     assert not CollectionJob.objects.exists() and not OriginalContentCall.objects.exists()
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [["B3"], [*(f"B{i}" for i in range(1, 10)), *(f"C{i}" for i in range(1, 7))]],
+)
+def test_cli_freezes_selected_routes(planned, settings, tmp_path, routes):
+    settings.X_MONITOR_CYCLE_BRAND_FILTER = "qwen"
+    first = StringIO()
+    call_command(
+        "run_backfill", "--since", "2026-12-05T06:33:35+09:00",
+        "--until", "2026-12-05T06:48:35+09:00",
+        "--call-ids", *routes, "--dry-run", stdout=first,
+    )
+    frozen = json.loads(first.getvalue())
+    assert {route for route, _ in frozen["queries"]} == set(routes)
+    scope = frozen["windows"][0]["collection_definition"]["scope"]
+    assert set(scope["required_call_ids"]) == set(scope["selected_call_ids"]) == set(routes)
+    assert {
+        (unit["ownership"]["call_id"], unit["ownership"]["query"])
+        for unit in scope["units"]
+    } == {tuple(query) for query in frozen["queries"]}
+
+    saved = tmp_path / "selected.json"
+    saved.write_text(first.getvalue())
+    with pytest.raises(CommandError, match="owns all saved instructions"):
+        call_command("run_backfill", manifest=saved, call_ids=["A"], dry_run=True)
+    assert not CollectionJob.objects.exists()
+
+
+@pytest.mark.parametrize("routes", [[], ["B3", "B3"], ["UNKNOWN"]])
+def test_cli_rejects_invalid_route_selections(planned, routes):
+    with pytest.raises(CommandError, match="invalid collection route selection"):
+        call_command(
+            "run_backfill", since="2026-12-05", until="2026-12-06",
+            call_ids=routes, dry_run=True, stdout=StringIO(),
+        )
+    assert not CollectionJob.objects.exists()

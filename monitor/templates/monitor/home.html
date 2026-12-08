@@ -26,6 +26,7 @@
 {% csrf_token %}
 <!-- pw-shell:v20 -->
 <body class="pw-v20 desktop-shell pw-general"
+      {% if prepared_default_policy %}data-pw-default-home-policy="true"{% endif %}
       data-pw-filters='{{ applied_filters_json }}'
       data-pw-canonical-url="{{ canonical_home_url|default:'' }}"
       data-pw-brands='{{ brand_nicknames_json }}'
@@ -257,6 +258,7 @@
                data-pw-pulse-empty-text="{% if is_zh_chrome %}本窗口暂无脉冲数据{% elif is_ja_chrome %}この期間には動向データがありません{% else %}No pulse data in this window{% endif %}"
                data-pw-pulse-error-text="{% if is_zh_chrome %}脉冲刷新失败，显示上次结果{% elif is_ja_chrome %}動向データの更新に失敗しました。前回の結果を表示しています{% else %}Pulse refresh failed; showing last result{% endif %}"
                data-pw-pulse-new-text="{% if is_zh_chrome %}新{% elif is_ja_chrome %}新規{% else %}NEW{% endif %}"
+               data-pw-headline-selection-error-text="{% if is_zh_chrome %}此选择的趋势摘要暂不可用{% elif is_ja_chrome %}この選択のトレンド分析は現在利用できません{% else %}Trend summary for this selection is unavailable{% endif %}"
                data-pw-headline-error-text="{% trans 'Trend summary refresh failed; showing last result' %}"
                data-pw-headline-updated-text="{% trans 'Trend summaries updated' %}">
         {% include "monitor/_home_chart.html" %}
@@ -272,9 +274,10 @@
           <span class="pulse" aria-hidden="true"></span>
           <span>{% trans "Trend summary" %}</span>
           <span class="headline-state" data-pw-headline-state>{{ trend_narrative.state_label }}</span>
+          <time class="headline-state" data-pw-headline-cutoff datetime="{{ trend_narrative.facts_as_of|default:'' }}"{% if not trend_narrative.facts_as_of_label %} hidden{% endif %}>{{ trend_narrative.facts_as_of_label }}</time>
         </div>
         <p class="headline-selection muted" data-pw-headline-selection{% if not trend_narrative.selection.summary %} hidden{% endif %}>{{ trend_narrative.selection.summary }}</p>
-        <div class="headline-items" data-pw-headline-items{% if trend_narrative.schema_version != 3 %} hidden{% endif %}>
+        <div class="headline-items headline-items--scroll" data-pw-headline-items tabindex="0" role="group" aria-label="{% trans 'Trend summary' %}"{% if trend_narrative.schema_version != 3 %} hidden{% endif %}>
           {% for item in trend_narrative.items %}
             <article class="headline-item" data-pw-headline-item data-pw-brand-key="{{ item.brand.key }}"
                      data-pw-state="{{ item.state }}" data-pw-verified-at="{{ item.verified_at|default:'' }}"
@@ -285,8 +288,9 @@
                       {% if item.freshness.absolute %}title="{{ item.freshness.absolute }}"{% endif %}
                       aria-label="{{ item.state_label }}{% if item.freshness.absolute %}. {{ item.freshness.absolute }}{% endif %}">{{ item.state_label }}</span>
               </div>
-              <h2 class="headline-item-title" data-pw-headline-item-title id="trend-narrative-{{ forloop.counter }}">{{ item.headline }} <button type="button" class="headline-disclosure" data-pw-headline-detail aria-controls="trend-narrative-{{ forloop.counter }}-detail" aria-expanded="false">{% if is_zh_chrome %}更多{% elif is_ja_chrome %}詳細{% else %}more{% endif %}</button></h2>
-              <div class="headline-item-secondary" data-pw-headline-item-secondary id="trend-narrative-{{ forloop.counter }}-detail" hidden><span data-pw-headline-secondary-copy>{{ item.secondary }}</span></div>
+              <h2 class="headline-item-title" data-pw-headline-item-title id="trend-narrative-{{ forloop.counter }}">{{ item.headline }}{% if item.state == "available" or item.state == "stale" %}{% if item.secondary or item.sources %} <button type="button" class="headline-disclosure" data-pw-headline-detail aria-controls="trend-narrative-{{ forloop.counter }}-detail" aria-expanded="false">{% if is_zh_chrome %}更多{% elif is_ja_chrome %}詳細{% else %}more{% endif %}</button>{% endif %}{% endif %}</h2>
+              {% if item.coverage_note %}<p class="headline-item-secondary" data-pw-headline-coverage>{{ item.coverage_note }}</p>{% endif %}
+              <div class="headline-item-secondary" data-pw-headline-item-secondary id="trend-narrative-{{ forloop.counter }}-detail"{% if item.state == "available" or item.state == "stale" or not item.secondary and not item.sources %} hidden{% endif %}><span data-pw-headline-secondary-copy>{{ item.secondary }}</span>{% for source in item.sources %} <a class="headline-source" href="{{ source.url }}"{% if source.published_pt %} title="{{ source.published_pt }}" aria-label="{{ source.label }} · {{ source.published_pt }}"{% endif %}>{{ source.label }}</a>{% endfor %}</div>
             </article>
           {% empty %}
             <p class="headline-empty" data-pw-headline-empty>{{ trend_narrative.body }}</p>
@@ -310,6 +314,7 @@
       <section class="feed-strip" data-pw-feed data-pw-locale="{{ active_locale }}"
                data-pw-next-cursor="{{ feed.next_cursor|default:'' }}"
                data-pw-has-more="{{ feed.has_more|yesno:'true,false' }}"
+               {% if feed.unavailable %}data-pw-feed-unavailable{% endif %}
                data-pw-default-title-en="Latest in window"
                data-pw-default-title-zh="本窗口最新"
                data-pw-default-title-ja="この期間の最新投稿"
@@ -322,7 +327,14 @@
         </div>
         <div class="feed-scroll" id="feed-scroll" data-feed-scroll data-pw-feed-scroll>
           <div class="feed-rows" id="feed-rows" data-feed-rows data-pw-feed-body>
-            {% include "monitor/_feed_initial_v22.html" %}
+            {% if feed.unavailable %}
+              <div role="status">
+                {% if is_zh_chrome %}暂时无法加载信息流。{% elif is_ja_chrome %}現在フィードを読み込めません。{% else %}The feed is temporarily unavailable.{% endif %}
+                <button type="button" data-pw-feed-retry>{% if is_zh_chrome %}重试{% elif is_ja_chrome %}再試行{% else %}Retry{% endif %}</button>
+              </div>
+            {% else %}
+              {% include "monitor/_feed_initial_v22.html" %}
+            {% endif %}
           </div>
           <div class="feed-scroll-sentinel" data-pw-feed-sentinel data-feed-sentinel aria-hidden="true"></div>
           <div class="feed-scroll-status" data-pw-feed-status data-feed-status hidden>{% trans "loading more…" %}</div>

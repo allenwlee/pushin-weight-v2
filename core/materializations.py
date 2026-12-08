@@ -23,6 +23,10 @@ _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*$")
 _TIMEOUT = re.compile(r"^[1-9][0-9]*(?:ms|s|min)$")
 _WORK_MEM = re.compile(r"^[1-9][0-9]*(?:kB|MB|GB)$")
 _DATASET_KEY = re.compile(r"^[a-z][a-z0-9_.-]*\.v[1-9][0-9]*$")
+# The refresh is scheduled during the harvest window. Retry without waiting
+# on source locks until the harvester has a chance to finish its write batch.
+_ONLINE_BARRIER_ATTEMPTS = 361
+_ONLINE_BARRIER_RETRY_SECONDS = 1
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,11 @@ class MaterializationDefinition:
     advance_barrier: bool = False
     bootstrap_timeout: str | None = None
     refresh_work_mem: str | None = None
+    online_refresh: bool = False
+    online_barrier_attempts: int | None = None
+    online_capability: str | None = None
+    online_dirty_ids_capability: str | None = None
+    dirty_refresh_threshold: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.dataset_key) > 160 or not _DATASET_KEY.fullmatch(self.dataset_key):
@@ -50,6 +59,20 @@ class MaterializationDefinition:
             raise ValueError("Materialization requires a positive explicit bootstrap timeout")
         if self.refresh_work_mem is not None and not _WORK_MEM.fullmatch(self.refresh_work_mem):
             raise ValueError("Materialization requires positive explicit work_mem units")
+        if self.online_barrier_attempts is not None and self.online_barrier_attempts < 1:
+            raise ValueError("Materialization requires a positive barrier attempt count")
+        if self.online_capability is not None and (
+            not self.online_refresh or not _IDENTIFIER.fullmatch(self.online_capability)
+        ):
+            raise ValueError("Online capability must be an explicit local function name")
+        if self.online_dirty_ids_capability is not None and (
+            not self.online_refresh or not _IDENTIFIER.fullmatch(self.online_dirty_ids_capability)
+        ):
+            raise ValueError("Dirty ID capability must be an explicit local function name")
+        if self.dirty_refresh_threshold is not None and (
+            not self.online_dirty_ids_capability or not 1 <= self.dirty_refresh_threshold <= 512
+        ):
+            raise ValueError("Dirty ID refresh threshold must fit the bounded tracker")
 
 
 def sqlstate(error: BaseException) -> str | None:
@@ -167,6 +190,8 @@ def refresh_materialization(
     force: bool = False,
 ) -> dict[str, str | int]:
     """Atomically rebuild/publish one dataset, independently of other datasets."""
+    if definition.online_refresh and not connection.in_atomic_block:
+        return _refresh_materialization_online(definition, force=force)
     try:
         if not _initialize(definition):
             return {"status": "busy"}
@@ -225,3 +250,147 @@ def refresh_materialization(
         if sqlstate(error) == "55P03":
             return {"status": "busy"}
         raise
+
+
+def _refresh_materialization_online(
+    definition: MaterializationDefinition, *, force: bool,
+) -> dict[str, str | int]:
+    """Publish a snapshot while preserving invalidations from active writers."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", [definition.lock_id])
+        if not cursor.fetchone()[0]:
+            return {"status": "busy"}
+
+    marker_set = False
+    try:
+        track_dirty_ids = False
+        if definition.online_capability:
+            # The migration's reverse path takes this same lock before
+            # removing the capability and restoring older trigger functions.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT to_regprocedure(%s) IS NOT NULL", [definition.online_capability + "()"])
+                if not cursor.fetchone()[0]:
+                    return {"status": "unavailable"}
+        if definition.online_dirty_ids_capability:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT to_regprocedure(%s) IS NOT NULL", [definition.online_dirty_ids_capability + "()"])
+                track_dirty_ids = cursor.fetchone()[0]
+        if not _initialize(definition):
+            return {"status": "busy"}
+        # Freeze the view cutoff before the short source-writer barrier.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT {definition.cutoff_sql} FROM materialization_state "
+                "WHERE dataset_key = %s",
+                [definition.dataset_key],
+            )
+            state = cursor.fetchone()
+        if state is None:
+            return {"status": "unavailable"}
+        barrier_target = state[0]
+        tables = ", ".join(
+            connection.ops.quote_name(table) for table in definition.source_tables
+        )
+
+        # The marker and the writer barrier must commit together. A writer
+        # starting after this commit will see the marker in its trigger.
+        attempts = definition.online_barrier_attempts or _ONLINE_BARRIER_ATTEMPTS
+        for attempt in range(attempts):
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(f"LOCK TABLE {tables} IN SHARE MODE NOWAIT")
+                    populated = is_populated(cursor, definition)
+                    cursor.execute(
+                        f"SELECT source_generation, {HISTORY_CLEAN_SQL}, cutoff "
+                        + (", dirty_post_ids IS NOT NULL, cardinality(dirty_post_ids), published_generation IS NOT NULL "
+                           if track_dirty_ids else ", TRUE, NULL, published_generation IS NOT NULL ")
+                        + "FROM materialization_state WHERE dataset_key = %s FOR UPDATE NOWAIT",
+                        [definition.dataset_key],
+                    )
+                    state = cursor.fetchone()
+                    if state is None:
+                        return {"status": "unavailable"}
+                    generation, clean, cutoff, tracked, dirty_count, published = state
+                    target = barrier_target
+                    if cutoff is not None and cutoff > target:
+                        return {"status": "busy"}
+                    bounded_dirty = (
+                        definition.dirty_refresh_threshold is not None
+                        and tracked and published and dirty_count is not None
+                        and 0 < dirty_count < definition.dirty_refresh_threshold
+                    )
+                    if populated and (clean or bounded_dirty) and cutoff == target and tracked and not force:
+                        # A crashed refresher may have left its marker behind.
+                        cursor.execute(
+                            "UPDATE materialization_state SET refresh_generation = NULL, "
+                            "refresh_dirty_since = NULL "
+                            + (", refresh_dirty_post_ids = NULL " if track_dirty_ids else "")
+                            + "WHERE dataset_key = %s",
+                            [definition.dataset_key],
+                        )
+                        result = {"status": "skipped", "cutoff": cutoff.isoformat()}
+                        if bounded_dirty and not clean:
+                            result.update({"reason": "bounded_dirty", "dirty_ids": dirty_count})
+                        return result
+                    cursor.execute(
+                        "UPDATE materialization_state SET refresh_generation = %s, "
+                        "refresh_dirty_since = NULL "
+                        + (", refresh_dirty_post_ids = ARRAY[]::text[] " if track_dirty_ids else "")
+                        + "WHERE dataset_key = %s",
+                        [generation, definition.dataset_key],
+                    )
+                break
+            except DatabaseError as error:
+                if sqlstate(error) != "55P03":
+                    raise
+                if attempt == attempts - 1:
+                    return {"status": "busy"}
+                time.sleep(_ONLINE_BARRIER_RETRY_SECONDS)
+        marker_set = True
+
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("SET LOCAL lock_timeout = '2s'")
+            with _refresh_settings(cursor, definition, populated):
+                cursor.execute(
+                    "REFRESH MATERIALIZED VIEW "
+                    + ("CONCURRENTLY " if populated else "")
+                    + connection.ops.quote_name(definition.relation)
+                )
+                cursor.execute(
+                    "UPDATE materialization_state SET published_generation = refresh_generation, "
+                    "cutoff = %s, refreshed_at = clock_timestamp(), "
+                    "dirty_since = refresh_dirty_since, refresh_generation = NULL, "
+                    "refresh_dirty_since = NULL "
+                    + (", dirty_post_ids = refresh_dirty_post_ids, refresh_dirty_post_ids = NULL " if track_dirty_ids else "")
+                    + "WHERE dataset_key = %s "
+                    "AND refresh_generation = %s "
+                    "AND (source_generation = refresh_generation OR refresh_dirty_since IS NOT NULL)",
+                    [target, definition.dataset_key, generation],
+                )
+                if cursor.rowcount != 1:
+                    raise _SourceChanged
+        marker_set = False
+        return {"status": "refreshed", "cutoff": target.isoformat(), "generation": generation}
+    except _SourceChanged:
+        return {"status": "changed"}
+    except DatabaseError as error:
+        if sqlstate(error) == "55P03":
+            return {"status": "busy"}
+        raise
+    finally:
+        try:
+            if marker_set:
+                # The view refresh rolled back. Keep the original dirty
+                # boundary, including every source write made meanwhile.
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE materialization_state SET refresh_generation = NULL, "
+                        "refresh_dirty_since = NULL "
+                        + (", refresh_dirty_post_ids = NULL " if track_dirty_ids else "")
+                        + "WHERE dataset_key = %s "
+                        "AND refresh_generation = %s",
+                        [definition.dataset_key, generation],
+                    )
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [definition.lock_id])

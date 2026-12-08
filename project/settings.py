@@ -258,6 +258,11 @@ CACHES = {
     },
 }
 
+# The reader cache is independent of the headline queue and opt-in per page.
+PREPARED_READER_CACHE_URL = env("PREPARED_READER_CACHE_URL", default="")
+PREPARED_READER_HOME_ENABLED = env.bool("PREPARED_READER_HOME_ENABLED", default=False)
+PREPARED_READER_GENERAL_ENABLED = env.bool("PREPARED_READER_GENERAL_ENABLED", default=False)
+
 # ============================================================================
 # Celery
 # ============================================================================
@@ -294,6 +299,7 @@ CELERY_TASK_ROUTES = {
     "monitor.tasks.refresh_editorial": {"queue": "trend-narratives"},
     "monitor.tasks.poll_editorial_picture": {"queue": "trend-narratives"},
     "monitor.tasks.edit_content_picture": {"queue": "trend-narratives"},
+    "monitor.tasks.refresh_hourly_finance_trend_summary": {"queue": "trend-narratives"},
     "monitor.tasks.refresh_trend_narratives": {
         "queue": "trend-narratives",
     },

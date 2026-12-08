@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from unittest.mock import patch
 
 from django.http import HttpResponse
@@ -25,6 +26,7 @@ class PublicHomeWindowCookieTests(SimpleTestCase):
             "pulse": {"entries": []},
         }
         with (
+            patch.object(views.EachRequestBudget, "query_scope", side_effect=nullcontext),
             patch.object(views, "_resolve_locale", return_value="en"),
             patch.object(views, "_build_brands_context", return_value=[]),
             patch.object(views, "_feed_page_wire", return_value=([], None, False, {})) as feed,
