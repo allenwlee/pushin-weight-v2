@@ -138,6 +138,9 @@ class FakeAdapter:
         if self.reject_rg6_source:
             raise RefreshError("candidate_rg6_legacy_collection_columns_present")
 
+    def reinstall_benchmark_views(self, _url: str, name: str) -> None:
+        self.events.append(f"candidate:reinstall-benchmark-views:{name}")
+
     def scrub_candidate(self, _url: str, name: str) -> ScrubReport:
         self.events.append(f"candidate:scrub:{name}")
         return ScrubReport(

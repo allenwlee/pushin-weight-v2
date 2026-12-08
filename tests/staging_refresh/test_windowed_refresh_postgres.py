@@ -892,6 +892,22 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
             assert archive_ids == baseline_archive_ids | {str(arch_geo.pk), str(arch_metric.pk)}
             assert str(arch_content_drop.pk) not in archive_ids
 
+            # Benchmark views match validate_view() strictly after pg_dump -> pg_restore + reinstall.
+            from core.migrations._benchmark_serving_v3 import (
+                VIEWS as BENCHMARK_VIEWS,
+            )
+            from core.migrations._benchmark_serving_v3 import (
+                validate_view,
+            )
+            from scripts.staging_refresh.database import PsycopgSnapshotAdapter
+
+            PsycopgSnapshotAdapter(base_policy).reinstall_benchmark_views(
+                tgt_url, tgt_db
+            )
+            with conn.cursor() as cur:
+                for view_name in BENCHMARK_VIEWS:
+                    validate_view(cur, "public", view_name)
+
             # Collection runs/observations: only metric retained; content job paused & pointers cleared.
             run_ids = {
                 str(row[0])

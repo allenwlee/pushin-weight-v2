@@ -288,6 +288,8 @@ class SnapshotAdapter(Protocol):
 
     def guard_collection_retirement(self, database_url: str, name: str) -> None: ...
 
+    def reinstall_benchmark_views(self, database_url: str, name: str) -> None: ...
+
     def inspect_candidate(self, database_url: str, name: str) -> CandidateCensus: ...
 
     def mark_validated(
@@ -1236,6 +1238,30 @@ class PsycopgSnapshotAdapter:
             conn.cursor() as cursor,
         ):
             refuse_pre_retirement_collection_source(cursor)
+
+    def reinstall_benchmark_views(self, database_url: str, name: str) -> None:
+        """Re-apply reviewed benchmark views so pg_restore AST rewriting matches validate_view()."""
+        from core.migrations._benchmark_serving_v3 import VIEWS as BENCHMARK_VIEWS
+
+        with (
+            self.connect(**self._candidate_parameters(database_url, name)) as conn,
+            conn.cursor() as cursor,
+        ):
+            cursor.execute(
+                "SELECT c.relname FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' AND c.relkind = 'v' AND c.relname = ANY(%s)",
+                [sorted(BENCHMARK_VIEWS)],
+            )
+            existing = {str(row[0]) for row in cursor.fetchall()}
+            for view_name, query in BENCHMARK_VIEWS.items():
+                if view_name in existing:
+                    cursor.execute(
+                        sql.SQL(
+                            "CREATE OR REPLACE VIEW public.{} WITH (security_barrier=true) AS "
+                        ).format(sql.Identifier(view_name))
+                        + sql.SQL(query)
+                    )
 
     def inspect_candidate(self, database_url: str, name: str) -> CandidateCensus:
         parameters = self._candidate_parameters(database_url, name)
@@ -2262,12 +2288,14 @@ class CandidateProcessor:
             candidate.name, "normalize_collection_run_jobs", "--purpose=metric"
         )
         if self.serving_role:
+            self.adapter.reinstall_benchmark_views(self.target_url, candidate.name)
             self._run_django(
                 candidate.name,
                 "configure_geolocation_serving_access",
                 "--role",
                 self.serving_role,
             )
+            print("[staging_refresh] stage=serving_grants_done", file=sys.stderr, flush=True)
         census = self.adapter.inspect_candidate(self.target_url, candidate.name)
         self.validate(candidate, census)
         evidence: dict[str, object] = {
