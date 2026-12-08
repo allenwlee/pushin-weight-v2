@@ -411,7 +411,10 @@ def test_saved_ernie_posts_reach_chart_without_review(hf_source, chart, client, 
     [update] = read_publication_findings(replay.WEIGHTS)
     claim = models.EventDossierClaim.objects.get(pk=update["anchor_claim_id"])
     event = claim.event_dossier_source.event_dossier
-    assert event.current_review_id is None
+    # Ordinary intake records its conclusion as a non-binding review; the chart
+    # must still be reached without any binding (study or human) review.
+    from core.event_dossiers import binding_review
+    assert binding_review(event) is None
     product = models.Product.objects.get(repo_id=replay.PREVIEW)
     replay.assert_catalog_mappings({
         repo: models.Product.objects.get(repo_id=repo).pk

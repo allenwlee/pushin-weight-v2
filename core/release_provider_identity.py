@@ -488,6 +488,10 @@ def bind_corroborated_hf_capture(claim, finding, dossier, *, require_parameter_v
     namespace = observation.source_identifier.split("/", 1)[0]
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         return None
+    if not direct and not require_parameter_variant:
+        from core.reported_hosted_model_versions import saved_hosted_repository
+
+        direct = saved_hosted_repository(claim, finding) == observation.source_identifier
     if not direct:
         documents = list(linked_model_repository_evidence(claim, card_locator=card_url).filter(source_archive_id__isnull=False)[:3])
         evidence = {row.scope_key.rsplit(":", 1)[-1]: row for row in documents}
@@ -637,9 +641,40 @@ def reported_product_repo(release, product, source, *, allow_owned_coordinate=Fa
                 product.display_name or ""
             ):
                 found[repo.casefold()] = repo
+    if source == "hf":
+        # A first-party press release can link an offering name to a differently
+        # spelled Hub repository. Its checked article bytes and exact Product are
+        # independent of the reporting Post and do not require a known launch day.
+        from django.db.models import Exists, OuterRef
+
+        from core.product_release_publisher_articles import VERSION
+
+        article = models.EventDossierClaim.objects.filter(
+            event_dossier_source_id=OuterRef("event_dossier_source_id"), source_locator=OuterRef("source_locator"),
+            source_archive_id=OuterRef("source_archive_id"), reported_brand_id=release.brand_id,
+            assertion_text=product.display_name, extraction_version=VERSION,
+        )
+        native = models.EventDossierClaim.objects.filter(
+            Exists(article), event_dossier_source__event_dossier_id=release.dossier_id,
+            scope_key__startswith="official-hf-model:", extraction_version="pulse-publisher-source-v1",
+            source_archive__capture_kind="release_document", reported_product=product, reported_brand_id=release.brand_id,
+        ).order_by().values_list("scope_key", flat=True).distinct()[:2]
+        for scope in native:
+            repo = scope.removeprefix("official-hf-model:")
+            if _repo_from_hf_url("https://huggingface.co/" + repo) == repo:
+                found[repo.casefold()] = repo
+                cited_hf = True
     if len(found) == 1:
         return next(iter(found.values()))
     if source == "hf" and allow_owned_coordinate and has_source and not cited_hf:
+        from core.product_release_document_models import PENDING_WEIGHTS
+        from core.product_release_document_models import VERSION as document_version
+
+        if models.EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier_id=release.dossier_id, reported_product=product,
+            extraction_version=document_version, scope_key__startswith=PENDING_WEIGHTS,
+        ).exists():
+            return None
         if models.EventDossierClaim.objects.filter(
             event_dossier_source__event_dossier_id=release.dossier_id,
             reported_product=product,

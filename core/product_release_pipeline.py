@@ -13,6 +13,9 @@ from django.db import connection, transaction
 
 from core import models
 from core.event_dossiers import (
+    binding_review,
+    binding_review_id,
+    binding_reviews,
     ClaimDecision,
     ProductReleaseInput,
     _digest,
@@ -188,22 +191,23 @@ def _named_announcement_dossier(source, candidate):
     target = models.EventDossier.objects.get(pk=target_id)
     matching_claims = [claim_id for pk, scope, claim_id in claims
                        if canonical[pk] == target_id and scope.rsplit("/", 1)[-1].casefold() == normalized]
-    if not matching_claims and target.current_review_id:
+    target_review = binding_review(target)
+    if not matching_claims and target_review:
         # A reviewed Product's exact repository name can retain punctuation
         # lost by an older release-identity slug. It is still only an identity
         # match; the review must have accepted this source's announcement.
         repo = models.ProductReleaseDetail.objects.filter(
-            review_id=target.current_review_id
+            review_id=target_review.pk
         ).values_list("product__repo_id", flat=True).first()
         if repo and repo.rsplit("/", 1)[-1].casefold() == normalized:
             matching_claims = [claim_id for pk, _, claim_id in claims if canonical[pk] == target_id]
     if not matching_claims:
         return None
-    if target.current_review_id and not models.EventDossierReviewClaim.objects.filter(
-        review_id=target.current_review_id, claim_id__in=matching_claims, disposition="accepted"
+    if target_review and not models.EventDossierReviewClaim.objects.filter(
+        review_id=target_review.pk, claim_id__in=matching_claims, disposition="accepted"
     ).exists():
         return None
-    return target_id, target.current_review_id
+    return target_id, target_review.pk if target_review else None
 
 
 @transaction.atomic
@@ -226,7 +230,7 @@ def recover_prior_publisher_announcement(*, dossier, product, finding, post, ori
            for value in (finding.get("version"), finding.get("variant"))):
         return
     dossier = models.EventDossier.objects.select_for_update().get(pk=dossier.pk)
-    if dossier.current_review_id or dossier.merged_into_id:
+    if binding_review(dossier) or dossier.merged_into_id:
         return
     official = models.BrandAccount.objects.filter(brand_id=product.brand_id, role_id="official").values("account_id")
     candidates = (models.Post.objects.filter(author_id__in=official, created_at__lte=post.created_at,
@@ -651,6 +655,8 @@ def _copy_claim(claim, source_id):
         reported_brand_id=claim.reported_brand_id,
         reported_candidate_id=claim.reported_brand_discovery_candidate_id,
         reported_product_id=claim.reported_product_id,
+        reported_relationship_type_id=claim.reported_relationship_type_id,
+        related_offering_name=claim.related_offering_name,
         source_archive_id=claim.source_archive_id,
         release_maturity_id=claim.release_maturity_reference_id,
     )
@@ -680,8 +686,9 @@ def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post
         raise ValueError("A dossier merge cannot be reassigned")
     if guard_unreviewed_post is not None or guard_consolidated_update_posts is not None:
         latest = source.intake_decisions.order_by("-recorded_at", "-pk").first()
-        if (target.current_review_id != guard_target_review_id
-                or source.current_review_id or source.reviews.exists()
+        # The guard names the target's binding review; a machine provisional review is "none".
+        if (binding_review_id(target) != guard_target_review_id
+                or binding_review(source) or binding_reviews(source).exists()
                 or latest and latest.outcome in {"non_release", "scam"}):
             raise ValueError("source dossier is not safe for automatic reconciliation")
         post_sources = source.sources.filter(post_id__isnull=False)
@@ -731,8 +738,14 @@ def review_release(
     evidence_cutoff_at,
     state="provisional",
     significance_score=None,
+    method_version=METHOD,
 ):
-    """Complete an assessed release; strong claims need explicit ownership proof."""
+    """Complete an assessed release; strong claims need explicit ownership proof.
+
+    `method_version` names the writer. The study import keeps the default; ordinary
+    intake passes a value in `core.event_dossiers.MACHINE_REVIEW_METHOD_VERSIONS` so
+    its provisional reviews do not bind.
+    """
     event = canonical_dossier(dossier_id)
     event = models.EventDossier.objects.select_for_update().get(pk=event.pk)
     claims = list(
@@ -827,7 +840,7 @@ def review_release(
         review_state=state,
         evidence_cutoff_at=evidence_cutoff_at,
         reviewed_at=evidence_cutoff_at,
-        method_version=METHOD,
+        method_version=method_version,
         actor=actor,
         reason=reason,
         claims=[

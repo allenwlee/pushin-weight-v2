@@ -59,8 +59,12 @@ class MappingConflict(ValueError):
 
 def current_claim_support(unreviewed):
     """Before review use the writer's qualified evidence; thereafter use its current decision."""
+    from core.event_dossiers import unbound_review_q
+
+    # A machine provisional review is not a decision; the writer's own evidence
+    # keeps counting until a binding review disposes of each claim.
     return (
-        Q(event_dossier_source__event_dossier__current_review_id__isnull=True) & unreviewed
+        unbound_review_q("event_dossier_source__event_dossier__current_review") & unreviewed
         | Q(review_decisions__disposition="accepted",
             review_decisions__review_id=F("event_dossier_source__event_dossier__current_review_id"),
             event_dossier_source__event_dossier__current_review__review_state="confirmed")

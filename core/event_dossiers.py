@@ -43,6 +43,105 @@ class StaleReview(ValueError):
     """The caller's review base or evidence cutoff is no longer current."""
 
 
+# Reviews that ordinary Pulse intake writes itself, identified by method_version.
+# Study-imported and human reviews use other method versions.
+INTAKE_REVIEW_METHOD = "pulse-intake-review-v1"
+MACHINE_REVIEW_METHOD_VERSIONS = frozenset({INTAKE_REVIEW_METHOD})
+# A machine review in one of these states records a conclusion without authority.
+NON_BINDING_REVIEW_STATES = frozenset({"provisional", "unresolved"})
+
+
+def review_is_binding(review) -> bool:
+    """Whether a current review changes reader, recovery and identity behavior.
+
+    Study-imported and human reviews bind in every state. A review that ordinary
+    intake wrote binds only once confirmed; its provisional or unresolved
+    conclusion is stored but behaves like no review at every gate.
+    """
+    if review is None:
+        return False
+    return not (
+        review.method_version in MACHINE_REVIEW_METHOD_VERSIONS
+        and review.review_state in NON_BINDING_REVIEW_STATES
+    )
+
+
+def binding_review(dossier):
+    """The dossier's current review when it binds, else None."""
+    if not dossier.current_review_id:
+        return None
+    review = dossier.current_review
+    return review if review_is_binding(review) else None
+
+
+def binding_review_id(dossier):
+    """The binding current review's id, or None (lineage keys its wakeups on this)."""
+    review = binding_review(dossier)
+    return review.pk if review is not None else None
+
+
+def binding_reviews(dossier):
+    """Reviews on this dossier that carry authority, current or superseded."""
+    return dossier.reviews.exclude(
+        method_version__in=sorted(MACHINE_REVIEW_METHOD_VERSIONS),
+        review_state__in=sorted(NON_BINDING_REVIEW_STATES),
+    )
+
+
+def _field(prefix, name):
+    return f"{prefix}__{name}" if prefix else name
+
+
+def _non_binding_review_ids():
+    from core.models import EventDossierReview
+
+    return EventDossierReview.objects.filter(
+        method_version__in=sorted(MACHINE_REVIEW_METHOD_VERSIONS),
+        review_state__in=sorted(NON_BINDING_REVIEW_STATES),
+    ).values("pk")
+
+
+def binding_review_fields_q(prefix="current_review"):
+    """Field-level form of ``binding_review_q`` for a review already joined (FilteredRelation,
+    or "" on the review itself). It follows the review link, so never combine it with a row lock."""
+    from django.db.models import Q
+
+    non_binding = Q(**{
+        _field(prefix, "method_version__in"): sorted(MACHINE_REVIEW_METHOD_VERSIONS),
+        _field(prefix, "review_state__in"): sorted(NON_BINDING_REVIEW_STATES),
+    })
+    present = Q(**{f"{prefix}__isnull": False}) if prefix else Q()
+    return present & ~non_binding
+
+
+def binding_review_q(prefix="current_review"):
+    """Rows whose current review binds; prefix is the ORM path to the review link.
+
+    Compares the link column against a subquery instead of joining the review, so the
+    predicate is safe inside ``select_for_update()`` (PostgreSQL cannot lock the nullable
+    side of an outer join).
+    """
+    from django.db.models import Q
+
+    if not prefix:
+        return binding_review_fields_q("")
+    return Q(**{f"{prefix}__isnull": False}) & ~Q(**{f"{prefix}__in": _non_binding_review_ids()})
+
+
+def unbound_review_q(prefix="current_review"):
+    """Rows with no binding current review: none, or a machine non-binding one. Join-free."""
+    from django.db.models import Q
+
+    return Q(**{f"{prefix}__isnull": True}) | Q(**{f"{prefix}__in": _non_binding_review_ids()})
+
+
+def binding_review_sql(alias):
+    """SQL predicate for a joined event_dossier_reviews row that binds."""
+    methods = ", ".join(f"'{m}'" for m in sorted(MACHINE_REVIEW_METHOD_VERSIONS))
+    states = ", ".join(f"'{s}'" for s in sorted(NON_BINDING_REVIEW_STATES))
+    return f"({alias}.method_version NOT IN ({methods}) OR {alias}.review_state NOT IN ({states}))"
+
+
 @dataclass(frozen=True)
 class ClaimDecision:
     claim_id: UUID
@@ -193,6 +292,8 @@ def add_claim(
     reported_brand_id: str | None = None,
     reported_candidate_id: int | None = None,
     reported_product_id: int | None = None,
+    reported_relationship_type_id: int | None = None,
+    related_offering_name: str | None = None,
     source_archive_id=None,
     release_maturity_id=None,
 ) -> EventDossierClaim:
@@ -253,6 +354,13 @@ def add_claim(
         if type(reported_product_id) is not int or reported_product_id <= 0:
             raise ValueError("Reported Product must use a positive Product ID")
         values["reported_product_id"] = reported_product_id
+    if (reported_relationship_type_id is None) != (related_offering_name is None):
+        raise ValueError("A reported relationship needs both a type and a related offering")
+    if reported_relationship_type_id is not None:
+        if not isinstance(related_offering_name, str) or not related_offering_name.strip():
+            raise ValueError("A reported relationship needs the source's related offering name")
+        values["reported_relationship_type_id"] = reported_relationship_type_id
+        values["related_offering_name"] = related_offering_name
     if source_archive_id is not None:
         values["source_archive_id"] = source_archive_id
     if release_maturity_id is not None:
@@ -375,9 +483,17 @@ def complete_review(
         if expected_current_review_id is not None
         else None
     )
-    if event.current_review_id != expected:
+    previous = event.current_review if event.current_review_id else None
+    if expected is None and previous is not None and not review_is_binding(previous):
+        # The caller believes the dossier is unreviewed. In the binding sense it is: a machine
+        # provisional review behaves like no review at every gate, so it is superseded here.
+        pass
+    elif event.current_review_id != expected:
         raise StaleReview("The current dossier review changed; reassess this evidence")
-    previous = event.current_review
+    if previous and review_is_binding(previous) and not review_is_binding(
+        EventDossierReview(method_version=method_version, review_state=review_state)
+    ):
+        raise ValueError("A machine review without authority cannot supersede a binding review")
     if previous and evidence_cutoff_at < previous.evidence_cutoff_at:
         raise StaleReview("An older evidence cutoff cannot replace the current review")
     evidence = list(
@@ -458,7 +574,9 @@ def complete_review(
                 packet = _read_pulse_packet(candidate)
                 if not _resolved_anchor_product(candidate, event, packet=packet):
                     continue
-            register_lineage_wakeup(parent_claim_id=candidate.pk, cause_review_id=saved.pk,
+            # Lineage keys its wakeup on the binding review; a machine review is "unreviewed".
+            register_lineage_wakeup(parent_claim_id=candidate.pk,
+                                    cause_review_id=saved.pk if review_is_binding(saved) else None,
                                     budgets=WAKEUP_BUDGETS, only_if_dependents=True)
             break
     return saved
@@ -534,9 +652,14 @@ def read_current_evidence(dossier_id) -> dict:
         ).order_by("recorded_at", "id")
     )
     sources = list(event.sources.order_by("id"))
+    bound = binding_review(event)
     return {
         "dossier": dossier,
+        # The raw pointer stays visible for operators; readers that mean "has this
+        # dossier been reviewed" use the binding review (a machine provisional
+        # intake conclusion is not a completed review).
         "current_review_id": str(event.current_review_id) if event.current_review_id else None,
+        "binding_review_id": str(bound.pk) if bound is not None else None,
         "claims": [_claim_columns(claim) for claim in claims],
         "sources": [_columns(source) for source in sources],
     }

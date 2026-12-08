@@ -22,7 +22,7 @@ METADATA_FILES = frozenset(
 )
 NAME = r"[A-Za-z0-9_.-]{1,100}"
 ENDPOINT = re.compile(
-    rf"/(?:users/{NAME}|(?:orgs|users)/{NAME}/repos|repos/{NAME}/{NAME}(?:/(?:releases(?:/[1-9][0-9]*/assets)?|tags|commits|git/trees/[0-9a-f]{{40,64}}|contents/(?:README\.md|config\.json|model_index\.json|generation_config\.json)))?|repositories/[1-9][0-9]*/(?:releases(?:/[1-9][0-9]*/assets)?|tags|commits))"
+    rf"/(?:users/{NAME}|(?:orgs|users)/{NAME}/repos|repos/{NAME}/{NAME}(?:/(?:releases(?:/[1-9][0-9]*/assets)?|tags|commits|pulls/[1-9][0-9]*|git/trees/[0-9a-f]{{40,64}}|contents/(?:README\.md|config\.json|model_index\.json|generation_config\.json|(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.pdf)))?|repositories/[1-9][0-9]*/(?:releases(?:/[1-9][0-9]*/assets)?|tags|commits|pulls/[1-9][0-9]*))"
 )
 
 
@@ -36,6 +36,8 @@ class GitHubResponse:
     retry_at: datetime | None = None
     observed_at: datetime | None = None
     collection_request_id: str | None = None
+    body: bytes | None = None
+    location: str | None = None
 
 
 class GitHubMetadataClient:
@@ -85,7 +87,7 @@ class GitHubMetadataClient:
                 )
         return url
 
-    def get(self, url, *, params=None, etag=None, pagination_paths=None, read_pagination=True):
+    def get(self, url, *, params=None, etag=None, pagination_paths=None, read_pagination=True, retain_body=False):
         self.checked_url(url)
         headers = {
             "Accept": "application/vnd.github+json",
@@ -207,6 +209,8 @@ class GitHubMetadataClient:
                     retry_at,
                     now,
                     str(receipt.pk) if receipt else None,
+                    body if retain_body and status == 200 else None,
+                    response.headers.get("location") if retain_body and status in {301, 308} else None,
                 )
         except httpx.HTTPError as exc:
             if receipt:

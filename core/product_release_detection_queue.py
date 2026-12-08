@@ -385,6 +385,13 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                         ).update(retry_at=timezone.now() + timedelta(minutes=5))
                         continue
                     outcomes = [resolve_saved_release_finding(claim_id=row["anchor_claim_id"]) for row in findings]
+                    # Smart-Matcher stage 5c (R6, once per release at discovery): triage the
+                    # release's gaps, schedule the one delayed re-check for expected open
+                    # weights, and link earlier descriptions this name explains.
+                    from core.smart_matcher import follow_up_saved_finding
+
+                    for row, outcome in zip(findings, outcomes):
+                        follow_up_saved_finding(row["anchor_claim_id"], outcome.get("product_id"))
                     unresolved = sum(row["status"] == "unresolved" for row in outcomes)
                     result["unresolved"] += unresolved
                     candidate_count = len(findings)
@@ -414,11 +421,17 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                     if remaining_seconds < 1:
                         more_remaining = True
                         break
-                    association = reconcile_product_release_events(
-                        claim_id=row["anchor_claim_id"], candidate_limit=DEFAULT_DRAIN_LIMIT, max_merges=1,
-                        claim_limit=DEFAULT_DRAIN_LIMIT,
-                        max_seconds=min(5, int(remaining_seconds)),
-                    )
+                    try:
+                        association = reconcile_product_release_events(
+                            claim_id=row["anchor_claim_id"], candidate_limit=DEFAULT_DRAIN_LIMIT, max_merges=1,
+                            claim_limit=DEFAULT_DRAIN_LIMIT,
+                            max_seconds=min(5, int(remaining_seconds)),
+                        )
+                    except TimeoutError:
+                        # Out of reconciliation time, not a processing error: leave the
+                        # saved post due for the next drain without an attempt or cooldown.
+                        more_remaining = True
+                        break
                     result["merged"] += len(association["merged_ids"])
                     merged_for_post += len(association["merged_ids"])
                     more_remaining |= association["more_remaining"]

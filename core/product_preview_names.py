@@ -5,6 +5,7 @@ import re
 from django.db.models import F, OuterRef, Q, Subquery
 from django.utils import timezone
 
+from core.event_dossiers import unbound_review_q
 from core.models import (
     BrandAccount,
     EventDossierClaim,
@@ -143,7 +144,7 @@ def _disclosures(brand_id, as_of, strict):
             recorded_at__lte=as_of, event_dossier_source__linked_at__lte=as_of
         )
     return claims.filter(
-        Q(event_dossier_source__event_dossier__current_review__isnull=True)
+        unbound_review_q("event_dossier_source__event_dossier__current_review")
         | Q(
             review_decisions__review=F(
                 "event_dossier_source__event_dossier__current_review"

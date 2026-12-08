@@ -255,15 +255,16 @@ def _source_still_supports(claim, packet):
 
 
 def _selected_release_anchors(value):
+    from django.db.models import Q
     from core.classified_product_releases import read_publication_findings
     from core.models import EventDossierClaim
 
     claims = (
         EventDossierClaim.objects.filter(
+            Q(scope_key__startswith="pulse-finding-v1:", claim_kind_reference__code="release_report")
+            | Q(scope_key__startswith="pulse-name-v1:", claim_kind_reference__code="release_context"),
             assertion_text__iexact=value,
-            scope_key__startswith="pulse-finding-v1:",
             extraction_version__startswith="pulse-classified-findings-v1:",
-            claim_kind_reference__code="release_report",
             event_dossier_source__post__isnull=False,
             event_dossier_source__event_dossier__merged_into__isnull=True,
         )
@@ -272,17 +273,27 @@ def _selected_release_anchors(value):
         )
         .order_by("event_dossier_source__post_id", "pk")
     )
+    seen_anchors = set()
     for post_id, candidates in groupby(
         claims.iterator(), key=lambda c: c.event_dossier_source.post_id
     ):
-        selected = {
-            row["anchor_claim_id"]: row
-            for row in read_publication_findings(post_id) or ()
-        }
+        selected_rows = list(read_publication_findings(post_id) or ())
+        by_key = {row["finding"]["finding_key"]: row for row in selected_rows}
         for claim in candidates:
-            packet = selected.get(str(claim.pk))
-            if packet and _source_still_supports(claim, packet):
-                yield claim, packet
+            finding_key = claim.scope_key.split(":", 1)[1]
+            packet = by_key.get(finding_key)
+            if not packet or packet["anchor_claim_id"] in seen_anchors:
+                continue
+            anchor = (
+                claim
+                if str(claim.pk) == packet["anchor_claim_id"]
+                else EventDossierClaim.objects.select_related(
+                    "event_dossier_source__post", "event_dossier_source__event_dossier"
+                ).filter(pk=packet["anchor_claim_id"]).first()
+            )
+            if anchor is not None and _source_still_supports(anchor, packet):
+                seen_anchors.add(packet["anchor_claim_id"])
+                yield anchor, packet
 
 
 def _identify_saved_release(claim):

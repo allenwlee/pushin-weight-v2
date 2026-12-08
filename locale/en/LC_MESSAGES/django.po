@@ -711,3 +711,42 @@ msgstr "Source date"
 #: monitor/templates/monitor/_single_brand_chart.html
 msgid "Data through"
 msgstr "Data through"
+
+msgid "Release chart"
+msgstr "Release chart"
+
+msgid "View chart"
+msgstr "View chart"
+
+msgid "Release evidence"
+msgstr "Release evidence"
+
+msgid "Chart is pending product identity and a usable release date."
+msgstr "Chart is pending product identity and a usable release date."
+
+msgid "New release"
+msgstr "New release"
+
+msgid "Historical release"
+msgstr "Historical release"
+
+msgid "Availability update"
+msgstr "Availability update"
+
+msgid "Release type pending"
+msgstr "Release type pending"
+
+msgid "Supported date"
+msgstr "Supported date"
+
+msgid "Reasoning setting"
+msgstr "Reasoning setting"
+
+msgid "Confirmed in dossier review"
+msgstr "Confirmed in dossier review"
+
+msgid "Chart values"
+msgstr "Chart values"
+
+msgid "Verified product mentions"
+msgstr "Verified product mentions"

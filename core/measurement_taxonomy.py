@@ -25,7 +25,22 @@ from core.models import (
 )
 from core.product_vocabulary import category_ancestry, relationship_type_id
 
-RELATIONS = {"new_version", "finetune", "adapter", "quantized", "merge"}
+RELATIONS = {
+    "new_version",
+    "finetune",
+    "adapter",
+    "quantized",
+    "merge",
+    "available_on",
+    "removed_from",
+    "hosts",
+    "removes_access_to",
+    "tier_of",
+    "integrates_with",
+    "documents",
+    "runs",
+    "installs",
+}
 
 
 def digest(value):

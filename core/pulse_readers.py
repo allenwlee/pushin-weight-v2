@@ -17,6 +17,7 @@ from django.core import signing
 from django.db.models import (
     BinaryField,
     BooleanField,
+    Case,
     Count,
     Exists,
     F,
@@ -27,12 +28,14 @@ from django.db.models import (
     Subquery,
     TextField,
     Value,
+    When,
     Window,
 )
-from django.db.models.functions import Coalesce, NullIf, RowNumber, Substr
+from django.db.models.functions import Coalesce, Concat, NullIf, RowNumber, Substr
 from django.utils import timezone
 
 from core.collection_capture import read_document
+from core.event_dossiers import binding_review_fields_q, binding_review_sql
 from core.models import (
     Brand,
     BrandCompany,
@@ -169,8 +172,9 @@ def _count(queryset, group, field="pk", *, distinct=False):
 
 
 def _review_before(dossier_id, cutoff):
+    """The latest binding review at the cutoff. A machine provisional review is not one."""
     return EventDossierReview.objects.filter(
-        event_dossier_id=dossier_id, recorded_at__lte=cutoff,
+        binding_review_fields_q(""), event_dossier_id=dossier_id, recorded_at__lte=cutoff,
     ).order_by("-revision").values("pk")[:1]
 
 
@@ -185,26 +189,59 @@ def _events(cutoff):
         event_dossier_source__event_dossier_id=OuterRef("pk"), recorded_at__lte=cutoff,
         event_dossier_source__linked_at__lte=cutoff,
     )
-    # Legacy intake reports store the name directly. Classified findings also
-    # contain release_report prose; only their finding anchor stores the name.
+    # Legacy intake reports store the name directly. Classified findings store
+    # the offering name on pulse-name-v1:<key> (falling back to the finding
+    # anchor for older dossiers written before the name projection existed).
+    has_name_projection = Exists(
+        EventDossierClaim.objects.filter(
+            recorded_at__lte=cutoff,
+            event_dossier_source__linked_at__lte=cutoff,
+            event_dossier_source_id=OuterRef("event_dossier_source_id"),
+            extraction_version=OuterRef("extraction_version"),
+            claim_kind_reference__code="release_context",
+            scope_key=Concat(
+                Value("pulse-name-v1:"),
+                Substr(OuterRef("scope_key"), len("pulse-finding-v1:") + 1),
+            ),
+        )
+    )
     reports = claims.filter(
-        ~Q(extraction_version__startswith="pulse-classified-findings-")
+        (
+            ~Q(extraction_version__startswith="pulse-classified-findings-")
+            & Q(claim_kind_reference__code="release_report")
+        )
         | Q(
             extraction_version__startswith="pulse-classified-findings-v1:",
-            scope_key__startswith="pulse-finding-v1:",
+            scope_key__startswith="pulse-name-v1:",
+            claim_kind_reference__code="release_context",
+        )
+        | (
+            Q(
+                extraction_version__startswith="pulse-classified-findings-v1:",
+                scope_key__startswith="pulse-finding-v1:",
+                claim_kind_reference__code="release_report",
+            )
+            & ~has_name_projection
         ),
-        claim_kind_reference__code="release_report",
         source_archive__capture_kind="product_release_intake",
         source_archive__encoding="selected-json-canonical-v1",
     )
     # Merging a corrected dossier preserves its older source claims. Count only
     # the names still selected on that post; independent legacy reports remain.
+    finding_key_expr = Case(
+        When(
+            scope_key__startswith="pulse-name-v1:",
+            then=Substr("scope_key", len("pulse-name-v1:") + 1),
+        ),
+        default=Substr("scope_key", len("pulse-finding-v1:") + 1),
+        output_field=TextField(),
+    )
     reports = reports.alias(current_keys=Subquery(
         _latest_release_manifest(OuterRef("event_dossier_source__post_id"), cutoff=cutoff)
     )).filter(
         ~Q(extraction_version__startswith="pulse-classified-findings-v1:")
         | Q(current_keys__isnull=True)
-        | Q(Func(F("current_keys"), Substr("scope_key", len("pulse-finding-v1:") + 1),
+        | Q(Func(F("current_keys"), finding_key_expr,
                  function="jsonb_exists", output_field=BooleanField()))
     )
     # Only these explicit writer conventions name the released subject. HF
@@ -241,7 +278,7 @@ def _events(cutoff):
         event_dossier_id=OuterRef("pk"), recorded_at__lte=cutoff,
     ).order_by("-recorded_at", "-pk")
     return EventDossier.objects.annotate(
-        snapshot_review=FilteredRelation("reviews", condition=Q(reviews__recorded_at__lte=cutoff))
+        snapshot_review=FilteredRelation("reviews", condition=Q(reviews__recorded_at__lte=cutoff) & binding_review_fields_q("reviews"))
     ).filter(Q(snapshot_review__isnull=True) | Q(snapshot_review__pk=Subquery(_review_before(OuterRef("pk"), cutoff)))).filter(
         event_kind_reference__code="product_release", merged_into__isnull=True
     ).annotate(
@@ -855,7 +892,7 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
                 FROM with_date JOIN inventory d ON d.id=with_date.event_dossier_id
                 LEFT JOIN LATERAL (
                     SELECT id, recorded_at, review_state FROM event_dossier_reviews
-                    WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s
+                    WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s AND __BINDING_REVIEW_SQL__
                     ORDER BY revision DESC LIMIT 1
                 ) r ON true
             ), dates AS MATERIALIZED (
@@ -999,7 +1036,7 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
           ) timeline
           WHERE (%(clock)s::timestamptz IS NULL OR (dated,clock,id) < (%(dated)s,%(clock)s,%(id)s::uuid))
           ORDER BY dated DESC, clock DESC, id DESC LIMIT %(limit)s
-        """, {"ceiling": ceiling, "clock": after[0] if after else None,
+        """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews")), {"ceiling": ceiling, "clock": after[0] if after else None,
               "id": after[1] if after else None, "limit": limit, "dated": bool(dated),
               "legacy": after is not None and dated is None})
         return cursor.fetchall()

@@ -1976,16 +1976,20 @@ def _merge_corrected_version_dossier(post, current):
     if not space or not any(_versioned_handle_name(a["source_excerpt"], version, handle) == name
                             for a in finding["assertions"]):
         return
+    from core.event_dossiers import binding_reviews, unbound_review_q
+
     previous = EventDossierClaim.objects.filter(
+        unbound_review_q("event_dossier_source__event_dossier__current_review"),
         event_dossier_source__post=post,
         event_dossier_source__event_dossier__merged_into__isnull=True,
-        event_dossier_source__event_dossier__current_review__isnull=True,
-        scope_key__startswith="pulse-finding-v1:", assertion_text=version, source_archive__isnull=False,
+        scope_key__startswith="pulse-finding-v1:", source_archive__isnull=False,
     ).exclude(event_dossier_source__event_dossier_id=current["dossier_id"]).select_related(
         "source_archive", "event_dossier_source__event_dossier",
     )
     for anchor in previous:
         prior = _read_pulse_packet(anchor)["finding"]
+        if prior["observed_name"] != version:
+            continue
         def witness(row):
             return {(a["source_locator"], a["source_excerpt"], a["claim_kind"], a.get("access_channel"))
                     for a in row["assertions"]}
@@ -1994,7 +1998,7 @@ def _merge_corrected_version_dossier(post, current):
                 or prior.get("brand_id") and finding.get("brand_id") and prior["brand_id"] != finding["brand_id"]):
             continue
         dossier = anchor.event_dossier_source.event_dossier
-        if (dossier.sources.exclude(post_id=post.pk).exists() or dossier.reviews.exists()
+        if (dossier.sources.exclude(post_id=post.pk).exists() or binding_reviews(dossier).exists()
                 or dossier.sources.filter(claims__reported_product__isnull=False).exists()
                 or dossier.sources.filter(claims__scope_key__startswith="pulse-finding-v1:").exclude(
                     pk=anchor.event_dossier_source_id).exists()

@@ -14,6 +14,7 @@ from urllib.parse import urljoin, urlsplit
 
 from core.product_identity_locks import hf_offering_key as _offering_key
 from core.product_verification import _repo_from_hf_url
+from core.event_dossiers import binding_review
 from core.smart_identifier import publisher_name_match
 
 
@@ -568,7 +569,7 @@ def _issuer_article(page, product, handle, publisher, url):
     return matches.pop() if len(matches) == 1 else None
 
 
-def _fetch_publisher_html(url, budget, request_count):
+def _fetch_publisher_html(url, budget, request_count, *, max_bytes=1024 * 1024):
     from urllib3.exceptions import HTTPError
 
     from core.staff_assets.public_fetch import fetch_before_deadline
@@ -577,7 +578,7 @@ def _fetch_publisher_html(url, budget, request_count):
     if budget.remaining < request_count:
         return None
     budget.remaining -= request_count
-    cap = min(1024 * 1024, budget.max_bytes - budget.total_bytes_read)
+    cap = min(max_bytes, budget.max_bytes - budget.total_bytes_read)
     if cap <= 0:
         return None
     try:
@@ -972,7 +973,7 @@ def _retain_quoted_feature_status(anchor, report, finding, now, budget):
         dossier = EventDossier.objects.select_for_update().get(pk=anchor.event_dossier_source.event_dossier_id)
         claims = EventDossierClaim.objects.filter(event_dossier_source__event_dossier=dossier)
         if (
-            dossier.merged_into_id or dossier.current_review_id or proof.exists()
+            dossier.merged_into_id or binding_review(dossier) or proof.exists()
             or not any(current.pk == anchor.pk for current, _ in _active_recovery_anchors(dossier, claims))
         ):
             return False
@@ -1310,7 +1311,7 @@ def _recover_hosted_preview(anchor, finding, issuer, raw, cutoff, budget):
         dossier = EventDossier.objects.select_for_update().get(pk=anchor.event_dossier_source.event_dossier_id)
         claims = EventDossierClaim.objects.filter(event_dossier_source__event_dossier=dossier)
         if (
-            dossier.merged_into_id or dossier.current_review_id
+            dossier.merged_into_id or binding_review(dossier)
             or saved.filter(extraction_version=claim["extraction_version"]).exists()
             or not any(current.pk == anchor.pk for current, _ in _active_recovery_anchors(dossier, claims))
         ):
@@ -1328,10 +1329,13 @@ def _recover_hosted_preview(anchor, finding, issuer, raw, cutoff, budget):
 
         remaining = budget.deadline - budget.clock()
         if remaining > 0:
-            reconcile_product_release_events(
-                claim_id=anchor.pk, candidate_limit=DEFAULT_DRAIN_LIMIT,
-                claim_limit=DEFAULT_DRAIN_LIMIT, max_merges=1, max_seconds=min(5, remaining),
-            )
+            try:
+                reconcile_product_release_events(
+                    claim_id=anchor.pk, candidate_limit=DEFAULT_DRAIN_LIMIT,
+                    claim_limit=DEFAULT_DRAIN_LIMIT, max_merges=1, max_seconds=min(5, remaining),
+                )
+            except TimeoutError:
+                pass  # The publisher evidence is saved; the detection drain reconciles later.
     return True
 
 
@@ -1504,7 +1508,7 @@ def _retain_official_github_post(
                 or not official.exists()
             ):
                 return False
-            if current.current_review_id:
+            if binding_review(current):
                 from core.release_chart_handoff import resolve_catalog_release
 
                 try:
@@ -1574,7 +1578,7 @@ def _record_source(
         )
         if (
             dossier.merged_into_id
-            or dossier.current_review_id
+            or binding_review(dossier)
             or not any(
                 row["anchor_claim_id"] == str(anchor.pk)
                 and replay_saved_publisher(row["finding"], report) == finding
@@ -1910,7 +1914,7 @@ def _recover_card_owner(anchor, finding, report, budget, now):
                 pk=anchor.event_dossier_source.event_dossier_id
             )
             if (
-                d.current_review_id
+                binding_review(d)
                 or d.merged_into_id
                 or not any(
                     row["anchor_claim_id"] == str(anchor.pk)
@@ -2058,7 +2062,7 @@ def _confirmed_card_announcement(anchor, report, finding, budget, now):
             continue
         with transaction.atomic():
             dossier = models.EventDossier.objects.select_for_update().get(pk=dossier_id)
-            if dossier.current_review_id or dossier.merged_into_id or not models.PostBrandProduct.objects.filter(
+            if binding_review(dossier) or dossier.merged_into_id or not models.PostBrandProduct.objects.filter(
                 pk=edge.pk, product=product, brand_id=edge.brand_id).exists():
                 return False
             original = saved or persist_x_post(raw)[0]
@@ -2111,7 +2115,7 @@ def recover_release_publisher(
     from core.smart_identifier import brand_label_candidates
     from core.product_release_findings import discussion_only_reason
 
-    if dossier.merged_into_id or (dossier.current_review_id and revisit_saved_articles):
+    if dossier.merged_into_id or (binding_review(dossier) and revisit_saved_articles):
         return False
     claims = EventDossierClaim.objects.filter(
         event_dossier_source__event_dossier=dossier
@@ -2124,6 +2128,22 @@ def recover_release_publisher(
         return False
     for anchor, finding in anchors:
         report = anchor.event_dossier_source.post
+        if budget is not None and not binding_review(dossier) and report and not discussion_only_reason(finding):
+            from core.product_release_document_models import recover_document_model
+            from core.product_release_host_accounts import recover_host_account
+            from core.product_release_preview_articles import recover_preview_article
+            from core.product_release_project_evidence import recover_source_project
+            from core.product_release_publisher_articles import recover_cited_article
+            from core.product_release_native_publishers import recover_native_publisher_model
+            from core.reported_hosted_model_versions import recover_hosted_repository
+
+            if recover_hosted_repository(anchor, finding, budget):
+                return PublisherEvidenceProgress(report.fetched_at)
+            project_progress = recover_source_project(anchor, finding, budget)
+            if (recover_document_model(anchor, finding, budget) or recover_host_account(anchor, finding, budget)
+                    or project_progress or recover_preview_article(anchor, finding, budget)
+                    or recover_cited_article(anchor, finding, budget) or recover_native_publisher_model(anchor, finding, budget)):
+                return PublisherEvidenceProgress(report.fetched_at)
         if (
             not _pulse_finding_allows_repository_search(finding)
             or finding["novelty"]
@@ -2157,11 +2177,11 @@ def recover_release_publisher(
         if citation:
             handle, _ = citation
         if (
-            not dossier.current_review_id and report.is_quote
+            not binding_review(dossier) and report.is_quote
             and _retain_quoted_feature_status(anchor, report, finding, now, budget)
         ):
             return PublisherEvidenceProgress(report.fetched_at)
-        if not issuer and not dossier.current_review_id and report.is_quote:
+        if not issuer and not binding_review(dossier) and report.is_quote:
             from core.product_identity import resolve_saved_release_finding
 
             quoted = _quoted_publisher_status(report, finding)
@@ -2179,12 +2199,15 @@ def recover_release_publisher(
 
                     remaining = int(budget.deadline - budget.clock())
                     if remaining > 0:
-                        reconcile_product_release_events(
-                            claim_id=anchor.pk, candidate_limit=DEFAULT_DRAIN_LIMIT,
-                            claim_limit=DEFAULT_DRAIN_LIMIT, max_merges=1, max_seconds=min(5, remaining),
-                        )
+                        try:
+                            reconcile_product_release_events(
+                                claim_id=anchor.pk, candidate_limit=DEFAULT_DRAIN_LIMIT,
+                                claim_limit=DEFAULT_DRAIN_LIMIT, max_merges=1, max_seconds=min(5, remaining),
+                            )
+                        except TimeoutError:
+                            pass  # Evidence saved; reconciliation resumes on the next drain.
                     return True
-        if not handle and not issuer and not dossier.current_review_id and product and len(product) >= 2:
+        if not handle and not issuer and not binding_review(dossier) and product and len(product) >= 2:
             owner_saved = not proven_hf and _recover_card_owner(anchor, finding, report, budget, now)
             if owner_saved or proven_hf:
                 # A newly qualified account can supply its own announcement in
@@ -2193,10 +2216,10 @@ def recover_release_publisher(
                 if date_saved or owner_saved:
                     return True
         if not handle or not product or len(product) < 2:
-            if (not handle and not dossier.current_review_id
+            if (not handle and not binding_review(dossier)
                     and _recover_cold_quoted_original(anchor, report, finding, issuer, now, budget)):
                 return PublisherEvidenceProgress(report.fetched_at)
-            if product and not handle and not dossier.current_review_id:
+            if product and not handle and not binding_review(dossier):
                 from core.product_release_github_readme import recover_model_link
 
                 if recover_model_link(dossier, product, budget):
@@ -2242,7 +2265,7 @@ def recover_release_publisher(
                 )
             ):
                 return True
-            if proven_hf or dossier.current_review_id:
+            if proven_hf or binding_review(dossier):
                 continue
         verified_articles = {
             post_id

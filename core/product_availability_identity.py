@@ -213,9 +213,11 @@ def saved_upload_source(post, finding, claim_id, dossier):
     if len(matches) != 1:
         return None
     (row,) = matches
+    from core.event_dossiers import unbound_review_q
+
     original_dossier = EventDossier.objects.filter(
+        unbound_review_q(),
         pk=row["dossier_id"],
-        current_review_id__isnull=True,
         merged_into__isnull=True,
     ).first()
     if not original_dossier or not _official_upload(original, row["finding"]):

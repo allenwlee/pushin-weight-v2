@@ -47,8 +47,8 @@ def product_release_document(dossier_id) -> dict[str, Any]:
     post_ids = {source["post_id"] for source in evidence["sources"] if source["post_id"]}
     return {
         "id": str(dossier_id),
-        "review_id": evidence["current_review_id"],
-        "status": "reviewed" if evidence["current_review_id"] else "pending",
+        "review_id": evidence["binding_review_id"],
+        "status": "reviewed" if evidence["binding_review_id"] else "pending",
         "counts": {"dossiers": 1, "claims": len(claims), "posts": len(post_ids)},
         "claims": claims,
         "sources": evidence["sources"],

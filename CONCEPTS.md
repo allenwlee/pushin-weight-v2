@@ -462,6 +462,20 @@ A reviewed link between a provider's identifier and our canonical product, accou
 The link records ownership and evidence; matching display names alone does not establish identity.
 A family repository can support several model versions without making those versions one product.
 
+### Smart-Matcher
+
+The single entry point that resolves a name against our own records instantly, and for a newly discovered release queues one bounded outside search whose match goes through Crosswalk admission.
+Its internal stages are identify (SmartIdentifier), search and connect (Smart-Connector); names it holds are graded confirmed, corroborated or observed by their evidence.
+Each empty field on a release is triaged as fillable, not applicable, blocked or unknown before any search, so a gap always ends with a value or a recorded reason.
+First build (December 8, 2026, `core/smart_matcher.py`): identify links a finding to an existing Product only through a confirmed or corroborated name under the finding's verified brand (a bare token such as "M4" counts only when that brand qualifies it, "MiniMax M4"; a name without a brand is a lead, not a link), or as the observed alias of the one named sibling finding on the same brand and category within six hours; it never creates a Product or calls a provider. The follow-up (gap triage and the re-check) runs from the detection drain after identity, once per release.
+Gap decisions are dated `release_context` claims on the finding's source (`pulse-gap-triage-v1`); the one delayed re-check for expected open weights is a `release-hf-search` collection job linked to the finding claim and due at the earlier of a source-stated weights date or three days after discovery.
+
+### Subscription plan
+
+Commercial terms (price, quota, tier) on top of an access channel such as `hosted_app` or `api`; not a Product and not a channel of its own (owner rule, December 7, 2026).
+A plan is an offering of category `other` whose whole name includes its tier ("Kimi Go", "Higgsfield Plus"); `variant` is a model concept and stays empty on it.
+The model a plan delivers, when the source names it, is its own model-category finding on the same channel, related to the plan as a tier.
+
 ### Collection job
 
 Reviewed instructions for a collection, including its source, scope, schedule and limits.

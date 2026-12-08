@@ -10832,6 +10832,11 @@ class EventDossierClaim(models.Model):
         Product, null=True, blank=True, db_index=False,
         on_delete=models.PROTECT, related_name="dossier_claims",
     )
+    reported_relationship_type = models.ForeignKey(
+        ProductRelationshipType, null=True, blank=True, db_index=False, on_delete=models.PROTECT,
+        related_name="reported_dossier_claims",
+    )
+    related_offering_name = models.TextField(null=True, blank=True)
     release_maturity_reference = models.ForeignKey(
         ReleaseMaturity, db_column="release_maturity_id", null=True, blank=True,
         on_delete=models.PROTECT, related_name="dossier_claims",
@@ -10887,6 +10892,14 @@ class EventDossierClaim(models.Model):
             models.CheckConstraint(
                 condition=models.Q(reported_brand__isnull=True) | models.Q(reported_brand_discovery_candidate__isnull=True),
                 name="ck_ed_claim_one_owner",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(reported_relationship_type__isnull=True, related_offering_name__isnull=True)
+                    | (models.Q(reported_relationship_type__isnull=False, related_offering_name__isnull=False)
+                       & models.Q(related_offering_name__regex=r"\S"))
+                ),
+                name="ck_ed_claim_related_offering",
             ),
             models.CheckConstraint(
                 condition=_ed_time_shape, name="ck_ed_claim_time_shape"

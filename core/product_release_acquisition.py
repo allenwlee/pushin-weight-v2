@@ -63,8 +63,8 @@ def queue_after_commit(claim_id, *, provider="hf", exact_only=False):
     transaction.on_commit(enqueue)
 
 
-def dispatch_due_recovery(*, countdown=None, identity_retry=0):
-    """Wake one bounded recovery task from an existing harvest, when enabled."""
+def dispatch_due_recovery(*, countdown=None, identity_retry=0, dossier_ids=None):
+    """Wake the shared collector after commit, optionally for one new source’s dossiers."""
     import logging
 
     from django.conf import settings
@@ -76,7 +76,10 @@ def dispatch_due_recovery(*, countdown=None, identity_retry=0):
         try:
             from monitor.tasks import recover_due_product_releases
 
-            options = {"kwargs": {"identity_retry": identity_retry}} if identity_retry else {}
+            arguments = {"identity_retry": identity_retry} if identity_retry else {}
+            if dossier_ids:
+                arguments["dossier_ids"] = dossier_ids
+            options = {"kwargs": arguments} if arguments else {}
             recover_due_product_releases.apply_async(
                 queue="trend-narratives", retry=False, countdown=countdown, **options,
             )
@@ -1503,7 +1506,7 @@ def _pulse_finding_allows_repository_search(finding):
 
 
 def _source_bound_hf_repo(claim):
-    """Return only a repo explicitly selected by the report and present in its Post."""
+    """Resolve a selected source’s repository through a literal Hub link or its verified provider listing."""
     from core.collection_capture import read_document
     from core.hf_metadata_client import REPO_ID
     from core.product_verification import _repo_from_hf_url, source_repo_evidence
@@ -1534,6 +1537,10 @@ def _source_bound_hf_repo(claim):
             return None
         printed = printed_hf_repositories(post, finding)
         repos = finding_hf_repository_links(post, finding) | printed
+        if not repos and not candidates:
+            from core.reported_hosted_model_versions import saved_hosted_repository
+
+            return saved_hosted_repository(claim, finding)
         if len({repo.casefold() for repo in repos}) != 1:
             return None
         if candidates:
@@ -2151,10 +2158,12 @@ def _retain_pulse_hf_lead(claim, repo):
     if not evidence["exact_hf_repo_link"]:
         from core.classified_product_releases import printed_hf_repositories
         from core.product_release_dossiers import _read_pulse_packet
+        from core.reported_hosted_model_versions import saved_hosted_repository
 
-        printed = printed_hf_repositories(post, _read_pulse_packet(claim)["finding"])
-        if repo.casefold() in {identifier.casefold() for identifier in printed}:
-            # The selected claim already archives this literal reference.
+        finding = _read_pulse_packet(claim)["finding"]
+        printed = printed_hf_repositories(post, finding)
+        if repo.casefold() in {identifier.casefold() for identifier in printed} or saved_hosted_repository(claim, finding) == repo:
+            # The original finding or its provider's catalog claim archives the exact reference.
             return None
         raise ValueError("Exact source-bound repository required")
     packet = {"schema": "pulse-hf-source-link-v1", "post_id": post.pk, "repo_id": repo,

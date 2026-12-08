@@ -32,8 +32,13 @@ from core.product_release_findings import (
     FindingLimits,
     cited_builder,
     cited_publisher_handle,
+    excluded_release_promotion,
     finding_identity,
+    omit_shared_reference_urls,
+    relationship_is_source_supported,
     same_release_names,
+    source_reference_links,
+    source_reference_supported,
 )
 
 OUTPUT_MANIFEST_SCHEMA = "pulse-classified-release-output-v1"
@@ -93,8 +98,9 @@ def _output_manifest(findings):
     # Match the evidence writer's set semantics, including assertion ordering.
     canonical = sorted(
         ({**finding, "assertions": sorted(finding["assertions"], key=_encoded),
-          **({"lineage_evidence": sorted(finding["lineage_evidence"], key=_encoded)}
-             if "lineage_evidence" in finding else {})} for finding in findings),
+          **{field: sorted(finding[field], key=_encoded)
+             for field in ("lineage_evidence", "reference_evidence", "relationship_evidence") if field in finding}}
+         for finding in findings),
         key=lambda finding: finding["finding_key"],
     )
     return validate_output_manifest({
@@ -161,7 +167,9 @@ def _targeted_release_fingerprint(post, tweet, catalog):
     from core.targeted_extraction import _source_urls
     from x_monitor.attribution import _two_role_fingerprint
 
+    campaign = {"release_promotion_excluded": True} if excluded_release_promotion(post, tweet=tweet) else {}
     return hashlib.sha256(_encoded({
+        **campaign,
         "feed_input": _two_role_fingerprint(tweet, tracked_catalog={}),
         "author_handle": tweet.get("author_handle"),
         "author_profile": _material_release_profile(tweet.get("author_profile_evidence")),
@@ -319,11 +327,34 @@ def _saved_locator(post):
     return None
 
 
+def _original_report_details(post, text, finding, limits):
+    from core.release_reporting_windows import source_offer_start
+    from core.reported_hosted_model_versions import reported_hosted_version
+    from core.shared_vocabulary import resolve_time_zone
+
+    if post.is_retweet or post.text != text:
+        return finding
+    finding = reported_hosted_version(post.pk, text, finding, limits)
+    date = source_offer_start(finding, text, post.created_at, limits)
+    # The source wording survives a partially initialized reference catalogue.
+    # A derived local date may be published only with its registered zone.
+    if not date or resolve_time_zone(date["event_timezone"]) is None:
+        return finding
+    # A verifier may already have selected the temporal sentence before its
+    # original author's clock was available. Complete that same fact in place.
+    facts = tuple(a for a in finding["assertions"] if not all(
+        a[key] == date[key] for key in ("claim_kind", "source_locator", "source_excerpt")
+    )) + (date,)
+    key = finding_identity({"kind": "post", "id": post.pk}, assertions=facts,
+                           **{k: finding[k] for k in ("observed_name", "version", "variant")})
+    return {**finding, "assertions": facts, "finding_key": key}
+
+
 def _source_bound_findings(post, tweet, findings):
     if not findings:
         return []
     from core.publisher_accounts import company_attribution_needs_brand_evidence
-    from x_monitor.compressed_classifier import sources
+    from x_monitor.compressed_classifier import RELEASE_LIMITS, sources
 
     passages = {row["id"]: row["text"] for row in sources({
         "source_text": tweet["text"], "english_translation": tweet.get("english_translation"),
@@ -332,6 +363,8 @@ def _source_bound_findings(post, tweet, findings):
     related_ids = {value for value in (post.in_reply_to_id, post.quoted_status_id_id) if value}
     related = {row.pk: row for row in Post.objects.filter(pk__in=related_ids).only("tweet_id", "tweet_url", "tweet_twitter_url")}
     locators = {"post": _saved_locator(post), "translation": _saved_locator(post)}
+    links = source_reference_links(post.text, post.entities)
+    relationship_passages = None
     quote_locators = set()
     context = tweet.get("context") or []
     for index, row in enumerate(context):
@@ -353,6 +386,8 @@ def _source_bound_findings(post, tweet, findings):
             **{key: finding[key] for key in ("observed_name", "version", "variant")})
         if finding["finding_key"] != expected_key:
             raise ValueError("classification_release_source_identity_mismatch")
+        finding = _original_report_details(post, passages["post"], finding, RELEASE_LIMITS)
+        assertions = finding["assertions"]
         mapped = []
         for assertion in assertions:
             key = assertion["source_locator"]
@@ -380,9 +415,47 @@ def _source_bound_findings(post, tweet, findings):
             if key not in passages or relation["source_excerpt"] not in passages[key]:
                 raise ValueError("classification_lineage_evidence_not_supplied")
             lineage.append({**relation, "source_locator": locators.get(key)})
-        output = {key: value for key, value in finding.items() if key not in {"issuer_evidence", "lineage_evidence", "family_evidence"}}
+        optional = {"issuer_evidence", "lineage_evidence", "family_evidence", "reference_evidence",
+                    "relationship_evidence", "reporting_window"}
+        output = {key: value for key, value in finding.items() if key not in optional}
         output["assertions"] = mapped
         name = finding["observed_name"]
+        window = finding.get("reporting_window")
+        if isinstance(window, dict) and window.get("source_locator") == "post" and locators["post"]:
+            from core.release_reporting_windows import reported_interval
+
+            bound_window = {**window, "source_locator": locators["post"]}
+            if reported_interval(bound_window, output, post) is not None:
+                output["reporting_window"] = bound_window
+        references = finding.get("reference_evidence")
+        if locators["post"] and isinstance(references, list) and len(references) <= RELEASE_LIMITS.max_assertions:
+            confirmed = {}
+            for row in references:
+                if (isinstance(row, dict) and set(row) == {"role", "url", "source_locator", "source_excerpt"}
+                        and row["source_locator"] == "post" and isinstance(row["source_excerpt"], str)
+                        and len(row["source_excerpt"]) <= RELEASE_LIMITS.max_text_chars
+                        and source_reference_supported(name, row, post.text, links)):
+                    bound_reference = {**row, "source_locator": locators["post"]}
+                    confirmed[_encoded(bound_reference)] = bound_reference
+            if confirmed:
+                output["reference_evidence"] = list(confirmed.values())
+        relations = finding.get("relationship_evidence")
+        if isinstance(relations, list) and len(relations) <= RELEASE_LIMITS.max_assertions:
+            if relations and relationship_passages is None:
+                from core.product_release_dossiers import reported_relationship_passages
+
+                relationship_passages = reported_relationship_passages(post)
+            confirmed = {}
+            for row in relations:
+                key = row.get("source_locator") if isinstance(row, dict) else None
+                locator = locators.get(key) if isinstance(key, str) else None
+                if (locator and relationship_is_source_supported(name, row, passages.get(key))
+                        and any(relationship_is_source_supported(name, row, text)
+                                for text in relationship_passages.get(locator, ()))):
+                    relation = {**row, "source_locator": locator}
+                    confirmed[_encoded(relation)] = relation
+            if confirmed:
+                output["relationship_evidence"] = list(confirmed.values())
         # In this heading the new item is the generation capability.
         if (
             finding["novelty"] == "new_release" and name and assertions
@@ -406,6 +479,7 @@ def _source_bound_findings(post, tweet, findings):
         if family is not None:
             output["family_evidence"] = family
         bound.append(output)
+    omit_shared_reference_urls(bound)
     return bound
 
 
@@ -589,7 +663,7 @@ def _merge_release_aliases(source, left, right, locator, excerpt):
         return None
     categories = {row["category"] for row in (primary, alias) if row["category"]}
     combined["category"] = categories.pop() if len(categories) == 1 else None
-    for field in ("lineage_evidence", "family_evidence"):
+    for field in ("lineage_evidence", "family_evidence", "reference_evidence", "relationship_evidence"):
         # Keep relation-bearing findings until their subject can be independently verified.
         if primary.get(field) != alias.get(field):
             return None
@@ -649,9 +723,16 @@ def prepare_publication_findings(*, post, tweet, result, previous_manifest=None)
     if (result.get("release_findings_version") != SCHEMA
             or not isinstance(result.get("release_findings"), (tuple, list))):
         raise ValueError("classification_release_findings_missing")
+    if excluded_release_promotion(post, result.get("promoted_subjects")):
+        return [], _output_manifest([])
     findings = _source_bound_findings(post, tweet, result["release_findings"])
     _bind_multiple_offering_repositories(post, findings)
     findings = _collapse_cited_release_aliases(post, findings)
+    if tweet.get("_cited_access_page") is not None:
+        from core.product_release_access_pages import with_access_finding
+        from x_monitor.compressed_classifier import RELEASE_LIMITS
+
+        findings = with_access_finding(post, tweet["_cited_access_page"], findings, limit=RELEASE_LIMITS.max_findings)
     # A retry of an immutable older generation must reproduce its entire packet.
     if previous_manifest is not None and _output_manifest(findings) == previous_manifest:
         return findings, previous_manifest
@@ -1318,6 +1399,8 @@ def targeted_release_findings(
     from x_monitor.compressed_classifier import RELEASE_LIMITS, sources
     from x_monitor.compressed_classifier_prompts import CHANNEL_MEANINGS
 
+    if excluded_release_promotion(post, tweet=tweet):
+        return ()
     passages = {row["id"]: row["text"] for row in sources({
         "source_text": tweet["text"], "english_translation": tweet.get("english_translation"),
         "context": tweet.get("context") or [],
@@ -1344,6 +1427,7 @@ def targeted_release_findings(
                 "Unresolved release offering %s on post %s: %s", index + 1, post.pk, exc,
             )
             continue
+        finding = _original_report_details(post, passages["post"], finding, RELEASE_LIMITS)
         key = finding["finding_key"]
         if key in conflicts:
             continue
@@ -1415,7 +1499,7 @@ def targeted_release_findings(
     return tuple(finding for finding, _ in accepted.values())
 
 
-def persist_publication_findings(*, post, findings):
+def persist_publication_findings(*, post, findings, access_page=None):
     """Save all findings and their queue request in the publisher transaction."""
     if not connection.in_atomic_block:
         raise ValueError("classification_release_requires_publication_transaction")
@@ -1432,6 +1516,7 @@ def persist_publication_findings(*, post, findings):
         source={"kind": "post", "id": post.pk}, **revision,
         findings=findings,
         extraction_version=revisions[0],
+        access_page=access_page,
     )
     enqueue_saved_post(post.pk, evidence_ready=True)
     return outcome
@@ -1520,7 +1605,7 @@ def read_publication_findings(post_id, *, allow_pending=False):
 
 
 def persist_release_only(*, post_id, tweet, result, model, run_id, preserve_selected=False,
-                         targeted=False):
+                         targeted=False, supplement_access=False):
     """Save a complete release answer without publishing incomplete sibling axes."""
     from django.db import transaction
     from django.utils import timezone
@@ -1575,6 +1660,20 @@ def persist_release_only(*, post_id, tweet, result, model, run_id, preserve_sele
                 model = source_models.pop()
             findings = [row["finding"] for row in saved]
             manifest = _output_manifest(findings)
+            if supplement_access:
+                from core.product_release_access_pages import (
+                    VERSION,
+                    with_access_finding,
+                )
+                from x_monitor.compressed_classifier import RELEASE_LIMITS
+
+                findings = with_access_finding(claim.post, tweet.get("_cited_access_page"), findings,
+                                               limit=RELEASE_LIMITS.max_findings)
+                augmented = _output_manifest(findings)
+                if augmented == manifest:
+                    return True
+                fingerprint = hashlib.sha256(_encoded([VERSION, fingerprint, augmented["sha256"]]).encode()).hexdigest()
+                manifest = augmented
             targeted = publication[2][0] == TARGETED_RELEASE_REVISION
         else:
             findings, manifest = prepare_publication_findings(post=claim.post, tweet=tweet, result=result)
@@ -1617,6 +1716,7 @@ def persist_release_only(*, post_id, tweet, result, model, run_id, preserve_sele
         persist_classified_release_findings(
             source={"kind": "post", "id": post_id}, revision_id=revision, content_fingerprint=fingerprint,
             findings=findings, extraction_version=prompt_version,
+            access_page=tweet.get("_cited_access_page"),
         )
         if targeted:
             from core.models import TargetedExtractionState

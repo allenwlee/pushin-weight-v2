@@ -1204,6 +1204,86 @@ def test_cycle_publishes_findings_and_queues_atomically(monkeypatch, empty, sent
     assert not models.CollectionRequest.objects.exists()
 
 
+@pytest.mark.parametrize("changed_during_dispatch", [False, True])
+def test_post_fetch_binds_confirmed_reference_from_saved_entities(monkeypatch, changed_during_dispatch):
+    state, runner, transport = setup_cycle(monkeypatch)
+    post = state.post
+    short, url = "https://t.co/driver", "https://github.com/studio/driver/pull/419"
+    excerpt = "Qwen4 driver fix #419 is merged. " + short
+    post.text += "\n" + excerpt
+    post.tweet_url = "https://x.com/studio/status/1234"
+    post.entities = {"urls": [{"url": short, "expanded_url": url}]}
+    post.save(update_fields=["text", "tweet_url", "entities"])
+    proposal = {"role": "change", "reference_id": "url_0", "source_locator": "post", "source_excerpt": excerpt}
+    transport.document["release_findings"]["findings"][0]["reference_evidence"] = [proposal]
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        response = original(**kwargs)
+        if kwargs["model"].startswith("deepseek"):
+            packet = json.loads(kwargs["messages"][0]["content"])
+            assert packet["post_links"] == [{"id": "url_0", "source_url": short, "url": url}]
+        else:
+            response["answers"]["release:0:reference:0:supported"]["noul"] = 0.9
+            if changed_during_dispatch:
+                models.Post.objects.filter(pk=post.pk).update(
+                    entities={"urls": [{"url": short, "expanded_url": "https://github.com/studio/driver/pull/420"}]})
+        return response
+
+    transport.messages_create = respond
+    runner._run_post_fetch([], run_id="source-bound-reference")
+    assert len(transport.calls) == 2
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == "Qwen4"
+    if changed_during_dispatch:
+        assert "reference_evidence" not in saved["finding"]
+    else:
+        assert saved["finding"]["reference_evidence"] == [
+            {"role": "change", "url": url, "source_locator": post.tweet_url, "source_excerpt": excerpt}
+        ]
+
+
+@pytest.mark.parametrize("stored_quote_url", ["https://x.com/studio/status/221", None])
+def test_post_fetch_preserves_only_locatable_reported_relationships(monkeypatch, stored_quote_url):
+    state, runner, transport = setup_cycle(monkeypatch)
+    passage = "Qwen4 is now available on Relay."
+    quoted = models.Post.objects.create(tweet_id="221", text=passage, tweet_url=stored_quote_url)
+    post = state.post
+    post.quoted_status_id, post.quoted_text, post.is_quote = quoted, passage, True
+    post.save(update_fields=["quoted_status_id", "quoted_text", "is_quote"])
+    finding = transport.document["release_findings"]["findings"][0]
+    finding.pop("observed_name")
+    finding.update(subjects=["Qwen4"], source_item="context_0", relationship_evidence=[{
+        "relationship_kind": "available_on", "related_name": "Relay",
+        "source_locator": "context_0", "source_excerpt": passage,
+    }])
+    finding["assertions"][0].update(source_locator="context_0", source_excerpt=passage, assertion_text=passage)
+    original = transport.messages_create
+
+    def respond(**kwargs):
+        response = original(**kwargs)
+        if not kwargs["model"].startswith("deepseek"):
+            response["answers"]["release:0:relationship:0:supported"]["noul"] = 0.9
+        return response
+
+    transport.messages_create = respond
+    runner._run_post_fetch([], run_id="quoted-reported-relationship")
+    assert len(transport.calls) == 2
+    saved, = read_publication_findings(post.pk)
+    assert saved["finding"]["observed_name"] == "Qwen4"
+    edges = models.EventDossierClaim.objects.filter(reported_relationship_type__isnull=False)
+    if stored_quote_url:
+        edge = edges.get()
+        assert (edge.reported_relationship_type.code, edge.related_offering_name, edge.source_locator) == (
+            "available_on", "Relay", stored_quote_url,
+        )
+        assert saved["finding"]["relationship_evidence"][0]["source_locator"] == stored_quote_url
+        assert edge.reported_product_id is None
+    else:
+        assert "relationship_evidence" not in saved["finding"]
+        assert not edges.exists()
+
+
 def test_failed_evidence_write_rolls_back_classification_and_outbox(monkeypatch):
     state, runner, transport = setup_cycle(monkeypatch)
 
@@ -2853,9 +2933,13 @@ def test_repository_namesake_stays_pending_without_publisher_evidence(monkeypatc
     ).exists()
 
 
-def test_unresolved_release_retry_preserves_previous_selected_release(monkeypatch):
+@pytest.mark.parametrize("legacy_release_prompt", [False, True])
+def test_unresolved_release_retry_preserves_previous_selected_release(monkeypatch, legacy_release_prompt):
     state, runner, transport = setup_cycle(monkeypatch)
-    runner._run_post_fetch([], run_id="first-complete")
+    with monkeypatch.context() as first_run:
+        if legacy_release_prompt:
+            first_run.setattr("x_monitor.compressed_classifier.RELEASE_PROMPT_REVISION", None)
+        runner._run_post_fetch([], run_id="first-complete")
     previous = selected_release_revision(state.pk)
     before = read_publication_findings(state.pk)
     assert previous and before
@@ -2866,6 +2950,36 @@ def test_unresolved_release_retry_preserves_previous_selected_release(monkeypatc
     runner._run_post_fetch([], run_id="incomplete-retry")
     assert selected_release_revision(state.pk) == previous
     assert read_publication_findings(state.pk) == before
+
+
+def test_release_only_retry_uses_the_new_prompt_without_changing_the_old_evidence(monkeypatch):
+    state, runner, transport = setup_cycle(monkeypatch)
+    original = transport.messages_create
+
+    def incomplete_feed(**kwargs):
+        result = original(**kwargs)
+        if not kwargs["model"].startswith("deepseek"):
+            result["answers"].pop("relevant")
+        return result
+
+    transport.messages_create = incomplete_feed
+    finding, = transport.document["release_findings"]["findings"]
+    finding["observed_name"] = None
+    with monkeypatch.context() as first_run:
+        first_run.setattr("x_monitor.compressed_classifier.RELEASE_PROMPT_REVISION", None)
+        runner._run_post_fetch([], run_id="before-release-prompt-change")
+    previous, = read_publication_findings(state.pk)
+    assert previous["finding"]["observed_name"] is None
+    old_revision = selected_release_revision(state.pk)
+
+    models.PostEnrichmentState.objects.filter(pk=state.pk).update(classification_next_attempt_at=None)
+    finding["observed_name"] = "Qwen4"
+    runner._run_post_fetch([], run_id="after-release-prompt-change")
+    current, = read_publication_findings(state.pk)
+    assert current["finding"]["observed_name"] == "Qwen4"
+    assert selected_release_revision(state.pk)["content_fingerprint"] != old_revision["content_fingerprint"]
+    assert current["anchor_claim_id"] != previous["anchor_claim_id"]
+    assert models.EventDossierClaim.objects.filter(pk=previous["anchor_claim_id"], source_archive_id=previous["archive_id"]).exists()
 
 
 def test_feed_only_retry_preserves_prior_release_only(monkeypatch):
@@ -4830,7 +4944,11 @@ def test_cited_model_resolves_the_exact_target_used_by_ordinary_acquisition(
             "private": False, "disabled": False, "_id": "0123456789abcdef01234567",
         })
 
-    [message] = recovery if slow_recovery else acquisition
+    # The periodic sweep exercises the slow unscoped lane. Publication can
+    # also wake just this dossier while the global acquisition queue is busy.
+    [scoped] = [m for m in recovery if m.get("kwargs", {}).get("dossier_ids")]
+    assert scoped["kwargs"]["dossier_ids"] == [saved["dossier_id"]]
+    [message] = [m for m in recovery if not m.get("kwargs", {}).get("dossier_ids")] if slow_recovery else acquisition
     recovery.clear()  # Measure the new wake from the worker completing capture.
     if stale_intake:
         models.Post.objects.filter(pk=state.pk).update(fetched_at=timezone.now() - timedelta(minutes=16))
@@ -5237,7 +5355,9 @@ def test_compressed_feed_keeps_application_release_and_separate_audio_model(
     queue = product_release_acquisition.queue_after_commit
 
     def track_model_queue(claim_id, **kwargs):
-        queued.append(models.EventDossierClaim.objects.get(pk=claim_id).assertion_text)
+        from core.product_release_dossiers import _read_pulse_packet
+
+        queued.append(_read_pulse_packet(models.EventDossierClaim.objects.get(pk=claim_id))["finding"]["observed_name"])
         return queue(claim_id, **kwargs)
 
     monkeypatch.setattr(product_release_acquisition, "queue_after_commit", track_model_queue)
@@ -5278,7 +5398,9 @@ def test_compressed_worker_persists_supported_findings_with_optional_answer_miss
     queue = product_release_acquisition.queue_after_commit
 
     def track_model_queue(claim_id, **kwargs):
-        queued.append(models.EventDossierClaim.objects.get(pk=claim_id).assertion_text)
+        from core.product_release_dossiers import _read_pulse_packet
+
+        queued.append(_read_pulse_packet(models.EventDossierClaim.objects.get(pk=claim_id))["finding"]["observed_name"])
         return queue(claim_id, **kwargs)
 
     def classify(**kwargs):
@@ -5348,7 +5470,9 @@ def test_compressed_worker_queues_distinct_links_for_each_supported_model(monkey
     assert set(jobs.values_list("job__targets__native_identifier", flat=True)) == {repo for _, repo in expected}
     assert jobs.values("job_id").distinct().count() == len(expected)
     anchors = jobs.filter(claim__scope_key__startswith="pulse-finding-v1:")
-    assert {row.claim.assertion_text for row in anchors} == {name for name, _ in expected}
+    from core.product_release_dossiers import _read_pulse_packet
+
+    assert {_read_pulse_packet(row.claim)["finding"]["observed_name"] for row in anchors} == {name for name, _ in expected}
     for name, repo in expected:
         link = anchors.get(claim_id=selected[name]["anchor_claim_id"])
         assert link.job.targets.get().native_identifier == repo

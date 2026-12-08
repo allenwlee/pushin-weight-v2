@@ -11,7 +11,7 @@ from django.db.models import Exists, Q
 
 from core import models
 from core.collection_capture import archive_document
-from core.event_dossiers import add_claim
+from core.event_dossiers import add_claim, binding_review
 from core.github_metadata_client import GitHubMetadataClient
 from core.measurement_taxonomy import digest
 from core.product_verification import _repo_from_hf_url
@@ -146,7 +146,7 @@ def recover_model_link(dossier, name, budget):
         return False
     with transaction.atomic():
         current = models.EventDossier.objects.select_for_update().get(pk=dossier.pk)
-        if current.merged_into_id or current.current_review_id or source.claims.filter(extraction_version=VERSION).exists():
+        if current.merged_into_id or binding_review(current) or source.claims.filter(extraction_version=VERSION).exists():
             return False
         archive = archive_document(body, media_type="text/markdown", encoding="decoded-body-v1")
         common = {"source_archive_id": archive.pk, "source_locator": f"https://github.com/{full_name}/blob/{revision}/README.md",
@@ -225,7 +225,7 @@ def recover_linked_model_repositories(anchor, finding, report, repo, card_locato
     with transaction.atomic():
         dossier = models.EventDossier.objects.select_for_update().get(pk=anchor.event_dossier_source.event_dossier_id)
         if (
-            dossier.merged_into_id or dossier.current_review_id
+            dossier.merged_into_id or binding_review(dossier)
             or linked_model_repository_evidence(anchor, card_locator=card_locator).exists()
             or not any(
                 row["anchor_claim_id"] == str(anchor.pk) and row["finding"] == finding

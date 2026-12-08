@@ -68,14 +68,14 @@ def _wake_release_acquisition_retry(result):
         dispatch_due_recovery(countdown=max(0, ceil((min(retries) - timezone.now()).total_seconds())))
 
 
-def _schedule_release_identity_retry(attempt):
+def _schedule_release_identity_retry(attempt, **scope):
     from core.product_release_acquisition import dispatch_due_recovery
 
     # Keep contention retries finite on the existing shared queue.
     delays = (5, 15, 30)
     if not 0 <= attempt < len(delays):
         return False
-    dispatch_due_recovery(countdown=delays[attempt], identity_retry=attempt + 1)
+    dispatch_due_recovery(countdown=delays[attempt], identity_retry=attempt + 1, **scope)
     return True
 
 
@@ -122,7 +122,7 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
     soft_time_limit=110,
     time_limit=120,
 )
-def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object]:
+def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -> dict[str, object]:
     """Process up to three due saved jobs; each owns its request budget."""
     from datetime import datetime
     from math import ceil
@@ -151,6 +151,7 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
 
     # Leave the existing task's soft limit room to report results and release locks.
     metric_deadline = monotonic() + 100
+    scope = {"dossier_ids": dossier_ids} if dossier_ids is not None else {}
 
     try:
         from monitor.pulse_processing import process_saved_findings
@@ -185,14 +186,22 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
         projections = {"status": "error"}
 
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
-        result = drain_due_hf_acquisitions(client=client, limit=3, execute=True)
+        try:
+            result = drain_due_hf_acquisitions(client=client, limit=3, execute=True)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            # Like every sibling step: one failed acquisition drain must not stop the
+            # chart metrics, the retry wake-up or the recovery dispatch below.
+            logger.exception("HF acquisition drain failed; next harvest can retry")
+            result = {"status": "error", "jobs": []}
         remaining = min(10, int(metric_deadline - monotonic()))
         can_collect = detection.get("status") in {"running", "uncontrolled"}
         chart_metrics = {"status": "deferred", "requests": 0}
         # Allow planning time before the collector needs a full second for work.
         if remaining >= 2 and can_collect:
             try:
-                chart_metrics = collect_due_release_metrics(client=client, max_seconds=remaining, confirm_identities=True)
+                chart_metrics = collect_due_release_metrics(client=client, max_seconds=remaining, confirm_identities=True, **scope)
             except SoftTimeLimitExceeded:
                 raise
             except Exception:
@@ -213,7 +222,7 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
     )
     identity_busy = detection.get("status") == "busy" or _busy_release_integration(result)
     identity_deferred = identity_busy or chart_metrics.get("fresh_publisher_deferred")
-    delayed = identity_deferred and _schedule_release_identity_retry(identity_retry)
+    delayed = identity_deferred and _schedule_release_identity_retry(identity_retry, **scope)
     # An exact capture can make the first chart measurement due after this
     # invocation has run out of time to collect it.
     retry_at = chart_metrics.get("fresh_retry_at")
@@ -225,10 +234,13 @@ def recover_due_product_releases(*, identity_retry: int = 0) -> dict[str, object
                         or mapping_progress or chart_metrics.get("fresh_due_remaining")
                         or chart_metrics.get("fresh_publisher_progress")
                         or (chart_deferred and _fresh_exact_release_capture(result))):
-        dispatch_due_recovery()
+        # Keep a fresh, productive source on its own turn. Unrelated backlog
+        # still wakes the ordinary unscoped recovery page.
+        target = scope if chart_metrics.get("fresh_publisher_progress") or chart_metrics.get("fresh_due_remaining") else {}
+        dispatch_due_recovery(**target)
     if retry_at:
         delay = (datetime.fromisoformat(retry_at) - timezone.now()).total_seconds()
-        dispatch_due_recovery(countdown=max(0, ceil(delay)))
+        dispatch_due_recovery(countdown=max(0, ceil(delay)), **scope)
     total_calls = (result["provider_calls"] + chart_metrics["requests"]
                    if result.get("provider_calls") is not None and chart_metrics.get("requests") is not None else None)
     return {"status": "processed", "detection": detection, "source_detection": source_detection,

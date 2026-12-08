@@ -42,13 +42,46 @@ def answers(request, *, positive_keys=None, choices=None):
                         key in {"relevant", "type:releases_updates"} or key.endswith(":concerns:qwen"))
             result[key] = {"type": "noul", "noul": 0.9 if positive else 0.1}
         else:
-            selected = "new_release" if key.endswith(":novelty") else "model-llm" if key.endswith(":category") else "none"
+            selected = ("new_release" if key.endswith(":novelty") else "model-llm" if key.endswith(":category")
+                        else "stated_change" if key.endswith(":change_basis") else "none")
             selected = (choices or {}).get(key, selected)
             result[key] = {
                 "type": "choice", "choice": selected, "confidence": 1.0,
                 "probabilities": {choice: float(choice == selected) for choice in question["criteria"]},
             }
     return {"model": "jev-1.14.0", "answers": result}
+
+
+@pytest.mark.parametrize("vote", ["hours_48", "unknown", None])
+def test_reported_time_window_requires_a_source_clock_and_independent_scope_vote(vote):
+    from x_monitor.compressed_classifier import run_case
+
+    sample = case()
+    header = "The following changes shipped within the preceding 48 hours."
+    item = "Qwen4 weights are available today."
+    sample["state"]["source_text"] = f"{header}\n• {item}\n• Reef Lite added offline search."
+    sample["source"] = {"created_at": "2026-11-10T15:30:00+09:00"}
+    question_id = "release:0:reporting_window"
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return extraction()
+        assert set(request["questions"][question_id]["criteria"]) == {"hours_48", "days_48", "unknown"}
+        response = answers(request, choices={question_id: vote or "unknown"})
+        if vote is None:
+            del response["answers"][question_id]
+        return response
+
+    result = run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"]
+    selected, = result["publication_result"]["release_findings"]
+    if vote == "hours_48":
+        assert selected["reporting_window"] == {
+            "unit": "hours", "quantity": 48, "source_excerpt": header, "item_excerpt": item,
+            "source_locator": "post", "source_published_at": "2026-11-10T06:30:00+00:00",
+        }
+    else:
+        assert "reporting_window" not in selected
 
 
 def test_two_calls_preserve_existing_axes_and_return_source_bound_release():
@@ -97,6 +130,199 @@ def test_lineage_is_assessed_in_the_same_two_calls_and_requires_affirmative_supp
     finding = result["publication_result"]["release_findings"][0]
     assert finding["lineage_evidence"] == ([relation] if support > 0.5 else [])
     assert finding["observed_name"] == "Qwen4"
+
+
+@pytest.mark.parametrize("support", [None, 0.1, 0.5, 0.9])
+def test_each_reference_needs_its_own_verified_passage_and_role(support):
+    from x_monitor.compressed_classifier import run_case
+
+    sample = case()
+    excerpt = "Qwen4 belgelerini bugün yayınladık. https://t.co/doc"
+    sample["state"]["source_text"] += "\n" + excerpt
+    url = "https://docs.example/4/handbook.pdf"
+    sample["state"]["release_reference_links"] = {"https://t.co/doc": url}
+    document = extraction()
+    candidate = {"reference_id": "url_0", "role": "publication", "source_locator": "post", "source_excerpt": excerpt}
+    document["release_findings"]["findings"][0]["reference_evidence"] = [
+        candidate, {**candidate, "source_locator": "context_0"}, {**candidate, "reference_id": "invented"},
+        {**candidate, "role": "project"}, {**candidate, "source_excerpt": "A passage outside the primary post"},
+    ]
+    def call(provider, request, stage):
+        if provider == "ds":
+            inputs = json.loads(request["messages"][1]["content"])
+            assert inputs["post_links"] == [{"id": "url_0", "source_url": "https://t.co/doc", "url": url}]
+            return document
+        key = "release:0:reference:0:supported"
+        assert request["state"]["post_links"] == [{"id": "url_0", "source_url": "https://t.co/doc", "url": url}]
+        assert [q for q in request["questions"] if ":reference:" in q] == [key]
+        response = answers(request)
+        if support is None:
+            del response["answers"][key]
+        else:
+            response["answers"][key]["noul"] = support
+        return response
+
+    result = run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"], result["contract_errors"]
+    finding, = result["publication_result"]["release_findings"]
+    assert finding["observed_name"] == "Qwen4"
+    if support is not None and support > 0.5:
+        assert finding["reference_evidence"] == [
+            {"url": url, "role": "publication", "source_locator": "post", "source_excerpt": excerpt}
+        ]
+    else:
+        assert "reference_evidence" not in finding
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_shared_or_oversized_reference_evidence_preserves_each_release(monkeypatch, overflow):
+    from copy import deepcopy
+
+    from x_monitor import compressed_classifier
+
+    sample = case()
+    excerpt = "Qwen4 and Relay released updates. Source https://t.co/info"
+    sample["state"].update(source_text=sample["state"]["source_text"] + "\n" + excerpt,
+                           release_reference_links={"https://t.co/info": "https://updates.example/new"})
+    document = extraction()
+    first, = document["release_findings"]["findings"]
+    first["reference_evidence"] = [
+        {"role": "change", "reference_id": "url_0", "source_locator": "post", "source_excerpt": excerpt}
+    ]
+    second = deepcopy(first)
+    second.update(observed_name="Relay")
+    second["assertions"][0].update(assertion_text="Relay released its update", source_excerpt=excerpt)
+    document["release_findings"]["findings"].append(second)
+    original_limits = compressed_classifier._context_limits
+    if overflow:
+        def limited(request):
+            result = original_limits(request)
+            if "post_links" in request["state"]:
+                result["context_valid"] = False
+            return result
+        monkeypatch.setattr(compressed_classifier, "_context_limits", limited)
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return document
+        keys = [key for key in request["questions"] if ":reference:" in key]
+        assert len(keys) == (0 if overflow else 2)
+        return answers(request, positive_keys=set(keys))
+
+    result = compressed_classifier.run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"], result["contract_errors"]
+    findings = result["publication_result"]["release_findings"]
+    assert [row["observed_name"] for row in findings] == ["Qwen4", "Relay"]
+    assert all("reference_evidence" not in row for row in findings)
+
+
+@pytest.mark.parametrize("support", [None, 0.1, 0.5, 0.9])
+def test_item_transport_preserves_release_when_directed_edge_is_unconfirmed(support):
+    from x_monitor.compressed_classifier import run_case
+
+    sample = case()
+    section = "• Qwen4 est désormais accessible sur Relay."
+    sample["state"]["source_text"] = "Changements\n" + section + "\n• Cedar coûte maintenant moins cher."
+    document = extraction()
+    document["entities"] = [{"name": "Qwen4", "source": "post#1", "evidence": section}]
+    finding, = document["release_findings"]["findings"]
+    finding.pop("observed_name")
+    finding.update(subjects=["Qwen4"], source_item="post#1")
+    finding["assertions"][0].update(source_locator="post#1", source_excerpt=None, assertion_text=section)
+    edge = {"relationship_kind": "available_on", "related_name": "Relay", "source_excerpt": None, "source_locator": "post#1"}
+    finding["relationship_evidence"] = [edge, {**edge, "related_name": "Cedar"}]
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            body = json.loads(request["messages"][1]["content"])
+            item = body["sources"][0]["items"][1]
+            assert (item["id"], item["text"]) == ("post#1", section + "\n")
+            return document
+        key = "release:0:relationship:0:supported"
+        assert [qid for qid in request["questions"] if ":relationship:" in qid] == [key]
+        response = answers(request)
+        if support is None:
+            del response["answers"][key]
+        else:
+            response["answers"][key]["noul"] = support
+        return response
+
+    result = run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"], result["contract_errors"]
+    assert result["extraction_rows"][0]["source"] == "post"
+    row, = result["publication_result"]["release_findings"]
+    assert row["observed_name"] == "Qwen4"
+    if support is not None and support > 0.5:
+        assert row["relationship_evidence"] == [{**edge, "source_locator": "post", "source_excerpt": section}]
+    else:
+        assert "relationship_evidence" not in row
+
+
+@pytest.mark.parametrize("basis", ["stated_change", "standing_description", "roadmap", "other_subject", None])
+def test_change_basis_uses_original_source_over_generated_summary(basis):
+    from x_monitor.compressed_classifier import run_case
+
+    sample = case()
+    text = "Relay is a calendar that can organize meetings."
+    sample["state"]["source_text"] = text
+    document = extraction()
+    document["entities"] = []
+    finding, = document["release_findings"]["findings"]
+    finding.pop("observed_name")
+    finding.update(subjects=["Relay"], source_item="post", change_kind="capability")
+    finding["assertions"][0].update(source_excerpt=text, assertion_text="Relay just launched scheduling.")
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return document
+        original, = request["state"]["release_findings"]
+        assert original["assertions"][0]["source_excerpt"] == text
+        assert "assertion_text" not in original["assertions"][0]
+        key = "release:0:change_basis"
+        response = answers(request, choices={key: basis or "stated_change"})
+        if basis is None:
+            del response["answers"][key]
+        return response
+
+    result = run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"], result["contract_errors"]
+    rows = result["publication_result"]["release_findings"]
+    assert [row["observed_name"] for row in rows] == (["Relay"] if basis == "stated_change" else [])
+    assert all("change_kind" not in row for row in rows)
+
+
+def test_oversized_relationship_questions_preserve_a_fitting_verified_reference(monkeypatch):
+    from x_monitor import compressed_classifier
+
+    sample = case()
+    passage = "Qwen4 instructions for Relay are in this manual https://t.co/manual"
+    sample["state"].update(source_text=sample["state"]["source_text"] + "\n" + passage,
+                           release_reference_links={"https://t.co/manual": "https://docs.example/guide.pdf"})
+    doc = extraction()
+    row, = doc["release_findings"]["findings"]
+    row["reference_evidence"] = [{"role": "publication", "reference_id": "url_0",
+                                  "source_locator": "post", "source_excerpt": passage}]
+    row["relationship_evidence"] = [{"relationship_kind": "integrates_with", "related_name": "Relay",
+                                     "source_locator": "post", "source_excerpt": passage}]
+    registered = compressed_classifier._context_limits
+    def limited(request):
+        result = registered(request)
+        if any(":relationship:" in key for key in request["questions"]):
+            result["context_valid"] = False
+        return result
+    monkeypatch.setattr(compressed_classifier, "_context_limits", limited)
+
+    def call(provider, request, stage):
+        if provider == "ds":
+            return doc
+        assert not any(":relationship:" in key for key in request["questions"])
+        return answers(request, positive_keys={"release:0:reference:0:supported"})
+
+    result = compressed_classifier.run_case(sample, call, release_channels=("weights",))
+    assert result["contract_valid"], result["contract_errors"]
+    found, = result["publication_result"]["release_findings"]
+    assert found["reference_evidence"][0]["url"] == "https://docs.example/guide.pdf"
+    assert "relationship_evidence" not in found
 
 
 @pytest.mark.parametrize("positive_keys, expected", [

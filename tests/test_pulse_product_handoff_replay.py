@@ -6,7 +6,7 @@ P2 use their Django writers; only the provider HTTP transport is replaced.
 
 import json
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -45,6 +45,9 @@ DATA = json.loads((FIXTURES / "pulse-product-handoff.json").read_text())
 ANNOUNCEMENT = "2120425542688379314"
 WEIGHTS = "2125095837063958845"
 REPORTER = "2118424941251235931"
+# The fixture report is dated; launches created around it must stay relative to
+# that date, not to the wall clock, or the "later report" stops being later.
+REPORTED_AT = datetime.fromisoformat(DATA["sources"][REPORTER]["post"]["created_at"])
 PREVIEW = "baidu/ERNIE-5.5-Flash-Preview"
 BASE = "baidu/ERNIE-5.5-Flash-Base"
 KIMI = "moonshotai/Kimi-K3.1-Pro"
@@ -726,7 +729,7 @@ def test_kimi_later_report_reuses_original_launch_dossier(catalog):
         text="Moonshot announces Kimi K3.1 Pro.",
         author=models.Account.objects.create(author_id="9001", handle="moonshotai_x"),
         lang="en",
-        created_at=timezone.now() - timedelta(days=30),
+        created_at=REPORTED_AT - timedelta(days=2),
         tweet_url="https://x.com/moonshotai_x/status/2110000000000000001",
     )
     original = models.EventDossier.objects.create(
@@ -771,12 +774,12 @@ def test_second_launch_dossier_is_a_stop(catalog):
     author = models.Account.objects.create(author_id="9002", handle="moonshot_archive")
     first = models.Post.objects.create(
         tweet_id="2110000000000000002", text="First Kimi K3.1 Pro launch.", author=author,
-        lang="en", created_at=timezone.now() - timedelta(days=40),
+        lang="en", created_at=REPORTED_AT - timedelta(days=12),
         tweet_url="https://x.com/moonshot_archive/status/2110000000000000002",
     )
     second = models.Post.objects.create(
         tweet_id="2110000000000000003", text="Second Kimi K3.1 Pro launch.", author=author,
-        lang="en", created_at=timezone.now() - timedelta(days=20),
+        lang="en", created_at=REPORTED_AT - timedelta(days=2),
         tweet_url="https://x.com/moonshot_archive/status/2110000000000000003",
     )
     launch_ids = set()

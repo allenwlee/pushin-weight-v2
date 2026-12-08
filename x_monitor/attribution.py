@@ -1155,6 +1155,7 @@ def _call_signal_with_retry(
     operation_kind: str = "initial",
     transport_reservation: str | None = None,
     batch_context: dict[str, Any] | None = None,
+    max_attempts: int | None = None,
 ) -> dict[str, Any]:
     """Call the LLM with exponential backoff (mirrors translator).
 
@@ -1203,7 +1204,10 @@ def _call_signal_with_retry(
     event_context["provider_host_class"] = provider_host_class(
         "https://api.typesafe.ai" if model == "jev-1.14.0" else client
     )
-    for attempt in range(_MAX_RETRIES):
+    attempts = _MAX_RETRIES if max_attempts is None else max_attempts
+    if not 1 <= attempts <= _MAX_RETRIES:
+        raise ValueError("invalid_classifier_attempt_limit")
+    for attempt in range(attempts):
         attempt_kind = (
             operation_kind
             if operation_kind in {"repair", "fallback"}
@@ -1247,7 +1251,7 @@ def _call_signal_with_retry(
                 ),
             ):
                 raise
-            if attempt < _MAX_RETRIES - 1:
+            if attempt < attempts - 1:
                 backoff = _BACKOFF_BASE_SECONDS * (2 ** attempt)
                 if deadline is not None and deadline.remaining() <= backoff:
                     raise TimeoutError(
@@ -3784,6 +3788,16 @@ def _two_role_fingerprint(
             release_channels=tweet.get("_classification_channels"),
             matcher_revision=tweet.get("_classification_matcher_revision"),
         )
+        if tweet.get("_classification_release_prompt_revision") is not None:
+            envelope["release_prompt_revision"] = tweet["_classification_release_prompt_revision"]
+            if tweet.get("release_reference_links"):
+                # Source order determines the per-request reference IDs.
+                envelope["release_reference_links"] = list(tweet["release_reference_links"].items())
+            if page := tweet.get("_cited_access_page"):
+                from core.product_release_access_pages import VERSION, AccessPage
+
+                if isinstance(page, AccessPage):
+                    envelope["cited_access_page"] = [VERSION, page.url, page.sha256]
         if tweet.get("author_profile_evidence") is not None:
             envelope["author_profile_evidence"] = tweet["author_profile_evidence"]
     return hashlib.sha256(

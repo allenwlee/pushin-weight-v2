@@ -10,7 +10,7 @@ from django.db.models import F, Func, Q, TextField, Value, Window
 from django.db.models.functions import RowNumber
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.event_dossiers import add_claim, attach_source, create_dossier, identity_key
+from core.event_dossiers import add_claim, attach_source, binding_review_q, create_dossier, identity_key
 from core.models import (
     EditorialStory,
     EventDossier,
@@ -155,13 +155,15 @@ def previous_coverage(row, evidence):
         dossier_query |= Q(pk=row.development.event_dossier_id)
     # Typed reviews can nominate a shared event even when today's reporting uses
     # entirely different posts. Only the selector compares the actual occurrence.
+    # Only a binding review nominates an event; a machine provisional intake
+    # conclusion is unverified and must not feed prior-coverage deduplication.
     for alias in aliases[:LIMIT]:
-        dossier_query |= Q(current_review__recorded_at__lte=cutoff) & (
+        dossier_query |= binding_review_q("current_review") & Q(current_review__recorded_at__lte=cutoff) & (
             Q(current_review__product_release__observed_name__iexact=alias)
             | Q(current_review__personnel_change__observed_person_name__iexact=alias)
         )
     if person_ids:
-        dossier_query |= Q(
+        dossier_query |= binding_review_q("current_review") & Q(
             current_review__recorded_at__lte=cutoff,
             current_review__personnel_change__person_id__in=person_ids,
         )

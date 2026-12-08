@@ -48,10 +48,14 @@ def source_names_repository(*, text, author_handle, owner_handle, repository):
     return name
 
 
-def retain_named_repository_product(owner_observation, dossier_id):
-    """Retain a source-named project identity without confirming its publisher."""
+def github_product_key(repository_id):
     from uuid import NAMESPACE_URL, uuid5
 
+    return uuid5(NAMESPACE_URL, f"https://api.github.com/repositories/{repository_id}")
+
+
+def retain_named_repository_product(owner_observation, dossier_id):
+    """Retain a source-named project identity without confirming its publisher."""
     from django.db import connection, transaction
     from django.db.models import TextField, Value
     from django.db.models.functions import Lower, Replace
@@ -103,10 +107,10 @@ def retain_named_repository_product(owner_observation, dossier_id):
         mapping = link_reviewed_github_product(captured, repo)
         if captured.product_id:
             product = captured.product
-            if mapping is None and product.product_key != uuid5(NAMESPACE_URL, f"https://api.github.com/repositories/{repo['id']}"):
+            if mapping is None and product.product_key != github_product_key(repo["id"]):
                 return None
         else:
-            product_key = uuid5(NAMESPACE_URL, f"https://api.github.com/repositories/{repo['id']}")
+            product_key = github_product_key(repo["id"])
             normalized = re.sub(r"[-_\s]+", "", name).lower()
             normalized_name = "display_name"
             for separator in ("-", "_", " "):

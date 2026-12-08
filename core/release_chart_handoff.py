@@ -15,6 +15,7 @@ from django.db import connection
 from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
+from core.event_dossiers import binding_review
 from core.measurement_taxonomy import digest
 from core.models import (
     EventDossier,
@@ -57,7 +58,7 @@ class QualifiedRelease:
 _DATE_KINDS = ("source_stated_release", "announcement", "release_report")
 _PULSE_ACTIVITY_PREFIXES = (
     "pulse-finding-v1:", "pulse-novelty-v1:", "pulse-event-member-v1:", "pulse-self-identity-v1:",
-    "pulse-assertion-v1:", "pulse-weights-update-v1:", "pulse-category-v1:",
+    "pulse-assertion-v1:", "pulse-weights-update-v1:", "pulse-category-v1:", "pulse-name-v1:",
 )
 
 
@@ -182,11 +183,23 @@ def _assertion_claims(finding, siblings, anchor):
         yield row
 
 
+def _anchor_observed_name(anchor, siblings):
+    key = anchor.scope_key.removeprefix("pulse-finding-v1:")
+    names = [
+        row.assertion_text for row in siblings
+        if row.event_dossier_source_id == anchor.event_dossier_source_id
+        and row.scope_key == f"pulse-name-v1:{key}"
+        and row.extraction_version == anchor.extraction_version
+        and row.claim_kind_reference.code == "release_context"
+    ]
+    return names[0] if len(names) == 1 else anchor.assertion_text
+
+
 def _compatible_p2_memberships(product, memberships, claims):
     hashes = {membership_hash for _, membership_hash in memberships}
     if len(hashes) == 1:
         return True
-    observed_names = {anchor.assertion_text.casefold() for anchor, _ in memberships}
+    observed_names = {_anchor_observed_name(anchor, claims).casefold() for anchor, _ in memberships}
     if len(observed_names) != 1:
         return False
 
@@ -259,7 +272,7 @@ def _p2_member(anchor, siblings, finding):
 
         if len(categories) != 1 or not release_category_supports_product(
             product, None if categories[0] == "unknown" else categories[0],
-            post_id=anchor.event_dossier_source.post_id, name=anchor.assertion_text,
+            post_id=anchor.event_dossier_source.post_id, name=_anchor_observed_name(anchor, siblings),
         ):
             return None, None
     if not re.fullmatch(r"[0-9a-f]{64}", suffix) or anchor.reported_brand_id not in (None, product.brand_id):
@@ -407,7 +420,11 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
         raise ValueError("Unknown release") from exc
     if event.event_kind_reference.code != "product_release":
         raise ValueError("Dossier is not a product release")
-    review = event.current_review
+    review = binding_review(event)
+    # A machine provisional review is not a reviewed anchor: it must not enter the
+    # chart fingerprint (a superseding revision would break the chart lock) and must
+    # not surface as the reviewed badge or review_id on a Pulse chart.
+    binding_id = review.pk if review is not None else None
     latest = event.intake_decisions.order_by("-recorded_at", "-pk").first()
     if (
         latest
@@ -559,7 +576,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
     if catalog_only:
         identity = digest([
             "release-catalog-v1", str(event.pk), str(product.product_key), product.brand_id,
-            str(event.current_review_id or ""), source, identity_hashes,
+            str(binding_id or ""), source, identity_hashes,
         ])
         return CatalogRelease(event.pk, product.product_key, product.brand_id, identity)
     try:
@@ -578,7 +595,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
     fingerprint = digest([
         str(event.pk),
         str(product.product_key),
-        str(event.current_review_id or ""),
+        str(binding_id or ""),
         str(claim_id),
         claim.claim_hash if claim else "",
         source,
@@ -595,7 +612,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
         claim.effective_at if claim else None,
         source,
         claim_id,
-        event.current_review_id,
+        binding_id,
         issuer_company,
         fingerprint,
         claim.claim_kind_reference.code if claim else None,

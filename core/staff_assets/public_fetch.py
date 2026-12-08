@@ -30,6 +30,44 @@ def fetch_before_deadline(url, *, max_bytes, deadline, max_requests=4):
         future.cancel()  # A queued request must not start after its caller timed out.
 
 
+_REJECTED_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.ip_network("fec0::/10"),  # deprecated IPv6 site-local
+    ipaddress.ip_network("192.88.99.0/24"),  # 6to4 relay anycast
+)
+
+
+def is_public_destination(address):
+    """True only for a routable public unicast address.
+
+    ``is_global`` alone is not enough: Python reports NAT64 and other IPv4-embedding
+    IPv6 forms as global even when the embedded IPv4 address is private, loopback or
+    link-local, so every embedded address is checked recursively.
+    """
+    ip = ipaddress.ip_address(address)
+    if any(ip in network for network in _REJECTED_NETWORKS):
+        return False
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    if ip.version == 6:
+        embedded = [ip.ipv4_mapped, ip.sixtofour]
+        if ip.teredo is not None:
+            embedded.extend(ip.teredo)
+        for inner in embedded:
+            if inner is not None and not is_public_destination(str(inner)):
+                return False
+    return True
+
+
 def public_addresses(url):
     parsed = urlsplit(url)
     if (
@@ -50,9 +88,7 @@ def public_addresses(url):
             )
         }
     )
-    if not addresses or any(
-        not ipaddress.ip_address(address).is_global for address in addresses
-    ):
+    if not addresses or not all(is_public_destination(address) for address in addresses):
         raise ValueError("Non-public network destination rejected")
     return parsed, port, addresses
 
@@ -93,7 +129,7 @@ def fetch_public_response(url, *, max_bytes=MAX_BYTES, deadline=None, resolver=N
         try:
             response = pool.request(
                 "GET",
-                parsed.path + ("?" + parsed.query if parsed.query else ""),
+                (parsed.path or "/") + ("?" + parsed.query if parsed.query else ""),
                 headers={
                     "Host": parsed.hostname,
                     "User-Agent": "PushinWeight-StaffResearch/1",

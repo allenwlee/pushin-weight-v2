@@ -39,6 +39,150 @@ def test_successful_empty_is_distinct_from_missing_malformed_or_old_output():
             parse(value)
 
 
+def test_primary_post_links_preserve_paths_and_reject_ambiguous_or_unseen_expansions():
+    from core.product_release_findings import source_reference_links
+
+    post = "Direct (http://tools.example/driver). Patch https://t.co/fix, media https://t.co/photo. Also https://t.co/tie"
+    def entry(token, target):
+        return {"url": f"https://t.co/{token}", "expanded_url": target}
+
+    entities = {
+        "urls": [entry("fix", "https://github.com/studio/driver/pull/419?view=files"),
+                 entry("unseen", "https://tools.example/unseen"), entry("tie", "https://tools.example/one"),
+                 entry("tie", "https://tools.example/two")],
+        "media": [entry("photo", "https://x.com/someone/status/42/photo/1")],
+    }
+    assert list(source_reference_links(post, entities).items()) == [
+        ("http://tools.example/driver", "http://tools.example/driver"),
+        ("https://t.co/fix", "https://github.com/studio/driver/pull/419?view=files"),
+    ]
+
+
+def test_reference_passage_must_contain_one_whole_link_and_the_offering_name_in_its_prose():
+    from core.product_release_findings import (
+        source_reference_links,
+        source_reference_supported,
+    )
+
+    first = "Atlas の新しい資料を公開しました。https://t.co/short"
+    second = "Beta の資料。https://t.co/shorter"
+    text = first + "\n" + second
+    links = source_reference_links(text, {"urls": [
+        {"url": "https://t.co/short", "expanded_url": "https://tools.example/Atlas.pdf"},
+        {"url": "https://t.co/shorter", "expanded_url": "https://tools.example/Beta.pdf"},
+    ]})
+    def supported(name, role, excerpt):
+        return source_reference_supported(name, {"role": role, "url": links["https://t.co/short"],
+                                         "source_locator": "post", "source_excerpt": excerpt}, text, links)
+
+    assert supported("Atlas", "publication", first)
+    assert not supported("Beta", "publication", first)
+    assert not supported("Atlas", "project", first)
+    assert not supported("Atlas", "publication", text)
+    assert not supported("Beta", "publication", second[:-2])  # clipped to the other link's token
+
+
+def test_typed_destination_rejects_featured_sibling_and_mismatched_change_number():
+    from core.product_release_findings import source_reference_supported
+
+    def supported(name, role, text, destination):
+        links = {"https://t.co/ref": destination}
+        ref = {"role": role, "url": destination, "source_locator": "post", "source_excerpt": text}
+        return source_reference_supported(name, ref, text, links)
+
+    text = "Delta を追加しました。Gamma でも利用可能です。 https://t.co/ref"
+    assert supported("Delta", "access", text, "https://service.example/providers/delta")
+    assert not supported("Gamma", "access", text, "https://service.example/providers/delta")
+    fix = "Atlas の修正 #822 が入りました。 https://t.co/ref"
+    assert supported("Atlas", "change", fix, "https://github.com/org/code/pull/822")
+    assert not supported("Atlas", "change", fix, "https://github.com/org/code/pull/821")
+    assert not supported("Atlas", "project", fix, "https://github.com/org/code/pull/822")
+
+
+def test_grouped_changes_preserve_exact_subjects_and_adjacent_plans_without_joining_names():
+    from core.product_release_findings import FindingLimits, expand_release_subjects
+
+    source = "本週の変更\n1 Harbor: Cedar と Elm が利用可能になりました。\n2 Atlas の旧 Premium プラン: 料金は 10 → 15。"
+    text = {"post": source}
+    value = envelope()
+    first = value["findings"][0]
+    first.pop("observed_name")
+    first.update(subjects=["Cedar", "Elm"], source_item="post#1", version="imagined")
+    fact = first["assertions"][0]
+    fact.update(source_locator="post#1", source_excerpt=None)
+    first["relationship_evidence"] = [
+        {"relationship_kind": "available_on", "related_name": "Harbor",
+         "source_excerpt": None, "source_locator": "post#1"},
+    ]
+    plan = deepcopy(first)
+    plan.update(subjects=["Premium"], source_item="post#2", version="old")
+    plan["assertions"][0].update(source_locator="post", source_excerpt=None)
+    del plan["relationship_evidence"]
+    value["findings"].append(plan)
+    packet = expand_release_subjects(value, text, FindingLimits(4, 8, 1000))
+    rows = {f["observed_name"]: f for f in parse(packet, passages=text)}
+    assert set(rows) == {"Cedar", "Elm", "Premium"}
+    assert all(row["version"] is None for row in rows.values())
+    for name in ("Cedar", "Elm"):
+        relation, = rows[name]["relationship_evidence"]
+        assert (relation["source_locator"], relation["source_excerpt"], relation["related_name"]) == (
+            "post", source.splitlines()[1], "Harbor",
+        )
+        assert rows[name]["assertions"][0]["assertion_text"] == source.splitlines()[1]
+    assert rows["Premium"]["assertions"][0]["source_excerpt"] == source.splitlines()[2]
+
+
+def test_directed_relationship_cannot_cross_items_or_use_a_partial_endpoint():
+    from core.product_release_findings import relationship_is_source_supported
+
+    text = "• Atlas now runs Green.\n• Good now hosts Gold."
+    def supported(name, related, excerpt, kind="runs"):
+        return relationship_is_source_supported(name, {"relationship_kind": kind, "related_name": related,
+                                               "source_excerpt": excerpt, "source_locator": "post"}, text)
+
+    assert supported("Atlas", "Green", text.splitlines()[0])
+    assert not supported("Atlas", "Gold", text)
+    assert not supported("Go", "Gold", text.splitlines()[1])
+    assert not supported("Atlas", "Atlas", text.splitlines()[0])
+    assert not supported("Atlas", "Green", text.splitlines()[0], kind="new_version")
+
+
+def test_compact_actions_keep_noncontiguous_brand_and_plan_separate_and_bind_the_item_heading():
+    from core.product_release_findings import FindingLimits, expand_release_subjects
+
+    source = "1 Orion 來年以前的舊 Pro Pass：漲價。\n2 Vega 新的 Gold 方案移除 Studio. Lab。"
+    limits = FindingLimits(4, 8, 1000)
+    value = {"schema": "pulse-release-findings-v1", "findings": [
+        {"subjects": [{"name": "Orion Pro Pass", "scope": "Orion"}], "source_item": "post#0", "change_kind": "terms",
+         "assertion_text": "Orion increased the price of Pro Pass", "counterpart": None, "category": "other"},
+        {"subjects": [{"name": "Gold", "scope": "Vega"}], "source_item": "post#1", "change_kind": "removal",
+         "counterpart": {"name": "Studio.Lab", "scope": None}, "assertion_text": "Removed Studio. Lab from Gold."},
+    ]}
+    passages = {"post": source}
+    packet = expand_release_subjects(value, passages, limits)
+    rows = parse(packet, passages=passages)
+    assert [r["observed_name"] for r in rows] == ["Pro Pass", "Gold"]
+    assert rows[1]["relationship_evidence"][0]["source_excerpt"] == source.splitlines()[1]
+    assert rows[1]["relationship_evidence"][0]["related_name"] == "Studio. Lab"
+
+
+def test_original_line_break_can_be_recovered_without_inventing_a_quotation():
+    from core.product_release_findings import FindingLimits, expand_release_subjects
+
+    source = "Relay's policy now permits offline access.\n\nPrevious terms required a connection."
+    value = envelope()
+    raw = value["findings"][0]
+    raw.pop("observed_name")
+    raw.update(source_item="post", subjects=["Relay"], change_kind="terms")
+    raw["assertions"][0].update(source_locator="post", source_excerpt=source.replace("\n\n", " "))
+    limits, passages = FindingLimits(4, 8, 1000), {"post": source}
+    packet = expand_release_subjects(value, passages, limits)
+    assert parse(packet, passages=passages)[0]["assertions"][0]["source_excerpt"] == source
+    raw["assertions"][0]["source_excerpt"] = "Relay's policy now permits all external use."
+    with pytest.raises(ValueError):
+        parse(expand_release_subjects(value, passages, limits), passages=passages)
+
+
 @pytest.mark.parametrize("kind", ["new_version", "finetune", "adapter", "quantized", "merge"])
 def test_lineage_preserves_reported_names_without_assigning_canonical_identity(kind):
     value = envelope()

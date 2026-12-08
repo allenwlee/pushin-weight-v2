@@ -9,10 +9,11 @@ import httpx
 from django.conf import settings
 from django.contrib.postgres.aggregates import BoolOr
 from django.db import connection
-from django.db.models import Exists, F, Max, OuterRef, Q, Value, Window
-from django.db.models.functions import Replace, RowNumber
+from django.db.models import Exists, F, Max, Min, OuterRef, Q, Value, Window
+from django.db.models.functions import Lower, Replace, RowNumber, Substr
 from django.utils import timezone
 
+from core.event_dossiers import unbound_review_q
 from core.benchmark_metric_identity import SOURCE_STATISTICS_POLICY
 from core.collection_budgets import (
     PlanningDeadline,
@@ -267,7 +268,7 @@ def _release_page(now, *, discovery_enabled=False):
                     event + "current_review__product_release__product_id" + lookup: eligible,
                 }
             )
-            | (Q(**{event + "current_review__isnull": True}) & Exists(member))
+            | (unbound_review_q(event + "current_review") & Exists(member))
         )
         .order_by()
         .values("event_dossier_source__event_dossier_id")
@@ -601,6 +602,52 @@ def _rotating_dossier_page(ids, slot, size=4):
     return list(ids[offset:offset + size])
 
 
+def _fresh_native_models(now):
+    """Use two of the existing fresh slots for models whose first reading can run now."""
+    native_prefix = "official-hf-model:"
+    reading = MetricValue.objects.filter(
+        observation__mapping__source_id="hf",
+        observation__mapping__subject__product_id=OuterRef("reported_product__product_key"),
+        observation__mapping__normalized_identifier=Lower(Substr(OuterRef("scope_key"), len(native_prefix) + 1)),
+        observation__observed_at__gte=OuterRef("event_dossier_source__post__fetched_at"),
+        observation__observed_at__lte=now,
+        source_metric__metric_key="downloads",
+    )
+    native = EventDossierClaim.objects.filter(
+        ~Exists(reading),
+        event_dossier_source_id=OuterRef("event_dossier_source_id"),
+        reported_product_id=OuterRef("reported_product_id"),
+        reported_brand_id=OuterRef("reported_product__brand_id"),
+        scope_key__startswith=native_prefix,
+        extraction_version="pulse-publisher-source-v1",
+        recorded_at__lte=now, source_archive__isnull=False,
+    )
+    # Different findings can share one Post and dossier. Match the self-identity
+    # to its own positive release decision and archive before granting a turn.
+    launched = EventDossierClaim.objects.filter(
+        event_dossier_source_id=OuterRef("event_dossier_source_id"),
+        source_archive_id=OuterRef("source_archive_id"),
+        scope_key=Replace(OuterRef("scope_key"), Value("pulse-self-identity-v1:"), Value("pulse-novelty-v1:")),
+        assertion_text__in=("new_release", "historical_release", "availability_update"),
+        recorded_at__lte=now,
+    )
+    dossier_key = "event_dossier_source__event_dossier_id"
+    intake = "event_dossier_source__post__fetched_at"
+    ready = EventDossierClaim.objects.filter(
+        Exists(native), Exists(launched),
+        extraction_version="pulse-product-identity-v1", scope_key__startswith="pulse-self-identity-v1:",
+        source_archive__isnull=False, recorded_at__lte=now,
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+        reported_product__product_type__code__in=MODEL_CATEGORIES,
+        reported_product__brand__is_sentinel=False,
+        **{intake + "__range": (now - FRESH_READING_WINDOW, now)},
+    ).exclude(reported_product__private=True).exclude(reported_product__disabled=True)
+    return list(
+        ready.order_by().values(dossier_key).annotate(first=Min(intake))
+        .order_by("first", dossier_key).values_list(dossier_key, flat=True)[:2]
+    )
+
+
 def _recent_publisher_findings(now, *, include_confirmed=False):
     """Admit a just-harvested launch even while its Product or date is pending."""
     dossier_key = "event_dossier_source__event_dossier_id"
@@ -616,8 +663,8 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
     )
     if not include_confirmed:
         pending = pending.filter(
-            ~Exists(proof), event_dossier_source__event_dossier__current_review__isnull=True,
-        )
+            ~Exists(proof),
+        ).filter(unbound_review_q("event_dossier_source__event_dossier__current_review"))
     pending = pending.order_by().values(dossier_key).annotate(latest=Max("recorded_at"))
     # Prioritize a model still inside its intake window without treating a
     # category on another finding or revision as evidence for this offering.
@@ -633,11 +680,14 @@ def _recent_publisher_findings(now, *, include_confirmed=False):
     ) & Q(Exists(model_category))
     # Retain the regular recent and rotating overflow turns for older or
     # unresolved evidence. Category only affects order for the first page.
-    fresh = list(
-        pending.filter(latest__gte=now - timedelta(minutes=30))
-        .annotate(latest_fresh_model=Max("recorded_at", filter=fresh_model))
+    fresh = _fresh_native_models(now) if include_confirmed else []
+    remaining = pending.filter(latest__gte=now - timedelta(minutes=30))
+    if fresh:
+        remaining = remaining.exclude(**{dossier_key + "__in": fresh})
+    fresh.extend(
+        remaining.annotate(latest_fresh_model=Max("recorded_at", filter=fresh_model))
         .order_by(F("latest_fresh_model").desc(nulls_last=True), "-latest", dossier_key)
-        .values_list(dossier_key, flat=True)[:8]
+        .values_list(dossier_key, flat=True)[:8 - len(fresh)]
     )
     overflow = pending.exclude(**{dossier_key + "__in": fresh}).order_by(dossier_key)
     slot = int(now.timestamp()) // 900
@@ -768,7 +818,11 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
                 evidence_cutoff = timezone.now()
                 if isinstance(recovered, PublisherEvidenceProgress) and _fresh_intake(recovered, evidence_cutoff):
                     result["fresh_publisher_progress"] = True
-        except (ValueError, httpx.HTTPError) as exc:
+        except PlanningDeadline:
+            raise
+        except (ValueError, httpx.HTTPError, TimeoutError) as exc:
+            # Release reconciliation raises a plain TimeoutError when its own budget
+            # ends; the dossier stays due and the remaining dossiers still collect.
             logging.getLogger(__name__).warning("Publisher recovery pending for %s: %s", identifier, type(exc).__name__)
         try:
             with bounded_planning(budget):
@@ -806,7 +860,9 @@ def _advance_metrics(dossier_ids, now, budget, result, discover_saved_endpoints,
                 with _discovery_budget(budget, reserve) as discovery:
                     if discovery is not None:
                         discover_verified_hf_model(strict, budget=discovery)
-            except (ValueError, httpx.HTTPError) as exc:
+            except PlanningDeadline:
+                raise
+            except (ValueError, httpx.HTTPError, TimeoutError) as exc:
                 logging.getLogger(__name__).warning("HF mapping pending for %s: %s", identifier, type(exc).__name__)
         if catalog_budget is not None:
             identity = strict

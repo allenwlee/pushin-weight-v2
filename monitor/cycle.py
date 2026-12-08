@@ -1594,7 +1594,7 @@ def _publish_stage1_classification(
         if is_combined and not result.get("release_unresolved") and not promotion_retry:
             from core.classified_product_releases import persist_publication_findings
 
-            persist_publication_findings(post=post, findings=release_findings)
+            persist_publication_findings(post=post, findings=release_findings, access_page=tweet.get("_cited_access_page"))
             from core.models import TargetedExtractionState
 
             TargetedExtractionState.objects.filter(
@@ -1613,6 +1613,12 @@ def _publish_stage1_classification(
                     post_id=post_id, tweet=tweet, result=release_only, model=model, run_id=run_id
                 ):
                     raise ValueError("classification_release_only_not_persisted")
+            elif tweet.get("_cited_access_page") is not None:
+                if not persist_release_only(
+                    post_id=post_id, tweet=tweet, result={"valid": False, "release_only": True}, model=model,
+                    run_id=run_id, preserve_selected=True, supplement_access=True,
+                ):
+                    raise ValueError("classification_cited_page_not_persisted")
         if queue_release:
             from core.targeted_extraction import request_targeted_release
 
@@ -4556,6 +4562,10 @@ class CycleRunner:
                 }
                 if settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
                     tweet["release_author_affiliations"] = affiliations_by_author.get(str(post.author_id), [])
+                if self.cfg.llm.classifier_pipeline == "compressed8_pulse_v1":
+                    from core.product_release_findings import source_reference_links
+
+                    tweet["release_reference_links"] = source_reference_links(text, post.entities)
                 classification_due = (
                     not translation_only
                     and state.source_collection_job_id == source_collection_job_id
@@ -4779,6 +4789,12 @@ class CycleRunner:
                     "revision"
                 ]
 
+            if (classifier_profile == "compressed8_pulse_v1" and classification_input_snapshot is None
+                    and repair_manifest is None and classification_tweets):
+                from core.product_release_access_pages import collect_cited_access_pages
+
+                collect_cited_access_pages(classification_tweets, {str(state.pk): state.post for state in claimed_states},
+                                           seconds=deadline.remaining() if deadline is not None else 8)
             if classifier_profile == "compressed8_pulse_v1" and repair_manifest is None:
                 prior_by_post = {}
                 for row in PostBrandClassificationState.objects.filter(

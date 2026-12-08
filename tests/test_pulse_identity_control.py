@@ -653,3 +653,28 @@ def test_expired_last_acquisition_attempt_does_not_abort_other_due_work(control)
     assert exhausted.state == "paused"
     ready.refresh_from_db()
     assert ready.last_success_id is not None
+
+
+def test_recovery_processes_the_new_source_and_keeps_scope_on_actionable_progress(monkeypatch, settings):
+    from uuid import uuid4
+
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    ids = [str(uuid4()), str(uuid4())]
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    selected = []
+    wakes = []
+
+    def collect(*, client, max_seconds, confirm_identities, dossier_ids):
+        assert 0 < max_seconds <= 10 and confirm_identities
+        selected.append(dossier_ids)
+        return {"requests": 1, "fresh_publisher_progress": True}
+
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
+    monkeypatch.setattr(product_release_acquisition, "dispatch_due_recovery", lambda **kwargs: wakes.append(kwargs))
+    recover_due_product_releases(dossier_ids=ids)
+    assert selected == [ids]
+    assert wakes == [{"dossier_ids": ids}]

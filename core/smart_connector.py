@@ -3,7 +3,7 @@
 from collections import defaultdict
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
@@ -252,7 +252,9 @@ def review_evidence_changed(dossier, previous, current):
     ).filter(_NATIVE_OWNER | Q(reported_brand_id__isnull=False))
 
     def accepted(review):
-        if review is None:
+        from core.event_dossiers import review_is_binding
+
+        if review is None or not review_is_binding(review):
             return relevant.filter(_NATIVE_OWNER | _SELF_IDENTITY)
         if review.review_state == "confirmed":
             return relevant.filter(review_decisions__review=review, review_decisions__disposition="accepted")
@@ -369,3 +371,77 @@ def _check_product(pk):
         return
     product.hf_metadata = {**metadata, _RECEIPT: receipt}
     product.save(update_fields=[*updates, "hf_metadata"])
+    if "brand" in updates and product.brand_id:
+        _propagate_verified_product_brand(product)
+
+
+def _propagate_verified_product_brand(product):
+    """When Smart-Connector confirms a Product's Brand, upgrade any placeholder
+    ``_unattributed`` PostBrandProduct edges and refresh provisional intake reviews
+    whose issuer company was previously empty."""
+    from core.event_dossiers import INTAKE_REVIEW_METHOD
+    from core.product_release_dossiers import _read_pulse_packet
+    from core.product_release_reviews import issuer_company, record_intake_conclusion
+
+    for edge in list(models.PostBrandProduct.objects.filter(product=product, brand_id="_unattributed")):
+        models.PostBrandProduct.objects.get_or_create(
+            post_id=edge.post_id,
+            brand_id=product.brand_id,
+            product=product,
+            defaults={
+                "observed_name": edge.observed_name,
+                "source_evidence": edge.source_evidence,
+                "verification_policy_version": edge.verification_policy_version,
+            },
+        )
+        models.PostBrandProduct.objects.filter(
+            post_id=edge.post_id, brand_id="_unattributed", product=product,
+        ).delete()
+
+    company_id = issuer_company(product, {})
+    if not company_id:
+        return
+    details = list(
+        models.ProductReleaseDetail.objects.filter(
+            product=product,
+            release_issuer_company__isnull=True,
+            review__method_version=INTAKE_REVIEW_METHOD,
+            review__event_dossier__current_review_id=F("review_id"),
+            review__event_dossier__merged_into__isnull=True,
+        ).select_related("review__event_dossier")[:16]
+    )
+    for detail in details:
+        dossier = detail.review.event_dossier
+        anchor = (
+            models.EventDossierClaim.objects.filter(
+                event_dossier_source__event_dossier=dossier,
+                scope_key__startswith="pulse-finding-v1:",
+                extraction_version__startswith="pulse-classified-findings-v1:",
+                source_archive__isnull=False,
+            )
+            .select_related("event_dossier_source__post", "source_archive")
+            .order_by("recorded_at", "pk")
+            .first()
+        )
+        if anchor is None:
+            continue
+        try:
+            packet = _read_pulse_packet(anchor)
+        except ValueError:
+            continue
+        identity_claim = (
+            models.EventDossierClaim.objects.filter(
+                event_dossier_source=anchor.event_dossier_source,
+                scope_key="pulse-self-identity-v1:" + packet["finding"]["finding_key"],
+                reported_product=product,
+            )
+            .order_by("recorded_at", "pk")
+            .first()
+        )
+        record_intake_conclusion(
+            dossier=dossier,
+            anchor=anchor,
+            finding=packet["finding"],
+            product=product,
+            identity_claim=identity_claim,
+        )

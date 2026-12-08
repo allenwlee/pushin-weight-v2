@@ -123,8 +123,8 @@
       "sha256": "573df532c2701c225f6f4c7c44a065a5846b159450404775d7204422e3854b38"
     },
     "shared_product_relationship_types.csv": {
-      "rows": 5,
-      "sha256": "63bd352b84bf49b62c7a1f7efb923b9c322749d86f18c869a99bb5aaabe5de15"
+      "rows": 14,
+      "sha256": "4c09afc4762007e4acc695ef960a8c21e4a03e31b4cf905fc27a92b7ec73dd33"
     },
     "shared_model_gating_states.csv": {
       "rows": 4,

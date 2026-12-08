@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from core.classified_product_releases import targeted_release_findings
+from core.models import Post
 from core.official_company_accounts import build_evidence
 
 
@@ -8,7 +9,7 @@ def extract(text, model, *, handle="southbrief", profile=None, org=None, **field
     record = {"source_excerpt": text, "model_name": model, "categories": ["model-other"],
               "publisher_relation": "source_author", "organization_name": org,
               "novelty": "new_release", **fields}
-    post = SimpleNamespace(pk="case", is_retweet=False, author_handle=handle)
+    post = Post(pk="case", text=text, is_retweet=False, author_handle=handle)
     return targeted_release_findings(post=post, tweet={"text": text, "author_profile_evidence": profile},
                                     records=[record])[0]
 
@@ -26,7 +27,7 @@ def test_ace_saved_profile_stands_without_repeated_name_in_bio():
             "observed_at": account.last_seen_at} in finding["publisher_profile"]["sources"]
 
 
-def test_reporter_is_distinct_from_explicit_publisher():
+def test_reporter_is_distinct_from_explicit_publisher(db):
     text = "Amini (@AminiTech) released Soma-1X Lite this week."
     finding = extract(text, "Soma-1X Lite")
     assert finding["issuer_evidence"] == {"relation": "attributed_party", "observed_name": "Amini",
@@ -46,7 +47,7 @@ def test_ordinary_mention_does_not_make_recipient_the_publisher():
     assert finding["issuer_evidence"]["relation"] == "source_author"
 
 
-def test_omitted_reporter_vote_recovers_only_literal_issuer_of_this_offering():
+def test_omitted_reporter_vote_recovers_only_literal_issuer_of_this_offering(db):
     excerpt = ("Amini (@AminiTech) released Soma-1X Lite this week, a small open model "
                "that turns scanned documents into structured text and tables.")
     for relation in (None, "unknown", "attributed_party"):
