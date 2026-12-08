@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -424,7 +424,12 @@ def _run_purpose_expression(cursor: Any) -> str:
     return job_purpose
 
 
-def _table_count(cursor: Any, table: str) -> int:
+def _table_count(
+    cursor: Any,
+    table: str,
+    *,
+    retained_narrative_statuses: Sequence[str] = (),
+) -> int:
     # Catalog work is scrubbed; exact parity covers retained numeric evidence.
     if table in {"collection_runs", "collection_observations"}:
         purpose = _run_purpose_expression(cursor)
@@ -434,6 +439,17 @@ def _table_count(cursor: Any, table: str) -> int:
             else "collection_observations o JOIN collection_runs r ON r.id = o.run_id"
         )
         cursor.execute(f"SELECT count(*) FROM {relation} WHERE {purpose} = 'metric'")
+        return int(cursor.fetchone()[0])
+    # Non-terminal trend narratives are scrubbed and cascade to subject labels;
+    # exact parity covers only labels attached to retained terminal narratives.
+    if table == "trend_narrative_subject_labels" and retained_narrative_statuses:
+        cursor.execute(
+            "SELECT count(*) FROM trend_narrative_subject_labels l "
+            "JOIN trend_narrative_subjects s ON s.id = l.subject_id "
+            "JOIN trend_narratives tn ON tn.id = s.trend_narrative_id "
+            "WHERE tn.status = ANY(%s)",
+            [list(retained_narrative_statuses)],
+        )
         return int(cursor.fetchone()[0])
     cursor.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)))
     return int(cursor.fetchone()[0])
@@ -450,7 +466,15 @@ def _source_exact_row_counts(
             table if table in source_tables else LEGACY_COLLECTION_TABLES.get(table)
         )
         if source_table in source_tables:
-            counts[table] = _table_count(cursor, source_table)
+            counts[table] = (
+                _table_count(
+                    cursor,
+                    source_table,
+                    retained_narrative_statuses=policy.scrub.retained_narrative_statuses,
+                )
+                if source_table == "trend_narrative_subject_labels"
+                else _table_count(cursor, source_table)
+            )
     return counts
 
 
@@ -964,7 +988,11 @@ class PsycopgSnapshotAdapter:
                         extra_post_ids=extra_post_ids,
                     )
                 else:
-                    row_counts[table] = _table_count(cursor, source_table)
+                    row_counts[table] = _table_count(
+                        cursor,
+                        source_table,
+                        retained_narrative_statuses=self.policy.scrub.retained_narrative_statuses,
+                    )
             if archive_jobs and "collection_jobs" not in source_tables:
                 row_counts["collection_jobs"] = 0
 
@@ -1285,7 +1313,11 @@ class PsycopgSnapshotAdapter:
             for table, column in cursor.fetchall():
                 columns.setdefault(str(table), set()).add(str(column))
             row_counts = {
-                table: _table_count(cursor, table)
+                table: _table_count(
+                    cursor,
+                    table,
+                    retained_narrative_statuses=self.policy.scrub.retained_narrative_statuses,
+                )
                 for table in self.policy.validation.exact_count_tables
             }
             table = self.policy.validation.latest_timestamp_table

@@ -110,7 +110,7 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
 ) -> None:
     from django.contrib.auth import get_user_model
     from django.contrib.sites.models import Site
-    from django.db import connection
+    from django.db import connection, transaction
 
     from core.models import (
         Account,
@@ -129,6 +129,7 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
         EventDossierSource,
         EventKind,
         Geolocation,
+        Locale,
         Post,
         PostBrand,
         PostBrandClassificationJudgment,
@@ -136,6 +137,8 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
         PostTranslationArtifact,
         PostTranslationText,
         TrendNarrative,
+        TrendNarrativeSubject,
+        TrendNarrativeSubjectLabel,
     )
 
     settings_dict = connection.settings_dict
@@ -626,8 +629,9 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
     content_job.last_attempt_attempt = content_attempt
     content_job.save(update_fields=["active_run", "last_attempt", "last_attempt_attempt"])
 
-    # TrendNarrative: 1 published (kept) + 1 checked transient (scrubbed).
-    TrendNarrative.objects.create(
+    # TrendNarrative: 1 published (kept) + 1 checked transient (scrubbed),
+    # each with a subject + localized label so scrub CASCADE parity is proven.
+    narrative_pub = TrendNarrative.objects.create(
         source_cycle_id="cyc-pub",
         window_days=1,
         status="published",
@@ -664,7 +668,7 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
         input_tokens=100,
         output_tokens=50,
     )
-    TrendNarrative.objects.create(
+    narrative_chk = TrendNarrative.objects.create(
         source_cycle_id="cyc-chk",
         window_days=7,
         status="checked",
@@ -695,6 +699,50 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
         input_tokens=0,
         output_tokens=0,
     )
+    locale_en = Locale.objects.get(code="en")
+    locale_zh = Locale.objects.get(code="zh-Hans")
+    with transaction.atomic():
+        subject_pub = TrendNarrativeSubject.objects.create(
+            trend_narrative=narrative_pub,
+            position=0,
+            support_type="measured_candidate",
+            entity_type="brand",
+            identity_type="brand",
+            brand=brand_a,
+            canonical_key_snapshot="brand_alpha",
+            candidate_id="cand-pub",
+        )
+        TrendNarrativeSubjectLabel.objects.create(
+            subject=subject_pub,
+            locale=locale_en,
+            label_snapshot="Brand Alpha",
+        )
+        TrendNarrativeSubjectLabel.objects.create(
+            subject=subject_pub,
+            locale=locale_zh,
+            label_snapshot="阿尔法",
+        )
+    with transaction.atomic():
+        subject_chk = TrendNarrativeSubject.objects.create(
+            trend_narrative=narrative_chk,
+            position=0,
+            support_type="measured_candidate",
+            entity_type="brand",
+            identity_type="brand",
+            brand=brand_a,
+            canonical_key_snapshot="brand_alpha",
+            candidate_id="cand-chk",
+        )
+        TrendNarrativeSubjectLabel.objects.create(
+            subject=subject_chk,
+            locale=locale_en,
+            label_snapshot="Brand Alpha Transient",
+        )
+        TrendNarrativeSubjectLabel.objects.create(
+            subject=subject_chk,
+            locale=locale_zh,
+            label_snapshot="阿尔法临时",
+        )
 
     # 3. Clone populated Django DB into src_db and apply real render-grants SQL.
     populated_dump = tmp_path / "populated_source.dump"
@@ -921,9 +969,15 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
             ).fetchone()
             assert job_row == ("completed", None, None, None)
 
-            # Excluded / scrubbed tables cleared; published narrative kept.
+            # Excluded / scrubbed tables cleared; published narrative + labels kept.
             assert conn.execute("SELECT count(*) FROM auth_user").fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM trend_narratives").fetchone()[0] == 1
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM trend_narrative_subject_labels"
+                ).fetchone()[0]
+                == 2
+            )
 
             # Zero unvalidated FKs across the entire database.
             invalid_fks = conn.execute(
