@@ -11,7 +11,7 @@ from decimal import ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from django.db import transaction
+from django.db import close_old_connections, connection, transaction
 from django.utils import timezone
 
 from core.models import (
@@ -185,14 +185,121 @@ def reconcile_hourly_finance_summary(slot, *, now=None, enqueue=None):
     if cutoff is None:
         return {"status": "no_collection_receipt", "scheduled": 0}
     source = f"{HOUR_SOURCE_PREFIX}{int(slot.timestamp())}"
-    scheduled = sum(
-        _coalesce_window_envelope(
-            window_days=window, source_cycle_id=source, facts_as_of=cutoff,
-            config=config, now=current, enqueue=enqueue or _enqueue_per_brand_stage,
+    enqueue_fn = enqueue or _enqueue_per_brand_stage
+    scheduled = 0
+    errors: list[dict[str, Any]] = []
+    for window in sorted(ALLOWED_TREND_WINDOWS):
+        try:
+            scheduled += _coalesce_window_envelope(
+                window_days=window,
+                source_cycle_id=source,
+                facts_as_of=cutoff,
+                config=config,
+                now=current,
+                enqueue=enqueue_fn,
+            )
+        except Exception as exc:
+            logger.exception(
+                "hourly finance trend summary reconcile failed window=%s slot=%s",
+                window,
+                slot.isoformat(),
+            )
+            errors.append(
+                {
+                    "window_days": window,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                }
+            )
+    result: dict[str, Any] = {"status": "reconciled", "scheduled": scheduled}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def _refresh_idle_db_connections() -> None:
+    """Release idle connections in standalone CLI runs without disrupting test transactions."""
+    if connection.get_autocommit() and not connection.in_atomic_block:
+        close_old_connections()
+
+
+def run_hourly_finance_summary(
+    slot: datetime, *, now: datetime | None = None, max_steps: int = 500
+) -> dict[str, Any]:
+    """Run one hourly Finance Trend Summary slot end-to-end in-process without Celery."""
+    pending: list[tuple[str, dict[str, Any]]] = []
+
+    def local_enqueue(kind: str, **kwargs: Any) -> None:
+        pending.append((kind, kwargs))
+
+    reconcile = reconcile_hourly_finance_summary(slot, now=now, enqueue=local_enqueue)
+    errors: list[dict[str, Any]] = list(reconcile.get("errors") or [])
+    counts = {"snapshots": 0, "stages": 0, "finalized": 0}
+    steps = 0
+    while pending and steps < max_steps:
+        _refresh_idle_db_connections()
+        kind, kwargs = pending.pop(0)
+        steps += 1
+        try:
+            if kind == "snapshot":
+                facts_as_of = kwargs["facts_as_of"]
+                if isinstance(facts_as_of, str):
+                    facts_as_of = datetime.fromisoformat(facts_as_of)
+                initialize_per_brand_snapshot(
+                    source_cycle_id=str(kwargs["source_cycle_id"]),
+                    window_days=int(kwargs["window_days"]),
+                    facts_as_of=facts_as_of,
+                    owner=str(kwargs.get("owner") or ""),
+                    fence=int(kwargs.get("fence") or 0),
+                    now=now,
+                    enqueue=local_enqueue,
+                )
+                counts["snapshots"] += 1
+            elif kind == "stage":
+                execute_per_brand_stage(
+                    int(kwargs["call_id"]),
+                    owner=str(kwargs.get("owner") or ""),
+                    fence=int(kwargs.get("fence") or 0),
+                    now=now,
+                    enqueue=local_enqueue,
+                )
+                counts["stages"] += 1
+            elif kind == "finalize":
+                if finalize_per_brand_run(
+                    int(kwargs["run_id"]), now=now, enqueue=local_enqueue
+                ):
+                    counts["finalized"] += 1
+            else:
+                raise ValueError(f"unsupported trend narrative stage kind: {kind}")
+        except Exception as exc:
+            logger.exception(
+                "hourly finance trend summary step failed kind=%s kwargs=%s",
+                kind,
+                kwargs,
+            )
+            errors.append(
+                {
+                    "kind": kind,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                }
+            )
+    if pending:
+        errors.append(
+            {
+                "kind": "drain",
+                "error_type": "StepLimitExceeded",
+                "message": f"max_steps={max_steps} reached with {len(pending)} pending items",
+            }
         )
-        for window in sorted(ALLOWED_TREND_WINDOWS)
-    )
-    return {"status": "reconciled", "scheduled": scheduled}
+    return {
+        "status": reconcile["status"],
+        "slot": slot.isoformat(),
+        "scheduled": int(reconcile.get("scheduled") or 0),
+        "steps": steps,
+        **counts,
+        "errors": errors,
+    }
 
 
 def initialize_per_brand_snapshot(
@@ -572,11 +679,33 @@ def _suspend_run(
             locked = TrendNarrativeRun.objects.select_for_update().get(pk=run.pk)
             if locked.status != TrendNarrativeRun.Status.PREPARING:
                 return
+            done = set(
+                locked.brand_narratives.values_list("brand_key_snapshot", flat=True)
+            )
             for dossier in locked.snapshot["dossiers"]:
-                _prepare_outcome(locked, dossier, status=(
-                    BrandTrendNarrative.Status.HELD if dossier["outcome"] == "narrative_eligible"
-                    else BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE
-                ), now=now, error_code=reason)
+                if dossier["brand_key"] in done:
+                    continue
+                outcome = dossier.get("outcome")
+                if outcome == "narrative_eligible":
+                    status = BrandTrendNarrative.Status.HELD
+                    error_code = reason
+                elif outcome == "no_content":
+                    status = BrandTrendNarrative.Status.NO_CONTENT
+                    error_code = outcome
+                else:
+                    status = BrandTrendNarrative.Status.DATA_QUALITY_UNAVAILABLE
+                    error_code = (
+                        outcome
+                        if outcome == "observed_count"
+                        else dossier.get("outcome_reason") or outcome or status
+                    )
+                _prepare_outcome(
+                    locked,
+                    dossier,
+                    status=status,
+                    now=now,
+                    error_code=error_code,
+                )
             locked.status = TrendNarrativeRun.Status.TERMINAL
             locked.save(update_fields=["status", "updated_at"])
         enqueue("finalize", run_id=run.pk)
@@ -592,17 +721,23 @@ def _suspend_run(
 
 
 def execute_per_brand_stage(
-    call_id: int, *, owner: str = "", fence: int = 0, now: datetime | None = None
+    call_id: int,
+    *,
+    owner: str = "",
+    fence: int = 0,
+    now: datetime | None = None,
+    enqueue=None,
 ) -> dict[str, Any]:
     """Execute exactly one rank, editor, or critic transport for a claimed call."""
     current = now or timezone.now()
     config = _load_config()
+    next_enqueue = enqueue or _enqueue_per_brand_stage
     call = TrendNarrativeProviderCall.objects.select_related("run").get(pk=call_id)
     if hourly_runtime_enabled() != (call.run.workflow_key == HOURLY_WORKFLOW):
         _terminalize_expired_sent(call, now=current)
         return {"status": "workflow_inactive", "call_id": call_id}
     if call.run.workflow_key == HOURLY_WORKFLOW and current >= call.run.interval + timedelta(minutes=55):
-        _reconcile_run(call.run, config=config, now=current, enqueue=_enqueue_per_brand_stage)
+        _reconcile_run(call.run, config=config, now=current, enqueue=next_enqueue)
         return {"status": "expired", "call_id": call_id}
     if not config.provider_calls_active:
         return {"status": "provider_disabled", "call_id": call_id}
@@ -626,6 +761,7 @@ def execute_per_brand_stage(
         claimed.pk, owner=owner, fence=claimed.claim_fence, now=current
     ):
         return {"status": "claim_lost", "call_id": call_id}
+    _refresh_idle_db_connections()
     try:
         response = execute_per_brand_provider_request(
             claimed.request_packet["provider_request"],
@@ -639,6 +775,7 @@ def execute_per_brand_stage(
             },
         )
     except HeadlineGenerationError as exc:
+        _refresh_idle_db_connections()
         # Once sent, even a timeout is unknown rather than safely retryable.
         marker = (
             mark_trend_narrative_provider_call_ambiguous
@@ -668,9 +805,10 @@ def execute_per_brand_stage(
             claimed.run,
             config=config,
             now=timezone.now(),
-            enqueue=_enqueue_per_brand_stage,
+            enqueue=next_enqueue,
         )
         return {"status": "terminal_failure", "call_id": call_id}
+    _refresh_idle_db_connections()
     payload = {
         "raw_text": response.raw_text,
         "input_tokens": response.input_tokens,
@@ -693,12 +831,14 @@ def execute_per_brand_stage(
         latency_ms=response.latency_ms,
     )
     _reconcile_run(
-        claimed.run, config=config, now=timezone.now(), enqueue=_enqueue_per_brand_stage
+        claimed.run, config=config, now=timezone.now(), enqueue=next_enqueue
     )
     return {"status": "completed", "call_id": call_id}
 
 
-def finalize_per_brand_run(run_id: int, *, now: datetime | None = None) -> bool:
+def finalize_per_brand_run(
+    run_id: int, *, now: datetime | None = None, enqueue=None
+) -> bool:
     current = now or timezone.now()
     run = TrendNarrativeRun.objects.get(pk=run_id)
     if hourly_runtime_enabled() != (run.workflow_key == HOURLY_WORKFLOW):
@@ -731,7 +871,7 @@ def finalize_per_brand_run(run_id: int, *, now: datetime | None = None) -> bool:
             run,
             config=_load_config(),
             now=current,
-            enqueue=_enqueue_per_brand_stage,
+            enqueue=enqueue or _enqueue_per_brand_stage,
         )
     return completed
 

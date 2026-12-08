@@ -171,7 +171,8 @@ Production harvesting is synchronous and has one scheduler:
 | `pushinweight-harvest` | Render cron, `*/15 * * * *`, `python manage.py run_cycle --scheduled` |
 | `pushinweight-db-shadow` | PostgreSQL used by the deployed web/cron services |
 | `pushinweight-headlines-broker` | Available owned Key Value broker for `trend-narratives` |
-| `pushinweight-headlines` | Active queue-only worker for `trend-narratives`, concurrency/prefetch one |
+| `pushinweight-headlines` | Active queue-only worker (`standard` plan, 2 GB) for `trend-narratives` (editorial, Chatter, product releases), concurrency/prefetch one |
+| `pushinweight-finance-trend-summary` | Direct hourly Render cron (`10 * * * *`), `python manage.py run_finance_trend_summary`, runs Finance Trend Summary end-to-end against `pushinweight-db-shadow` and DeepInfra without Celery |
 | `pushinweight-synthesis` | PostgreSQL-only worker for demand-triggered trilingual post synthesis |
 | legacy `pushinweight-worker` | Suspended; old SHA; do not reactivate |
 | legacy `pushinweight-beat` | Suspended; old SHA; do not reactivate |
@@ -187,29 +188,36 @@ The additive `render.yaml` declares the desired topology:
 | Resource | Purpose |
 |---|---|
 | `pushinweight-headlines-broker` | Owned persistent/no-eviction Key Value broker |
-| `pushinweight-headlines` | Dedicated Celery worker consuming only `trend-narratives`, concurrency/prefetch one |
+| `pushinweight-headlines` | Dedicated Celery worker (`standard`, 2 GB) consuming only `trend-narratives` (editorial, Chatter, product releases), concurrency/prefetch one |
+| `pushinweight-finance-trend-summary` | Direct hourly Render cron (`10 * * * *`) executing `python manage.py run_finance_trend_summary` end-to-end without Celery |
 
-The candidate Blueprint adds `pushinweight-finance-trend-summary` at minute
-10 of every UTC hour so the top-of-hour harvest has time to commit. Its
-command, `python manage.py enqueue_finance_trend_summary`, uses the existing
-broker. The service has no provider or database credentials. The shared
-worker reads collection receipts and prepares and publishes summaries for the
-four chart windows. Browser requests read the saved results.
+The Blueprint schedules `pushinweight-finance-trend-summary` at minute 10 of
+every UTC hour so the top-of-hour harvest has time to commit. Its command,
+`python manage.py run_finance_trend_summary`, connects directly to
+`pushinweight-db-shadow` (`ORIGINAL_CONTENT_STORAGE=shared`) and DeepInfra
+(`DEEPINFRA_API_KEY`) with no Celery broker dependency, so `pushinweight-headlines`
+backlog or memory pressure cannot stall hourly Finance Trend Summary runs. It
+reads collection receipts and prepares, reviews, and publishes summaries for
+the four chart windows (`1`, `7`, `30`, `365`). Browser requests read the saved
+results.
 
 Staging keeps the candidate scheduler's schedule at `0 0 31 2 *` and
-`X_MONITOR_HEADLINE_ENQUEUE_ENABLED=False` at rest. Enable enqueue and provider
-calls for a bounded verification only after checking that the candidate SHA,
-staging worker, broker and database are ready. A manually triggered command
-before minute 10 reports that the current slot is waiting for collection.
-Restore the disabled trial controls after verification.
+`X_MONITOR_HEADLINE_ENQUEUE_ENABLED=False` and
+`X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED=False` at rest. Enable enqueue and
+provider calls for a bounded verification only after checking that the candidate
+SHA and staging database are ready. A manually triggered command before minute
+10 reports that the current slot is waiting for collection. Restore the disabled
+trial controls after verification.
 
-Before applying the production scheduler, verify that the existing worker is
-running the candidate SHA with `X_MONITOR_HOURLY_FINANCE_SUMMARY=True`. This is
-the compatibility fence for delayed legacy work. The harvest keeps its
+Before applying the production scheduler, verify that the service is running
+the candidate SHA with `X_MONITOR_HOURLY_FINANCE_SUMMARY=True`,
+`ORIGINAL_CONTENT_STORAGE=shared`, `DATABASE_URL` bound to
+`pushinweight-db-shadow`, and `DEEPINFRA_API_KEY`. The harvest keeps its
 15-minute schedule and independent editorial handoff. Its old
 `X_MONITOR_HEADLINE_ENQUEUE_ENABLED` setting is false so even an older harvest
-revision stops submitting the legacy producer. The shared queue continues to
-carry editorial, Chatter, and product-release work.
+revision stops submitting the legacy producer. The shared `trend-narratives`
+queue continues to carry editorial, Chatter, and product-release work on
+`pushinweight-headlines`.
 
 The worker command intentionally omits beat and consumes no default/harvest
 queue:
@@ -242,7 +250,7 @@ These controls are independent and fail closed:
 | Service | Variable | Blueprint value after production proof |
 |---|---|---|
 | web | `X_MONITOR_HEADLINE_SERVING_ENABLED` | `True` |
-| hourly summary cron | `X_MONITOR_HEADLINE_ENQUEUE_ENABLED` | `True` |
+| hourly summary cron | `X_MONITOR_HEADLINE_ENQUEUE_ENABLED` / `X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED` | `True` |
 | headline worker | `X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED` | `True` |
 | synthesis worker | `X_MONITOR_SYNTHESIS_PROVIDER_CALLS_ENABLED` | `True` |
 

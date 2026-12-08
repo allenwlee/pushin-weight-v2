@@ -1497,3 +1497,151 @@ def test_stale_recap_discloses_its_own_coverage_and_current_coverage_separately(
     assert card["headline"] == saved.headline_en
     assert card["coverage_note"] == ("Saved recap: 45% of expected collection time is missing. "
                                      "Current window: 10% of expected collection time is missing.")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("locale", "unpublished_secondary", "held_secondary"),
+    [
+        (
+            "en",
+            "No scheduled summary has been published for this window yet.",
+            "The latest review attempt did not produce a publishable narrative.",
+        ),
+        (
+            "zh_cn",
+            "该时段尚未发布定时趋势摘要。",
+            "最近一次审核未生成可发布的趋势摘要。",
+        ),
+        (
+            "ja",
+            "この期間の定期トレンド分析はまだ公開されていません。",
+            "最新の確認では公開可能な分析を生成できませんでした。",
+        ),
+    ],
+)
+def test_unpublished_first_run_distinguished_from_reviewed_hold_across_locales(
+    client, monkeypatch, locale, unpublished_secondary, held_secondary
+):
+    from monitor import trend_narrative_projection as proj
+    from monitor import views
+
+    brand = _brand("llama", "Meta")
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr(proj, "_load_config", lambda: _config())
+    views._HOME_CHART_CACHE.clear()
+
+    # 1. No visible run published yet -> unpublished pending copy on both chart API and rendered dashboard card.
+    res_unpub = client.get("/chart/", {"filters": json.dumps({"brands": ["llama"]}), "window": 1, "locale": locale})
+    assert res_unpub.status_code == 200
+    card_unpub = res_unpub.json()["trend_narrative"]["items"][0]
+    assert card_unpub["state"] == "unavailable"
+    assert card_unpub["attempted_at"] is None
+    assert card_unpub["secondary"] == unpublished_secondary
+    dash_unpub = client.get("/api/v2/dashboard/each/headline/", {"brand": "llama", "window": 1, "locale": locale})
+    assert dash_unpub.status_code == 200
+    assert unpublished_secondary in dash_unpub.json()["html"]
+    assert held_secondary not in dash_unpub.json()["html"]
+
+    # 2. A published run actually evaluated Meta and held/rejected it -> reviewed-hold copy.
+    run = _per_brand_run(
+        [brand],
+        cycle="hourly-finance:1796641200",
+        workflow_key=HOURLY_WORKFLOW,
+    )
+    _per_brand_outcome(
+        run,
+        brand,
+        status=BrandTrendNarrative.Status.HELD,
+        error_code="output_contract_invalid",
+    )
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    views._HOME_CHART_CACHE.clear()
+
+    res_held = client.get("/chart/", {"filters": json.dumps({"brands": ["llama"]}), "window": 1, "locale": locale})
+    assert res_held.status_code == 200
+    card_held = res_held.json()["trend_narrative"]["items"][0]
+    assert card_held["state"] == "unavailable"
+    assert card_held["attempted_at"] is not None
+    assert card_held["secondary"] == held_secondary
+    dash_held = client.get("/api/v2/dashboard/each/headline/", {"brand": "llama", "window": 1, "locale": locale})
+    assert dash_held.status_code == 200
+    assert held_secondary in dash_held.json()["html"]
+    assert unpublished_secondary not in dash_held.json()["html"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unpublished_vs_reviewed_hold_copy_renders_in_browser_on_home_and_each(
+    request, settings, monkeypatch
+):
+    from playwright.sync_api import expect, sync_playwright
+
+    from monitor import views
+
+    settings.SECURE_SSL_REDIRECT = False
+    live_server = request.getfixturevalue("live_server")
+    brand = _brand("llama", "Meta")
+    run = _per_brand_run([brand], cycle="hourly-finance:1796641200", workflow_key=HOURLY_WORKFLOW)
+    _per_brand_outcome(
+        run,
+        brand,
+        status=BrandTrendNarrative.Status.HELD,
+        error_code="output_contract_invalid",
+    )
+    assert activate_trend_narrative_run(run.pk, now=NOW)
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr("monitor.trend_narrative_projection._load_config", lambda: _config())
+    views._HOME_CHART_CACHE.clear()
+
+    cases = (
+        (
+            "en",
+            "The latest review attempt did not produce a publishable narrative.",
+            "No scheduled summary has been published for this window yet.",
+        ),
+        (
+            "zh_hans",
+            "最近一次审核未生成可发布的趋势摘要。",
+            "该时段尚未发布定时趋势摘要。",
+        ),
+        (
+            "ja",
+            "最新の確認では公開可能な分析を生成できませんでした。",
+            "この期間の定期トレンド分析はまだ公開されていません。",
+        ),
+    )
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            for locale, held_copy, unpub_copy in cases:
+                assert page.goto(
+                    f"{live_server.url}/?locale={locale}&window=1",
+                    wait_until="domcontentloaded",
+                ).ok
+                card = page.locator('[data-pw-headline-item][data-pw-brand-key="llama"]')
+                secondary = card.locator("[data-pw-headline-item-secondary]")
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(held_copy)
+                page.locator('[data-pw-window-btn="7"]').click()
+                expect(page.locator("[data-pw-headline]")).to_have_attribute("data-pw-window", "7")
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(unpub_copy)
+
+                assert page.goto(
+                    f"{live_server.url}/dashboard/each?brand=llama&locale={locale}&window=1",
+                    wait_until="domcontentloaded",
+                ).ok
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(held_copy)
+                assert page.goto(
+                    f"{live_server.url}/dashboard/each?brand=llama&locale={locale}&window=7",
+                    wait_until="domcontentloaded",
+                ).ok
+                expect(secondary).to_be_visible()
+                expect(card.locator("[data-pw-headline-secondary-copy]")).to_have_text(unpub_copy)
+        finally:
+            browser.close()

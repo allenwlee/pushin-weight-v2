@@ -845,3 +845,233 @@ headline_narrative:
     assert config.model == "deepseek-v4-flash"
     assert config.timeout_seconds == 33
     assert config.activation_state == "owner_override"
+
+
+def _focus_finance_packet():
+    return {
+        "packet_schema_version": 3,
+        "batch_key": "1d:001",
+        "finance_summary": True,
+        "manifest_brand_keys": ["llama"],
+        "dossiers": [
+            {
+                "brand_key": "llama",
+                "display_name_en": "Meta",
+                "display_name_zh_cn": "Meta",
+                "scopes": {
+                    "s1": {"brand_key": "llama", "basis": "observed_window"},
+                    "s2": {"brand_key": "llama", "basis": "observed_window"},
+                    "s3": {"brand_key": "llama", "basis": "observed_window"},
+                },
+                "facts": [
+                    {
+                        "fact_id": "f:llama:activity:observed_rate_change_pct",
+                        "family": "activity",
+                        "value": "45.95",
+                        "unit": "percent",
+                        "scope_ref": "s3",
+                    },
+                    {
+                        "fact_id": "f:llama:category:sentiment:neutral:0",
+                        "family": "category",
+                        "value": "39",
+                        "unit": "posts",
+                        "scope_ref": "s1",
+                    },
+                    {
+                        "fact_id": "f:llama:category:sentiment:neutral:1",
+                        "family": "category",
+                        "value": "70",
+                        "unit": "posts",
+                        "scope_ref": "s2",
+                    },
+                ],
+                "evidence": [
+                    {
+                        "evidence_id": "e_1",
+                        "excerpt": "Meta posting activity discussion.",
+                    }
+                ],
+                "finance_context": {
+                    "scope": "observed_intervals",
+                    "peak_windows": [],
+                    "focus_window": {
+                        "period_pt": "Dec 6 2:30 AM PST–3:00 AM PST",
+                        "claim_start_en": "Meta posting rose Dec 6 2:30 AM PST–3:00 AM PST",
+                        "fact_ids": ["f:llama:activity:observed_rate_change_pct"],
+                        "evidence_ids": ["e_1"],
+                    },
+                    "category_comparison": {
+                        "fact_ids": [
+                            "f:llama:category:sentiment:neutral:0",
+                            "f:llama:category:sentiment:neutral:1",
+                        ],
+                        "text_en": "Neutral posts rose from 39 to 70.",
+                    },
+                },
+            }
+        ],
+    }
+
+
+def test_focus_window_critic_request_omits_two_peak_prompt_when_no_peaks():
+    packet = _focus_finance_packet()
+    config = HeadlineNarrativeConfig(
+        provider="deepinfra",
+        base_url="https://api.deepinfra.com/v1/openai",
+        model="deepseek-ai/DeepSeek-V4-Flash-0731",
+        editor_prompt_version="headline-editor-finance-v9-ja",
+        critic_prompt_version="headline-critic-finance-source-audit-source-ledger-only-v56-ja",
+        editor_request_profile="headline_editor_v4",
+        critic_request_profile="headline_critic_v6",
+    )
+    editor_env, _ = build_per_brand_editor_request(packet, config)
+    _, critic_req = build_per_brand_critic_request(
+        editor_env,
+        "{}",
+        {"status": "invalid", "error_codes": ["editor_json_invalid"]},
+        config,
+    )
+    system = critic_req["system"]
+    assert "Review the two measured peaks" not in system
+    assert "Make three propositions: peak1 and peak2" not in system
+    assert "Preserve every proposition referenced" in system
+
+
+def test_critic_restores_omitted_unchanged_validated_secondary_proposition(caplog):
+    import logging
+
+    packet = _focus_finance_packet()
+    config = HeadlineNarrativeConfig(
+        provider="deepinfra",
+        base_url="https://api.deepinfra.com/v1/openai",
+        model="deepseek-ai/DeepSeek-V4-Flash-0731",
+        editor_prompt_version="headline-editor-finance-v9-ja",
+        critic_prompt_version="headline-critic-finance-source-audit-source-ledger-only-v56-ja",
+        editor_request_profile="headline_editor_v4",
+        critic_request_profile="headline_critic_v6",
+    )
+    editor_env, _ = build_per_brand_editor_request(packet, config)
+    valid_narrative = {
+        "brand_key": "llama",
+        "headline_en": "Meta posting rose Dec 6 2:30 AM PST–3:00 AM PST, up 45.95 percent.",
+        "headline_zh_cn": "Meta 发帖量上升 45.95%。",
+        "headline_ja": "Meta の投稿は 45.95% 上昇。",
+        "secondary_en": "Neutral posts rose from 39 to 70.",
+        "secondary_zh_cn": "中性帖从 39 增至 70。",
+        "secondary_ja": "中立投稿は 39 から 70 に増加。",
+        "narrative_kind": "content_shift",
+        "confidence": "medium",
+        "headline_proposition_ids": ["llama_peak1"],
+        "secondary_proposition_ids": ["llama_detail"],
+        "events": [],
+        "propositions": [
+            {
+                "proposition_id": "llama_peak1",
+                "output_section": "headline",
+                "claim_type": "content_summary",
+                "evidence_ids": ["e_1"],
+                "fact_ids": ["f:llama:activity:observed_rate_change_pct"],
+                "measurements": [
+                    {
+                        "fact_id": "f:llama:activity:observed_rate_change_pct",
+                        "value": "45.95",
+                        "unit": "percent",
+                        "scope_ref": "s3",
+                    }
+                ],
+                "claim_en": "Meta posting rose Dec 6 2:30 AM PST–3:00 AM PST, up 45.95 percent.",
+                "claim_zh_cn": "Meta 发帖量上升 45.95%。",
+                "claim_ja": "Meta の投稿は 45.95% 上昇。",
+            },
+            {
+                "proposition_id": "llama_detail",
+                "output_section": "secondary",
+                "claim_type": "content_summary",
+                "evidence_ids": ["e_1"],
+                "fact_ids": [
+                    "f:llama:category:sentiment:neutral:0",
+                    "f:llama:category:sentiment:neutral:1",
+                ],
+                "measurements": [
+                    {
+                        "fact_id": "f:llama:category:sentiment:neutral:0",
+                        "value": "39",
+                        "unit": "posts",
+                        "scope_ref": "s1",
+                    },
+                    {
+                        "fact_id": "f:llama:category:sentiment:neutral:1",
+                        "value": "70",
+                        "unit": "posts",
+                        "scope_ref": "s2",
+                    },
+                ],
+                "claim_en": "Neutral posts rose from 39 to 70.",
+                "claim_zh_cn": "中性帖从 39 增至 70。",
+                "claim_ja": "中立投稿は 39 から 70 に増加。",
+            },
+        ],
+    }
+    editor_response = {
+        "editor_response_schema_version": 3,
+        "packet_hash": editor_env["packet_hash"],
+        "batch_key": "1d:001",
+        "brands": [valid_narrative],
+    }
+    validated_editor = validate_per_brand_editor_response(editor_response, editor_env)
+    critic_env, _ = build_per_brand_critic_request(
+        editor_env,
+        json.dumps(editor_response),
+        {"status": "valid", "error_codes": [], "response": validated_editor},
+        config,
+    )
+
+    # Exact prod 78518 failure: critic keeps secondary_* text & IDs unchanged, drops llama_detail.
+    repaired_dropped = json.loads(json.dumps(valid_narrative))
+    repaired_dropped["propositions"] = [repaired_dropped["propositions"][0]]
+    critic_resp = {
+        "critic_response_schema_version": 3,
+        "packet_hash": editor_env["packet_hash"],
+        "batch_key": "1d:001",
+        "decisions": [
+            {
+                "brand_key": "llama",
+                "decision": "repair",
+                "narrative": repaired_dropped,
+                "hold_code": None,
+            }
+        ],
+    }
+    validated = validate_per_brand_critic_response(critic_resp, critic_env)
+    assert validated["decisions"][0]["decision"] == "repair"
+    assert [p["proposition_id"] for p in validated["decisions"][0]["narrative"]["propositions"]] == [
+        "llama_peak1",
+        "llama_detail",
+    ]
+
+    # If the critic ALSO modified secondary_en while omitting llama_detail, it must still hold & log the real code.
+    altered_dropped = json.loads(json.dumps(repaired_dropped))
+    altered_dropped["secondary_en"] = "Different secondary wording."
+    critic_resp_bad = {
+        "critic_response_schema_version": 3,
+        "packet_hash": editor_env["packet_hash"],
+        "batch_key": "1d:001",
+        "decisions": [
+            {
+                "brand_key": "llama",
+                "decision": "repair",
+                "narrative": altered_dropped,
+                "hold_code": None,
+            }
+        ],
+    }
+    with caplog.at_level(logging.WARNING):
+        held = validate_per_brand_critic_response(critic_resp_bad, critic_env)
+    assert held["decisions"][0] == {
+        "brand_key": "llama",
+        "decision": "hold",
+        "narrative": None,
+        "hold_code": "output_contract_invalid",
+    }
+    assert "editor_response_propositions_invalid" in caplog.text

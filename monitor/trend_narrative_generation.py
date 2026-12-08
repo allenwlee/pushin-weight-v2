@@ -490,7 +490,18 @@ headline proposition. Bind only its endpoint fact and cite no posts for it. The 
 collection disclosure. If there is no category comparison, use only a brief
 supported secondary detail and leave the category discussion out.
 """
-_PEAK_CRITIC_INSTRUCTION = "Review the two measured peaks and their separate source groups first.\n"
+_PEAK_CRITIC_INSTRUCTION = (
+    "Review the two measured peaks and their separate source groups first. "
+    "Preserve every proposition referenced by headline_proposition_ids or "
+    "secondary_proposition_ids in propositions, including unchanged "
+    "category_comparison propositions.\n"
+)
+_FOCUS_CRITIC_INSTRUCTION = (
+    "Review the measured focus window and category comparison against the source "
+    "dossier first. Preserve every proposition referenced by "
+    "headline_proposition_ids or secondary_proposition_ids in propositions, "
+    "including unchanged category_comparison propositions.\n"
+)
 
 EDITOR_SYSTEM_PROMPT_0731_FINANCE = (
     "For every manifest brand, select evidence and write supported claims before "
@@ -888,10 +899,13 @@ def build_per_brand_critic_request(
     packet = _validate_per_brand_packet(
         envelope.get("analysis_packet"), require_dossiers=True
     )
-    peak_review = config.provider == "deepinfra" and (packet.get("finance_summary") or any(
+    has_peaks = any(
         (dossier.get("finance_context") or {}).get("peak_windows")
         for dossier in packet["dossiers"]
-    ))
+    )
+    peak_review = config.provider == "deepinfra" and (
+        packet.get("finance_summary") or has_peaks
+    )
     if peak_review:
         config = config.model_copy(update={"critic_prompt_version": "headline-critic-finance-peaks-v1-ja"})
     if len(packet["manifest_brand_keys"]) > config.per_brand_batch_size:
@@ -1092,7 +1106,9 @@ def build_per_brand_critic_request(
         model=config.model,
         max_tokens=config.critic_max_tokens,
         system=(
-            _PEAK_CRITIC_INSTRUCTION + CRITIC_SYSTEM_PROMPT_0731_FINANCE + _PEAK_EXPLANATION_RULES
+            (_PEAK_CRITIC_INSTRUCTION if has_peaks else _FOCUS_CRITIC_INSTRUCTION)
+            + CRITIC_SYSTEM_PROMPT_0731_FINANCE
+            + (_PEAK_EXPLANATION_RULES if has_peaks else "")
             + (_HOURLY_CURVE_RULES if packet.get("finance_summary") else "")
             if peak_review
             else
@@ -1726,6 +1742,11 @@ def validate_per_brand_critic_response(
         raise HeadlineGenerationError(
             "critic_response_manifest_mismatch", transport_completed=True
         )
+    draft_by_brand: dict[str, Mapping[str, Any]] = {}
+    if (envelope.get("editor_parse") or {}).get("status") == "valid":
+        for bundle in envelope.get("review_bundles") or []:
+            if isinstance(bundle, Mapping) and isinstance(bundle.get("draft"), Mapping):
+                draft_by_brand[str(bundle.get("brand_key") or "")] = bundle["draft"]
     normalized = _copy_json(response)
     for decision in normalized["decisions"]:
         required = {"brand_key", "decision", "narrative", "hold_code"}
@@ -1804,13 +1825,24 @@ def validate_per_brand_critic_response(
                     raise HeadlineGenerationError(
                         "critic_response_headline_source_invalid", transport_completed=True
                     )
+            draft = draft_by_brand.get(str(decision.get("brand_key") or ""))
+            if draft is not None:
+                _restore_unchanged_draft_propositions(
+                    narrative, draft, require_ja=require_ja
+                )
             try:
                 _validate_per_brand_narrative(
                     narrative, packet, require_ja=require_ja, require_measurements=require_measurements
                 )
-            except HeadlineGenerationError:
+            except HeadlineGenerationError as exc:
                 if "ledger-only" in envelope.get("prompt_version", ""):
                     raise
+                logger.warning(
+                    "trend narrative critic output rejected batch=%s brand=%s code=%s",
+                    packet["batch_key"],
+                    decision.get("brand_key"),
+                    exc.code,
+                )
                 decision.update(
                     decision="hold",
                     narrative=None,
@@ -1827,6 +1859,47 @@ def validate_per_brand_critic_response(
                 "critic_response_decision_invalid", transport_completed=True
             )
     return normalized
+
+
+def _restore_unchanged_draft_propositions(
+    narrative: dict[str, Any],
+    draft: Mapping[str, Any],
+    *,
+    require_ja: bool,
+) -> None:
+    """Restore an omitted proposition only when the critic kept that section verbatim."""
+    propositions = narrative.get("propositions")
+    draft_propositions = draft.get("propositions")
+    if not isinstance(propositions, list) or not isinstance(draft_propositions, list):
+        return
+    present_ids = {
+        str(row.get("proposition_id"))
+        for row in propositions
+        if isinstance(row, Mapping) and isinstance(row.get("proposition_id"), str)
+    }
+    draft_by_id = {
+        str(row.get("proposition_id")): row
+        for row in draft_propositions
+        if isinstance(row, Mapping) and isinstance(row.get("proposition_id"), str)
+    }
+    locales = ("en", "zh_cn", "ja") if require_ja else ("en", "zh_cn")
+    for section in ("headline", "secondary"):
+        ids_key = f"{section}_proposition_ids"
+        section_ids = narrative.get(ids_key)
+        if not isinstance(section_ids, list) or section_ids != draft.get(ids_key):
+            continue
+        if any(
+            narrative.get(f"{section}_{locale}") != draft.get(f"{section}_{locale}")
+            for locale in locales
+        ):
+            continue
+        for prop_id in section_ids:
+            if not isinstance(prop_id, str) or prop_id in present_ids:
+                continue
+            candidate = draft_by_id.get(prop_id)
+            if candidate is not None and candidate.get("output_section") == section:
+                propositions.append(_copy_json(candidate))
+                present_ids.add(prop_id)
 
 
 def _validate_per_brand_packet(

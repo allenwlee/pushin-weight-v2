@@ -672,7 +672,11 @@ def _per_brand_item(
             state, secondary = "observed_count", ""
         else:
             headline, secondary = _terminal_copy(
-                state, display_name=display_name, is_zh=is_zh, is_ja=is_ja
+                state,
+                display_name=display_name,
+                is_zh=is_zh,
+                is_ja=is_ja,
+                attempted=outcome is not None,
             )
         identifier = f"brand-trend:{outcome.pk}" if outcome is not None else None
     coverage_note = "" if mostly_missing else _collection_coverage_note(missing, expected, is_zh=is_zh, is_ja=is_ja)
@@ -760,7 +764,12 @@ def _relative_day_headline(headline: str, dossier: dict, now: datetime) -> str:
 
 
 def _terminal_copy(
-    state: str, *, display_name: str, is_zh: bool, is_ja: bool = False
+    state: str,
+    *,
+    display_name: str,
+    is_zh: bool,
+    is_ja: bool = False,
+    attempted: bool = True,
 ) -> tuple[str, str]:
     if state == "no_content":
         if is_ja:
@@ -796,6 +805,24 @@ def _terminal_copy(
                 "这一时间段的来源数据不完整，因此未对讨论量作出判断。"
                 if is_zh
                 else "Source data for this window is incomplete; no claim about conversation volume was made."
+            ),
+        )
+    if not attempted:
+        if is_ja:
+            return (
+                f"{display_name}のトレンド分析は現在利用できません。",
+                "この期間の定期トレンド分析はまだ公開されていません。",
+            )
+        return (
+            (
+                f"{display_name}的趋势摘要暂不可用。"
+                if is_zh
+                else f"{display_name}'s trend summary is unavailable."
+            ),
+            (
+                "该时段尚未发布定时趋势摘要。"
+                if is_zh
+                else "No scheduled summary has been published for this window yet."
             ),
         )
     if is_ja:

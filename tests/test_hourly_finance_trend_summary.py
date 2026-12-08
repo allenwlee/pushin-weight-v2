@@ -389,3 +389,281 @@ def test_partial_late_surge_keeps_earlier_quarters_in_the_same_climb():
     assert focus["evidence_start_at"] == fine[7]["start_at"]
     assert focus["category_start_at"] == fine[-1]["start_at"]
     assert focus["end_at"] == cutoff.isoformat()
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_hourly_deadline_suspend_preserves_mostly_missing_and_promotes_next_slot(monkeypatch):
+    from core.models import Brand, BrandTrendNarrative
+    from monitor import trend_narrative_coverage
+
+    slot = datetime(2026, 12, 7, 11, tzinfo=UTC)
+    next_slot = slot + timedelta(hours=1)
+    cutoff = slot - timedelta(minutes=45)
+    next_cutoff = next_slot - timedelta(minutes=15)
+    expected = 24 * 60 * 60 * 1_000_000
+
+    for key in ("missing-brand", "counted-brand", "done-brand", "pending-brand"):
+        Brand.objects.create(nickname=key, display_name_en=key)
+
+    snapshot = {
+        "packet_schema_version": 3,
+        "window_days": 1,
+        "dossiers": [
+            {
+                "brand_key": "missing-brand",
+                "display_name_en": "Missing Brand",
+                "display_name_zh_cn": "Missing Brand",
+                "outcome": "data_quality_unavailable",
+                "outcome_reason": "mostly_missing",
+                "evidence": [],
+                "collection_coverage": {
+                    "missing_microseconds": expected // 2 + 1,
+                    "expected_microseconds": expected,
+                    "omit_secondary": True,
+                },
+            },
+            {
+                "brand_key": "counted-brand",
+                "display_name_en": "Counted Brand",
+                "display_name_zh_cn": "Counted Brand",
+                "outcome": "observed_count",
+                "evidence": [],
+                "collection_coverage": {
+                    "missing_microseconds": expected // 2,
+                    "expected_microseconds": expected,
+                    "omit_secondary": True,
+                },
+                "observed_count": {
+                    "post_count": 3,
+                    "start_at": (cutoff - timedelta(hours=6)).isoformat(),
+                    "end_at": cutoff.isoformat(),
+                },
+            },
+            {
+                "brand_key": "done-brand",
+                "display_name_en": "Done Brand",
+                "display_name_zh_cn": "Done Brand",
+                "outcome": "narrative_eligible",
+                "evidence": [],
+            },
+            {
+                "brand_key": "pending-brand",
+                "display_name_en": "Pending Brand",
+                "display_name_zh_cn": "Pending Brand",
+                "outcome": "narrative_eligible",
+                "evidence": [],
+            },
+        ],
+    }
+    run = TrendNarrativeRun.objects.create(
+        window_days=1,
+        source_cycle_id=f"hourly-finance:{int(slot.timestamp())}",
+        workflow_key=HOURLY_WORKFLOW,
+        interval=slot,
+        facts_as_of=cutoff,
+        packet_schema_version=3,
+        snapshot=snapshot,
+        brand_manifest=["missing-brand", "counted-brand", "done-brand", "pending-brand"],
+        internal_order=["missing-brand", "counted-brand", "done-brand", "pending-brand"],
+        status=TrendNarrativeRun.Status.PREPARING,
+    )
+    tasks._prepare_nonwriter_outcomes(run, now=slot + timedelta(minutes=39))
+    tasks._prepare_outcome(
+        run,
+        snapshot["dossiers"][2],
+        status=BrandTrendNarrative.Status.HELD,
+        now=slot + timedelta(minutes=52),
+        error_code="output_contract_invalid",
+    )
+    TrendNarrativeWorkSlot.objects.create(
+        window_days=1,
+        active_source_cycle_id=run.source_cycle_id,
+        active_facts_as_of=cutoff,
+        active_run=run,
+    )
+
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    config = tasks._load_config().model_copy(
+        update={"provider_calls_enabled": True, "activation_state": "owner_override"}
+    )
+    monkeypatch.setattr(tasks, "_load_config", lambda: config)
+    monkeypatch.setattr(trend_narrative_coverage, "latest_trend_facts_cutoff", lambda at: next_cutoff)
+
+    queued = []
+    res = reconcile_hourly_finance_summary(
+        next_slot,
+        now=next_slot + timedelta(minutes=10),
+        enqueue=lambda kind, **kw: queued.append((kind, kw)),
+    )
+    assert res["status"] == "reconciled"
+    run.refresh_from_db()
+    assert run.status == TrendNarrativeRun.Status.TERMINAL
+    outcomes = {row.brand_key_snapshot: row for row in run.brand_narratives.all()}
+    assert outcomes["missing-brand"].error_code == "mostly_missing"
+    assert outcomes["counted-brand"].error_code == "observed_count"
+    assert outcomes["done-brand"].error_code == "output_contract_invalid"
+    assert outcomes["pending-brand"].error_code == "hourly_deadline"
+    assert ("finalize", {"run_id": run.pk}) in queued
+    # Also all 3 other windows were scheduled in the same reconcile call.
+    snapshot_windows = [kw["window_days"] for kind, kw in queued if kind == "snapshot"]
+    assert snapshot_windows == [7, 30, 365]
+
+    promoted = []
+    assert tasks.finalize_per_brand_run(
+        run.pk,
+        now=next_slot + timedelta(minutes=10),
+        enqueue=lambda kind, **kw: promoted.append((kind, kw)),
+    )
+    slot_row = TrendNarrativeWorkSlot.objects.get(window_days=1)
+    assert slot_row.active_run_id is None
+    assert slot_row.active_source_cycle_id == f"hourly-finance:{int(next_slot.timestamp())}"
+    assert [kind for kind, _ in promoted] == ["snapshot"]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_hourly_reconciliation_isolates_window_failure_from_other_windows(monkeypatch):
+    from monitor import trend_narrative_coverage
+
+    slot = datetime(2026, 12, 8, 2, tzinfo=UTC)
+    observed_at = slot + timedelta(minutes=10)
+    cutoff = slot - timedelta(minutes=15)
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setattr(
+        tasks, "_load_config", lambda: SimpleNamespace(provider_calls_active=True, lease_seconds=120)
+    )
+    monkeypatch.setattr(trend_narrative_coverage, "latest_trend_facts_cutoff", lambda at: cutoff)
+    original = tasks._coalesce_window_envelope
+
+    def flaky(*, window_days, **kwargs):
+        if window_days == 1:
+            raise RuntimeError("boom on window 1")
+        return original(window_days=window_days, **kwargs)
+
+    monkeypatch.setattr(tasks, "_coalesce_window_envelope", flaky)
+    queued = []
+    res = reconcile_hourly_finance_summary(
+        slot, now=observed_at, enqueue=lambda kind, **kw: queued.append((kind, kw))
+    )
+    assert res["scheduled"] == 3
+    assert [kw["window_days"] for _, kw in queued] == [7, 30, 365]
+    assert len(res["errors"]) == 1 and res["errors"][0]["window_days"] == 1
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_run_hourly_finance_summary_publishes_without_celery_and_deduplicates_replays(monkeypatch):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    from core.models import Brand, Post, PostBrand
+    from monitor import trend_narrative_coverage, views
+    from monitor.trend_narrative_generation import PerBrandProviderResponse
+
+    slot = datetime(2026, 12, 8, 3, tzinfo=UTC)
+    observed_at = slot + timedelta(minutes=10)
+    cutoff = slot - timedelta(minutes=15)
+    brand = Brand.objects.create(nickname="cron-brand", display_name_en="Cron Brand")
+    post = Post.objects.create(
+        tweet_id="cron-direct-1",
+        text="Cron Brand ships a clean update.",
+        created_at=cutoff - timedelta(minutes=5),
+    )
+    Post.objects.filter(pk=post.pk).update(fetched_at=observed_at)
+    PostBrand.objects.create(post=post, brand=brand)
+
+    monkeypatch.setattr(views, "_live_brand_projection", lambda **kwargs: [{"nickname": brand.pk}])
+    monkeypatch.setattr(trend_narrative_coverage, "latest_trend_facts_cutoff", lambda at: cutoff)
+    monkeypatch.setattr(
+        trend_narrative_coverage,
+        "brand_window_coverage",
+        lambda keys, **kwargs: {
+            key: (
+                {"state": "sufficient", "reason": "covered"}
+                if kwargs.get("window_days") == 1
+                else {"state": "insufficient", "reason": "mostly_missing",
+                      "expected_microseconds": 100, "missing_microseconds": 100}
+            )
+            for key in keys
+        },
+    )
+    monkeypatch.setenv("X_MONITOR_HOURLY_FINANCE_SUMMARY", "true")
+    monkeypatch.setenv("ORIGINAL_CONTENT_STORAGE", "shared")
+    config = tasks._load_config().model_copy(
+        update={
+            "enqueue_enabled": True,
+            "provider_calls_enabled": True,
+            "activation_state": "owner_override",
+        }
+    )
+    monkeypatch.setattr(tasks, "_load_config", lambda: config)
+    monkeypatch.setattr(tasks, "_enqueue_per_brand_stage", lambda *a, **kw: pytest.fail("Celery must not be used"))
+
+    provider_calls = []
+
+    def execute(request, cfg, *, telemetry_context):
+        provider_calls.append(telemetry_context["stage"])
+        stage = telemetry_context["stage"]
+        body = request["messages"][0]["content"]
+        envelope = json.loads(
+            body.split("request_envelope=", 1)[1] if stage == "editor" else body.split("\n", 1)[1]
+        )
+        result = {field: envelope[field] for field in ("packet_hash", "batch_key")}
+        result[f"{stage}_response_schema_version"] = 3
+        if stage == "editor":
+            d = envelope["analysis_packet"]["dossiers"][0]
+            focus = d["finance_context"]["focus_window"]
+            headline = f"Posting rose during {focus['period_pt']}."
+            detail = "One post was collected in the selected window."
+            narrative = {
+                "brand_key": brand.pk, "narrative_kind": "content_shift", "confidence": "medium",
+                "headline_proposition_ids": ["h"], "secondary_proposition_ids": ["s"],
+                "events": [], "propositions": [],
+            }
+            for key, section, copy, ref in (
+                ("h", "headline", headline, focus["fact_ids"][0]),
+                ("s", "secondary", detail, d["facts"][0]["fact_id"]),
+            ):
+                fact = next(row for row in d["facts"] if row["fact_id"] == ref)
+                for locale in ("en", "zh_cn", "ja"):
+                    narrative[f"{section}_{locale}"] = copy
+                narrative["propositions"].append({
+                    "proposition_id": key, "output_section": section, "claim_type": "quantity",
+                    "claim_en": copy, "claim_zh_cn": copy, "claim_ja": copy,
+                    "fact_ids": [ref], "evidence_ids": focus["evidence_ids"][:1] if key == "h" else [],
+                    "measurements": [{field: fact[field] for field in ("fact_id", "value", "unit", "scope_ref")}],
+                })
+            result["brands"] = [narrative]
+        else:
+            result["decisions"] = [{
+                "brand_key": brand.pk, "decision": "approve", "hold_code": None,
+                "narrative": envelope["review_bundles"][0]["draft"],
+            }]
+        return PerBrandProviderResponse(
+            raw_text=json.dumps(result), input_tokens=100, output_tokens=100, latency_ms=1
+        )
+
+    monkeypatch.setattr(tasks, "execute_per_brand_provider_request", execute)
+    from monitor.management.commands import run_finance_trend_summary as cmd_mod
+
+    monkeypatch.setattr(cmd_mod.timezone, "now", lambda: observed_at)
+    monkeypatch.setattr(cmd_mod, "_load_config", lambda: config)
+    out = StringIO()
+    call_command("run_finance_trend_summary", stdout=out)
+    payload = json.loads(out.getvalue())
+    assert payload["status"] == "reconciled"
+    assert payload["errors"] == []
+    assert payload["finalized"] == 4
+    assert provider_calls == ["editor", "critic"]
+    assert TrendNarrativeVisibleRun.objects.count() == 4
+    visible_1d = TrendNarrativeVisibleRun.objects.get(window_days=1)
+    assert visible_1d.run.brand_narratives.get().status == "approved"
+
+    # Duplicate / delayed dispatch for the exact same slot sends zero extra provider calls.
+    out2 = StringIO()
+    call_command("run_finance_trend_summary", stdout=out2)
+    payload2 = json.loads(out2.getvalue())
+    assert payload2["errors"] == []
+    assert provider_calls == ["editor", "critic"]

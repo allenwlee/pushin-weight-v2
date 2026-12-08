@@ -32,6 +32,7 @@ def test_headline_blueprint_is_queue_isolated_with_owner_override_activation():
     ]
 
     worker = services["pushinweight-headlines"]
+    assert worker["plan"] == "standard"
     command = worker["startCommand"]
     assert "-Q trend-narratives" in command
     assert "--concurrency=1" in command
@@ -113,7 +114,7 @@ def test_render_crons_keep_harvest_as_the_only_cycle_scheduler():
         ),
         "pushinweight-finance-trend-summary": (
             "10 * * * *",
-            "python manage.py enqueue_finance_trend_summary",
+            "python manage.py run_finance_trend_summary",
         ),
         "pushinweight-home-counts": (
             "7,22,37,52 * * * *",
@@ -246,10 +247,10 @@ def test_enrichment_activation_survives_later_blueprint_sync(monkeypatch):
             assert load_config(Path("config.yaml")).harvest.enrichment.provider_calls_active is True
 
 
-def test_finance_summary_producers_are_queue_only_and_isolated():
-    for path, env, prefix, schedule, enabled in (
-        ("render.yaml", "production", "pushinweight", "10 * * * *", "True"),
-        ("render-staging.yaml", "staging", "pushinweight-staging", "0 0 31 2 *", "False"),
+def test_finance_summary_crons_run_directly_without_broker_and_keep_controls_isolated():
+    for path, env, prefix, schedule, enabled, db_name in (
+        ("render.yaml", "production", "pushinweight", "10 * * * *", "True", "pushinweight-db-shadow"),
+        ("render-staging.yaml", "staging", "pushinweight-staging", "0 0 31 2 *", "False", "pushinweight-staging-db"),
     ):
         blueprint = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         services = {service["name"]: service for service in blueprint["services"]}
@@ -257,17 +258,32 @@ def test_finance_summary_producers_are_queue_only_and_isolated():
         environment = {entry["key"]: entry for entry in cron["envVars"]}
         assert cron["type"] == "cron"
         assert cron["schedule"] == schedule
-        assert cron["startCommand"] == "python manage.py enqueue_finance_trend_summary"
+        assert cron["buildCommand"] == "./build.sh"
+        assert cron["startCommand"] == "python manage.py run_finance_trend_summary"
         assert set(environment) == {
             "PYTHON_VERSION", "DEBUG", "DJANGO_SECRET_KEY",
-            "X_MONITOR_DEPLOYMENT_ENVIRONMENT", "CELERY_BROKER_URL",
-            "X_MONITOR_HOURLY_FINANCE_SUMMARY", "X_MONITOR_HEADLINE_ENQUEUE_ENABLED",
-            "X_MONITOR_HEADLINE_ACTIVATION_STATE", "X_MONITOR_HEADLINE_CONTROL_REVISION",
+            "X_MONITOR_DEPLOYMENT_ENVIRONMENT",
+            "DATABASE_URL", "PW_SERVING_DATABASE_ROLE",
+            "DEEPINFRA_API_KEY", "ORIGINAL_CONTENT_STORAGE",
+            "X_MONITOR_HOURLY_FINANCE_SUMMARY",
+            "X_MONITOR_HEADLINE_ENQUEUE_ENABLED",
+            "X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED",
+            "X_MONITOR_HEADLINE_ACTIVATION_STATE",
+            "X_MONITOR_HEADLINE_CONTROL_REVISION",
+            "X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED",
+            "X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED",
         }
+        assert "CELERY_BROKER_URL" not in environment
+        assert "CELERY_RESULT_BACKEND" not in environment
+        assert not {"TWITTERAPI_IO_SCHEDULED_API_KEY", "TWITTERAPI_IO_ON_DEMAND_API_KEY"} & set(environment)
+        assert not any("fromGroup" in entry for entry in cron["envVars"])
         assert environment["X_MONITOR_DEPLOYMENT_ENVIRONMENT"]["value"] == env
-        assert environment["CELERY_BROKER_URL"]["fromService"]["name"] == f"{prefix}-headlines-broker"
+        assert environment["DATABASE_URL"]["fromDatabase"]["name"] == db_name
+        assert environment["DEEPINFRA_API_KEY"] == {"key": "DEEPINFRA_API_KEY", "sync": False}
+        assert environment["ORIGINAL_CONTENT_STORAGE"]["value"] == "shared"
         assert environment["X_MONITOR_HOURLY_FINANCE_SUMMARY"]["value"] == "True"
         assert environment["X_MONITOR_HEADLINE_ENQUEUE_ENABLED"]["value"] == enabled
+        assert environment["X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED"]["value"] == enabled
         harvest_environment = {
             row["key"]: row for row in services[f"{prefix}-harvest"]["envVars"] if "key" in row
         }

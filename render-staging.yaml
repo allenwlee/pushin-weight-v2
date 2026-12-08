@@ -690,8 +690,8 @@ services:
     region: oregon
     plan: starter
     schedule: "0 0 31 2 *"
-    buildCommand: pip install -e '.[dev]'
-    startCommand: python manage.py enqueue_finance_trend_summary
+    buildCommand: ./build.sh
+    startCommand: python manage.py run_finance_trend_summary
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
@@ -701,19 +701,30 @@ services:
         generateValue: true
       - key: X_MONITOR_DEPLOYMENT_ENVIRONMENT
         value: staging
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pushinweight-staging-db
+          property: connectionString
+      - key: PW_SERVING_DATABASE_ROLE
+        value: pushinweight_web_serving
+      - key: DEEPINFRA_API_KEY
+        sync: false
+      - key: ORIGINAL_CONTENT_STORAGE
+        value: shared
       - key: X_MONITOR_HOURLY_FINANCE_SUMMARY
         value: "True"
       - key: X_MONITOR_HEADLINE_ENQUEUE_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_PROVIDER_CALLS_ENABLED
         value: "False"
       - key: X_MONITOR_HEADLINE_ACTIVATION_STATE
         value: owner_override
       - key: X_MONITOR_HEADLINE_CONTROL_REVISION
         value: staging-finance-trend-summary-v1
-      - key: CELERY_BROKER_URL
-        fromService:
-          type: keyvalue
-          name: pushinweight-staging-headlines-broker
-          property: connectionString
+      - key: X_MONITOR_HEADLINE_DEMAND_SHAPING_ENABLED
+        value: "False"
+      - key: X_MONITOR_HEADLINE_CRITIC_RISK_ROUTING_ENABLED
+        value: "True"
 
   # Official recruiting sites are a separate source family. This staging
   # cron is manual-only and cannot invoke X harvesting or any LLM worker.
