@@ -1,14 +1,20 @@
 """Permanent story and share surfaces; optional anonymous access is explicit."""
 
+import fcntl
 import hashlib
+import logging
 import re
+from io import BytesIO
+from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
+from django.conf import settings
 from django.core import signing
+from django.core.cache import caches
 from django.core.files.storage import FileSystemStorage, storages
 from django.http import (
     FileResponse,
@@ -22,7 +28,7 @@ from django.http import (
 from django.shortcuts import get_object_or_404, render
 from django.utils import translation
 from django.views.decorators.http import require_GET
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from core.models import EditorialPicture
 from core.staff_assets.media import media_storage
@@ -43,6 +49,153 @@ from .readers import (
 # A worker may hold at most two snapshots (100 MiB of video) at once.
 GRAPHICS_SNAPSHOT_SLOTS = 2
 _graphics_snapshot_slots = BoundedSemaphore(GRAPHICS_SNAPSHOT_SLOTS)
+_THUMBNAIL_WIDTH = 640
+_THUMBNAIL_FORMAT = "webp"
+_THUMBNAIL_LOCK_NAME = ".editorial-thumbnail-build.lock"
+_log = logging.getLogger(__name__)
+
+
+def _etag_matches(header_value: str, etag: str) -> bool:
+    if not header_value:
+        return False
+    for candidate in header_value.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
+
+
+def _thumbnail_cache_read(cache, key):
+    try:
+        value = cache.get(key)
+    except OSError:
+        _log.warning("editorial thumbnail cache read failed", exc_info=True)
+        return None
+    return value if isinstance(value, (bytes, bytearray)) else None
+
+
+def _thumbnail_cache_write(cache, key, payload: bytes) -> None:
+    try:
+        cache.set(key, payload)
+    except OSError:
+        _log.warning("editorial thumbnail cache write failed", exc_info=True)
+
+
+def _thumbnail_lock_path(cache) -> Path:
+    base = getattr(cache, "_dir", None) or settings.CACHES["editorial_thumbnails"]["LOCATION"]
+    return Path(base) / _THUMBNAIL_LOCK_NAME
+
+
+def _encode_verified_webp_thumbnail(picture, content_type: str) -> bytes:
+    storage = storages["editorial_media"]
+    checksum = hashlib.sha256()
+    buf = BytesIO()
+    size = 0
+    with storage.open(picture.generated_storage_name, "rb") as source:
+        while chunk := source.read(65536):
+            size += len(chunk)
+            if size > MAX_STILL_BYTES:
+                raise ValueError("Graphics still exceeds size limit")
+            checksum.update(chunk)
+            buf.write(chunk)
+    raw = buf.getvalue()
+    if not size or checksum.hexdigest() != picture.generated_sha256:
+        raise ValueError("Graphics still bytes mismatch")
+    with Image.open(BytesIO(raw)) as img:
+        if img.format != MIME_FORMATS[content_type]:
+            raise ValueError("Graphics still MIME mismatch")
+        img.verify()
+    with Image.open(BytesIO(raw)) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+        img.thumbnail((_THUMBNAIL_WIDTH, _THUMBNAIL_WIDTH), Image.Resampling.LANCZOS)
+        out = BytesIO()
+        img.save(out, format="WEBP", quality=82, method=4)
+        return out.getvalue()
+
+
+def _serve_graphics_thumbnail(request, cfg, edition, picture, metadata):
+    if (
+        request.GET.get("w") != str(_THUMBNAIL_WIDTH)
+        or request.GET.get("fmt") != _THUMBNAIL_FORMAT
+        or metadata.get("role") != "still"
+    ):
+        return private_cache(HttpResponseBadRequest("Invalid thumbnail parameters"))
+    selected = graphics_assets(
+        edition, include_video=False, verify_video_bytes=False, verify_still_bytes=False,
+    )
+    if selected is None or picture.pk != selected.still.pk:
+        raise Http404
+    digest = picture.generated_sha256
+    etag = f'"{digest}:{_THUMBNAIL_WIDTH}:{_THUMBNAIL_FORMAT}"'
+    cache_key = f"thumb:v1:{digest}:{_THUMBNAIL_WIDTH}:{_THUMBNAIL_FORMAT}"
+    is_immutable = bool(
+        cfg.public_enabled
+        and not settings.OLLIJA_STAGING_MODE
+        and request.GET.get("v") == digest[:16]
+    )
+
+    def decorate(response):
+        response["ETag"] = etag
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = (
+            "public, max-age=31536000, immutable" if is_immutable else "private, no-store"
+        )
+        return response
+
+    if_none_match = request.headers.get("If-None-Match", "")
+    thumb_cache = caches["editorial_thumbnails"]
+    cached = _thumbnail_cache_read(thumb_cache, cache_key)
+    if cached is not None:
+        if _etag_matches(if_none_match, etag):
+            return decorate(HttpResponse(status=304))
+        return decorate(HttpResponse(cached, content_type="image/webp"))
+
+    lock_file = None
+    try:
+        lock_path = _thumbnail_lock_path(thumb_cache)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = lock_path.open("a+b")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            response = HttpResponse("Thumbnail generation busy", status=503)
+            response["Retry-After"] = "2"
+            return private_cache(response)
+    except OSError:
+        _log.warning("editorial thumbnail lock unavailable", exc_info=True)
+        if lock_file is not None:
+            lock_file.close()
+            lock_file = None
+
+    try:
+        cached = _thumbnail_cache_read(thumb_cache, cache_key)
+        if cached is not None:
+            if _etag_matches(if_none_match, etag):
+                return decorate(HttpResponse(status=304))
+            return decorate(HttpResponse(cached, content_type="image/webp"))
+        try:
+            webp_bytes = _encode_verified_webp_thumbnail(picture, metadata["mime"])
+        except (
+            OSError, ValueError, KeyError, UnidentifiedImageError,
+            Image.DecompressionBombError, BotoCoreError, ClientError,
+        ):
+            raise Http404 from None
+        _thumbnail_cache_write(thumb_cache, cache_key, webp_bytes)
+        if _etag_matches(if_none_match, etag):
+            return decorate(HttpResponse(status=304))
+        return decorate(HttpResponse(webp_bytes, content_type="image/webp"))
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_file.close()
 
 
 def _snapshot_release(slots):
@@ -235,9 +388,12 @@ def asset(request, story_id, picture_id, variant):
     if edition is None:
         raise Http404
     metadata = picture.provenance if isinstance(picture.provenance, dict) else {}
+    has_thumb_params = "w" in request.GET or "fmt" in request.GET
     if is_graphics_edition(edition) or str(metadata.get("schema_version", "")).startswith("graphics-"):
         if not is_graphics_edition(edition) or cfg.picture_mode(edition.track, "x") == "off" or variant != "generated":
             raise Http404
+        if has_thumb_params:
+            return _serve_graphics_thumbnail(request, cfg, edition, picture, metadata)
         slots = _graphics_snapshot_slots
         if not slots.acquire(blocking=False):
             response = HttpResponse('Media temporarily busy', status=503)
@@ -291,6 +447,8 @@ def asset(request, story_id, picture_id, variant):
         eligible = picture_for_edition(edition, cfg)
         if eligible is None or eligible.pk != picture.pk:
             raise Http404
+        if has_thumb_params:
+            return private_cache(HttpResponseBadRequest("Invalid thumbnail parameters"))
         if variant == "source":
             storage = media_storage()
             name = picture.source_media.storage_name

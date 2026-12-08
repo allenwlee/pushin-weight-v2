@@ -13,7 +13,8 @@
 .chatter-archive .editorial-body { font-size: 16px; line-height: 1.7; }
 .chatter-archive .editorial-body p { margin-top: 16px; }
 .chatter-archive .editorial-asset { margin: 24px 0; }
-.chatter-archive .editorial-asset img, .chatter-archive .editorial-asset video { display: block; max-width: 100%; max-height: 70vh; width: auto; height: auto; margin: auto; border-radius: 10px; }
+.chatter-archive .editorial-asset img { display: block; max-width: 100%; max-height: 70vh; width: auto; height: auto; margin: auto; border-radius: 10px; }
+.chatter-archive .editorial-asset video { display: block; width: 100%; max-width: 100%; max-height: 70vh; height: auto; aspect-ratio: var(--asset-aspect-ratio, 16 / 9); object-fit: contain; margin: auto; border-radius: 10px; background: var(--surface-subtle, rgba(15, 23, 42, 0.04)); }
 .chatter-archive .editorial-asset figcaption { margin-top: 8px; color: var(--muted); font-size: 12px; }
 .chatter-pagination { margin-top: 28px; text-align: center; }
 .chatter-pagination a { display: inline-block; padding: 9px 16px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--surface); color: var(--blue); }

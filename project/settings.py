@@ -256,6 +256,15 @@ CACHES = {
         "TIMEOUT": 300,
         "OPTIONS": {"MAX_ENTRIES": 256},
     },
+    "editorial_thumbnails": {
+        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+        "LOCATION": env(
+            "EDITORIAL_THUMBNAIL_CACHE_DIR",
+            default=str(BASE_DIR / ".cache" / "editorial-thumbnails"),
+        ),
+        "TIMEOUT": 86400,
+        "OPTIONS": {"MAX_ENTRIES": 512},
+    },
 }
 
 # The reader cache is independent of the headline queue and opt-in per page.

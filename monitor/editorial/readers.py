@@ -16,7 +16,11 @@ from core.models import (
 )
 from monitor.original_content import shared_storage, source_payload
 
-from .graphics_reading import GraphicsAssets, graphics_assets, is_graphics_edition
+from .graphics_reading import (
+    GraphicsAssets,
+    graphics_assets_for_editions,
+    is_graphics_edition,
+)
 from .pictures import assignment_eligible
 
 LOCALES = {"en", "zh-cn", "ja"}
@@ -29,8 +33,11 @@ def picture_for_edition(edition, cfg):
 
 def pictures_for_editions(editions, cfg):
     enabled = [e for e in editions if cfg.picture_mode(e.track, "x") != "off"]
-    graphics = {e.pk: graphics_assets(e, verify_video_bytes=False, verify_still_bytes=False)
-                for e in enabled if is_graphics_edition(e)}
+    graphics_editions = [e for e in enabled if is_graphics_edition(e)]
+    resolved = graphics_assets_for_editions(
+        graphics_editions, verify_video_bytes=False, verify_still_bytes=False,
+    )
+    graphics = {e.pk: resolved.get(e.pk) for e in graphics_editions}
     enabled = [e for e in enabled if not is_graphics_edition(e)]
     if not enabled:
         return graphics
@@ -71,14 +78,25 @@ def asset_payload(edition, cfg, pictures=None):
     if isinstance(picture, GraphicsAssets):
         def graphics_url(asset):
             return reverse("editorial_asset", kwargs={"story_id": edition.story_id, "picture_id": asset.pk, "variant": "generated"})
-        return {
+        poster_url = graphics_url(picture.still)
+        sha16 = (picture.still.generated_sha256 or "")[:16]
+        poster_thumb = (
+            f"{poster_url}?{urlencode({'v': sha16, 'w': 640, 'fmt': 'webp'})}"
+            if sha16
+            else poster_url
+        )
+        payload = {
             "type": "video" if picture.video else "image",
             "url": graphics_url(picture.video or picture.still),
-            "poster": graphics_url(picture.still),
+            "poster": poster_url,
+            "poster_thumb": poster_thumb,
             "preload": "none",
             "generated": True,
             "caption": "Illustration",
         }
+        if picture.aspect_ratio:
+            payload["aspect_ratio"] = picture.aspect_ratio
+        return payload
     args = {"story_id": edition.story_id, "picture_id": picture.pk}
     photo_url = reverse("editorial_asset", kwargs={**args, "variant": "source"})
     generated = (

@@ -21,7 +21,7 @@ VIDEO_JOB_FIELDS = frozenset({
 VIDEO_TERMINAL_FAILURES = TERMINAL_MEDIA_FAILURES
 
 
-def validate_still(picture, *, content, candidate, storage=None, verify_bytes=True):
+def validate_still(picture, *, content, candidate, storage=None, verify_bytes=True, calls_by_id=None):
     """Verify saved file, owning run/content and completed matching image call.
 
     The exact source inputs remain on the immutable producing call/source rows;
@@ -44,7 +44,11 @@ def validate_still(picture, *, content, candidate, storage=None, verify_bytes=Tr
         or not picture.generated_storage_name
     ):
         raise ValueError('Graphics still identity mismatch')
-    call = OriginalContentCall.objects.filter(pk=metadata['producer_call_id']).first()
+    call = (
+        calls_by_id.get(metadata['producer_call_id'])
+        if calls_by_id is not None
+        else OriginalContentCall.objects.filter(pk=metadata['producer_call_id']).first()
+    )
     stage = 'I-' + candidate
     if (
         call is None or call.run_id != content.run_id

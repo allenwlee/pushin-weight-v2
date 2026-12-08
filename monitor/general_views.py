@@ -431,6 +431,7 @@ def general(request):
         return private_response(render(request, "monitor/general.html", context))
 
 
+@_bounded_general_request
 @require_GET
 def chatter(request):
     """Read saved Chatter editions through the same publication and pool boundary."""

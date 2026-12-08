@@ -230,6 +230,8 @@ def test_chatter_legacy_publications_and_general_archive_link(
 
 @pytest.mark.parametrize("video", [False, True])
 def test_chatter_renders_saved_graphics_lazily(client, graphic_edition, video):  # noqa: F811
+    import html
+
     from monitor.editorial.readers import edition_payload
     from tests.test_graphics_readers import _video
 
@@ -241,7 +243,7 @@ def test_chatter_renders_saved_graphics_lazily(client, graphic_edition, video): 
     body = response.content.decode()
     assert response.status_code == 200 and item["asset"]["url"] in body
     assert (
-        f'poster="{item["asset"]["poster"]}"' in body
+        f'poster="{html.escape(item["asset"]["poster_thumb"])}"' in body
         if video
         else 'loading="lazy"' in body
     )

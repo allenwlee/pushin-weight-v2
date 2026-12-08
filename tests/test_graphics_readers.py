@@ -368,3 +368,244 @@ def test_cross_run_attachment_does_not_appear(client, graphic_edition):
     assert edition_payload(edition, cfg)['asset'] is None
     url = reverse('editorial_asset', kwargs={'story_id':edition.story_id, 'picture_id':picture.pk, 'variant':'generated'})
     assert client.get(url, secure=True).status_code == 404
+
+
+def test_pictures_for_editions_batches_graphics_media_in_at_most_3_queries(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from core.models import OriginalContent, OriginalContentRun, OriginalContentText
+    from monitor.editorial.readers import pictures_for_editions
+    from monitor.original_content_readers import saved_edition
+    from tests.test_chatter_pool_readers import published
+
+    storage = FileSystemStorage(location=tmp_path)
+    monkeypatch.setattr('monitor.editorial.graphics_artifacts.storages', {'editorial_media': storage})
+    monkeypatch.setattr('monitor.editorial.graphics_reading.storages', {'editorial_media': storage})
+    now = timezone.now()
+    img_buf = BytesIO()
+    Image.new('RGB', (32, 18), 'navy').save(img_buf, format='PNG')
+    png_bytes = img_buf.getvalue()
+    png_sha = hashlib.sha256(png_bytes).hexdigest()
+    (tmp_path / 'batch.png').write_bytes(png_bytes)
+
+    editions = []
+    for idx in range(12):
+        text = published('rest', str(997000 + idx))
+        source_content = text.narrative
+        run = source_content.run
+        is_b = idx % 2 == 1
+        ratio = '3:4' if is_b else '16:9'
+        if is_b:
+            content = OriginalContent.objects.create(
+                run=run, workflow_key=source_content.workflow_key,
+                output_key=f'graphics-fallback:{source_content.pk}',
+                subject_key=source_content.subject_key, brand_key_snapshot='',
+                story_id=source_content.story_id, status='approved',
+                revision=2, attempted_at=now, verified_at=now, published_at=now,
+                provenance={'schema_version': 'graphics-fallback/v1', 'predecessor_id': source_content.pk},
+            )
+            text = OriginalContentText.objects.create(
+                narrative=content, locale='en', headline=f'Story B {idx}',
+                secondary='Byline', body='Body', public_id=uuid4(),
+                provenance={'schema_version': 'graphics-copy/v1', 'candidate_id': 'B'},
+            )
+            candidate = 'B'
+            stage = 'I-B'
+        else:
+            text.provenance = {'schema_version': 'graphics-copy/v1', 'candidate_id': 'A'}
+            text.save(update_fields=['provenance'])
+            candidate = 'A'
+            stage = 'I-A'
+        call = OriginalContentCall.objects.create(
+            run=run, stage=f'gfx:{run.pk}:{stage}', workflow_key=source_content.workflow_key,
+            kind='media', request_identity=f'graphics:{run.pk}:{stage}',
+            request_hash='a' * 64, response_hash='b' * 64, state='completed',
+            request_packet={'aspect_ratio': ratio},
+            reserved_at=now, sent_at=now, completed_at=now,
+        )
+        ContentPicture.objects.create(
+            run=run, text=text, content_kind='chatter', content_id=str(text.public_id),
+            revision_hash='1' * 64, mode='derive', state='complete',
+            generated_storage_name='batch.png', generated_sha256=png_sha,
+            provenance={
+                'schema_version': 'graphics-artifact/v1', 'role': 'still',
+                'candidate_id': candidate, 'mime': 'image/png',
+                'producer_call_id': call.pk, 'content_id': str(source_content.pk),
+            },
+        )
+        editions.append(saved_edition(text))
+
+    cfg = EditorialConfig(public_enabled=True, pictures={'chatter': 'select_only'})
+    with CaptureQueriesContext(connection) as ctx:
+        resolved = pictures_for_editions(editions, cfg)
+    assert len(resolved) == 12
+    assert len(ctx) <= 3
+    for idx, edition in enumerate(editions):
+        asset = resolved[edition.pk]
+        assert asset is not None and asset.still is not None
+        assert asset.aspect_ratio == ('3 / 4' if idx % 2 == 1 else '16 / 9')
+
+
+def test_graphics_poster_thumbnail_serving_caching_locking_and_boundaries(
+    client, graphic_edition, tmp_path, settings, monkeypatch,
+):
+    import fcntl
+    import multiprocessing
+    from threading import BoundedSemaphore
+
+    from django.contrib.auth import get_user_model
+    from django.core.cache import caches
+
+    from monitor.editorial.readers import edition_payload
+
+    thumb_dir = tmp_path / 'thumb-cache'
+    settings.CACHES = {
+        **settings.CACHES,
+        'editorial_thumbnails': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': str(thumb_dir),
+            'TIMEOUT': 86400,
+            'OPTIONS': {'MAX_ENTRIES': 64},
+        },
+    }
+    caches.close_all()
+    settings.OLLIJA_STAGING_MODE = False
+
+    edition, still, storage, cfg = graphic_edition
+    # Replace 2x2 PNG with a realistic photographic-entropy 1200x800 PNG so WebP thumbnail is strictly smaller.
+    import random
+
+    rng = random.Random(42)
+    raw_pixels = rng.randbytes(1200 * 800 * 3)
+    large_buf = BytesIO()
+    Image.frombytes('RGB', (1200, 800), raw_pixels).save(large_buf, format='PNG')
+    large_png = large_buf.getvalue()
+    Path(storage.path('selected.png')).write_bytes(large_png)
+    still.generated_sha256 = hashlib.sha256(large_png).hexdigest()
+    still.save(update_fields=['generated_sha256'])
+    video = _video(graphic_edition)
+
+    reads = {'count': 0}
+    orig_open = storage.open
+    def counting_open(name, *args, **kwargs):
+        reads['count'] += 1
+        return orig_open(name, *args, **kwargs)
+    monkeypatch.setattr(storage, 'open', counting_open)
+
+    # Video snapshot slots must remain completely untouched by thumbnail requests.
+    slots = BoundedSemaphore(1)
+    assert slots.acquire(blocking=False)
+    monkeypatch.setattr('monitor.editorial.views._graphics_snapshot_slots', slots)
+
+    item = edition_payload(edition, cfg)
+    thumb_url = item['asset']['poster_thumb']
+    full_url = item['asset']['poster']
+    assert 'w=640' in thumb_url and 'fmt=webp' in thumb_url
+
+    # 1. Happy path cold build -> 200 WebP, immutable, nosniff, smaller than PNG.
+    res = client.get(thumb_url, secure=True)
+    assert res.status_code == 200
+    assert res['Content-Type'] == 'image/webp'
+    assert res['X-Content-Type-Options'] == 'nosniff'
+    assert res['Cache-Control'] == 'public, max-age=31536000, immutable'
+    assert res['ETag']
+    assert len(res.content) < len(large_png)
+    assert reads['count'] == 1
+    etag = res['ETag']
+
+    # 2. Warm If-None-Match -> 304 with 0 R2 reads and matching immutable Cache-Control.
+    warm_304 = client.get(thumb_url, secure=True, HTTP_IF_NONE_MATCH=etag)
+    assert warm_304.status_code == 304
+    assert warm_304['Cache-Control'] == 'public, max-age=31536000, immutable'
+    assert reads['count'] == 1
+
+    # 3. Staging mode -> private, no-store on both 200 and 304.
+    from django.contrib.auth.models import AnonymousUser
+    from django.test import RequestFactory
+
+    from monitor.editorial.views import asset as asset_view
+
+    rf = RequestFactory()
+    settings.OLLIJA_STAGING_MODE = True
+    req_200 = rf.get(thumb_url, secure=True)
+    req_200.user = AnonymousUser()
+    st_200 = asset_view(req_200, edition.story_id, still.pk, 'generated')
+    assert st_200.status_code == 200 and st_200['Cache-Control'] == 'private, no-store'
+    req_304 = rf.get(thumb_url, secure=True, HTTP_IF_NONE_MATCH=etag)
+    req_304.user = AnonymousUser()
+    st_304 = asset_view(req_304, edition.story_id, still.pk, 'generated')
+    assert st_304.status_code == 304 and st_304['Cache-Control'] == 'private, no-store'
+    settings.OLLIJA_STAGING_MODE = False
+
+    # 4. Wrong ?v= omits immutable.
+    wrong_v = client.get(f'{full_url}?v=0000000000000000&w=640&fmt=webp', secure=True)
+    assert wrong_v.status_code == 200 and wrong_v['Cache-Control'] == 'private, no-store'
+
+    # 5. Non-allowlisted params or video target -> 400 with 0 R2 reads.
+    for bad_url in (
+        f'{full_url}?w=999&fmt=webp',
+        f'{full_url}?w=640&fmt=gif',
+        f'{item["asset"]["url"]}?w=640&fmt=webp',
+    ):
+        bad = client.get(bad_url, secure=True)
+        assert bad.status_code == 400 and bad['Cache-Control'] == 'private, no-store'
+    assert reads['count'] == 1
+    assert video.pk != still.pk
+
+    # 6. public_enabled=False -> 404 anonymous, private no-store for staff.
+    private_cfg = EditorialConfig(public_enabled=False, pictures={'chatter': 'select_only'})
+    monkeypatch.setattr('monitor.editorial.views.load_editorial_config', lambda: private_cfg)
+    assert client.get(thumb_url, secure=True).status_code == 404
+    staff = get_user_model().objects.create_user(username='thumb-staff', is_staff=True)
+    client.force_login(staff)
+    staff_res = client.get(thumb_url, secure=True)
+    assert staff_res.status_code == 200 and staff_res['Cache-Control'] == 'private, no-store'
+    client.logout()
+    monkeypatch.setattr('monitor.editorial.views.load_editorial_config', lambda: cfg)
+
+    # 7. Cold cache + corrupt R2 + If-None-Match -> 404 (never trusts stale ETag).
+    caches['editorial_thumbnails'].clear()
+    Path(storage.path('selected.png')).write_bytes(b'corrupt-payload')
+    corrupt_304 = client.get(thumb_url, secure=True, HTTP_IF_NONE_MATCH=etag)
+    assert corrupt_304.status_code == 404
+    Path(storage.path('selected.png')).write_bytes(large_png)
+
+    # 8. Cross-process fcntl.flock contention -> 503 Retry-After: 2, then 200 after release.
+    lock_file_path = thumb_dir / '.editorial-thumbnail-build.lock'
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    ctx_mp = multiprocessing.get_context('fork')
+    locked_ev = ctx_mp.Event()
+    release_ev = ctx_mp.Event()
+    def _hold_flock():
+        with lock_file_path.open('a+b') as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked_ev.set()
+            release_ev.wait(10)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    proc = ctx_mp.Process(target=_hold_flock)
+    proc.start()
+    try:
+        assert locked_ev.wait(5)
+        busy = client.get(thumb_url, secure=True)
+        assert busy.status_code == 503 and busy['Retry-After'] == '2'
+    finally:
+        release_ev.set()
+        proc.join(timeout=5)
+    after_unlock = client.get(thumb_url, secure=True)
+    assert after_unlock.status_code == 200 and after_unlock['Content-Type'] == 'image/webp'
+
+    # 9. Disk OSError on cache read/write degrades cleanly to 200 without 500.
+    thumb_cache = caches['editorial_thumbnails']
+    monkeypatch.setattr(thumb_cache, 'get', lambda *a, **kw: (_ for _ in ()).throw(OSError('disk read')))
+    monkeypatch.setattr(thumb_cache, 'set', lambda *a, **kw: (_ for _ in ()).throw(OSError('disk write')))
+    degraded = client.get(thumb_url, secure=True)
+    assert degraded.status_code == 200 and degraded['Content-Type'] == 'image/webp'
+
+    # 10. Unparameterized /generated/ still serves exact original image/png.
+    slots.release()
+    full_res = client.get(full_url, secure=True)
+    assert full_res.status_code == 200 and full_res['Content-Type'] == 'image/png'
+    assert b''.join(full_res.streaming_content) == large_png

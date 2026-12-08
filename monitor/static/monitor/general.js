@@ -334,6 +334,29 @@
       syncMore(panel);
     }
   });
+  const hydrateLazyPosters = () => {
+    const videos = Array.from(document.querySelectorAll('video[data-poster]'));
+    if (!videos.length) return;
+    const apply = video => {
+      const url = video.getAttribute('data-poster');
+      if (!url) return;
+      video.setAttribute('poster', url);
+      video.removeAttribute('data-poster');
+    };
+    if (typeof IntersectionObserver !== 'function') {
+      videos.forEach(apply);
+      return;
+    }
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        apply(entry.target);
+        observer.unobserve(entry.target);
+      }
+    }, { rootMargin: '300px 0px' });
+    videos.forEach(video => observer.observe(video));
+  };
+  hydrateLazyPosters();
   window.addEventListener('pageshow', event => {
     if (!event.persisted) return;
     clearInterval(timer);
