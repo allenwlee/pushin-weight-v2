@@ -197,6 +197,14 @@ def _expand_kept_run_ids(
                 f"WHERE run_id = ANY(%s::uuid[]))"
             )
             cte_params.append(frontier_list)
+            ctes.append(
+                "all_kept_scope_ids AS MATERIALIZED ("
+                "SELECT id FROM collection_scope_runs WHERE run_id = ANY(%s::uuid[]))"
+                if len(kept_list) != len(frontier_list)
+                else "all_kept_scope_ids AS (SELECT id FROM kept_scopes)"
+            )
+            if len(kept_list) != len(frontier_list):
+                cte_params.append(kept_list)
 
         if has_obs:
             o_cols = ["id"]
@@ -209,13 +217,36 @@ def _expand_kept_run_ids(
                 f"WHERE run_id = ANY(%s::uuid[]))"
             )
             cte_params.append(frontier_list)
-
-        if has_requests and "scope_run_id" in req_cols and has_scopes:
             ctes.append(
-                "kept_attempts AS MATERIALIZED ("
-                "SELECT id FROM collection_attempts WHERE run_id = ANY(%s::uuid[]))"
+                "all_kept_obs_ids AS MATERIALIZED ("
+                "SELECT id FROM collection_observations WHERE run_id = ANY(%s::uuid[]))"
+                if len(kept_list) != len(frontier_list)
+                else "all_kept_obs_ids AS (SELECT id FROM kept_obs)"
+            )
+            if len(kept_list) != len(frontier_list):
+                cte_params.append(kept_list)
+
+        if has_requests:
+            r_cols = ["req.id"]
+            if "scope_run_id" in req_cols:
+                r_cols.append("req.scope_run_id")
+            ctes.append(
+                f"kept_reqs AS MATERIALIZED ("
+                f"SELECT {', '.join(r_cols)} FROM collection_requests req "
+                f"JOIN collection_attempts a ON a.id = req.attempt_id "
+                f"WHERE a.run_id = ANY(%s::uuid[]))"
             )
             cte_params.append(frontier_list)
+            ctes.append(
+                "all_kept_req_ids AS MATERIALIZED ("
+                "SELECT req.id FROM collection_requests req "
+                "JOIN collection_attempts a ON a.id = req.attempt_id "
+                "WHERE a.run_id = ANY(%s::uuid[]))"
+                if len(kept_list) != len(frontier_list)
+                else "all_kept_req_ids AS (SELECT id FROM kept_reqs)"
+            )
+            if len(kept_list) != len(frontier_list):
+                cte_params.append(kept_list)
 
         if "continuation_of_id" in run_cols:
             parts.append(
@@ -237,14 +268,16 @@ def _expand_kept_run_ids(
                         f"SELECT prior.run_id AS referenced "
                         f"FROM kept_scopes s "
                         f"JOIN collection_scope_runs prior ON prior.id = s.{c} "
-                        f"WHERE s.{c} IS NOT NULL"
+                        f"WHERE s.{c} IS NOT NULL "
+                        f"AND NOT EXISTS (SELECT 1 FROM all_kept_scope_ids ak WHERE ak.id = s.{c})"
                     )
             if "resource_observation_id" in scope_cols and has_obs:
                 parts.append(
                     "SELECT prior.run_id AS referenced "
                     "FROM kept_scopes s "
                     "JOIN collection_observations prior ON prior.id = s.resource_observation_id "
-                    "WHERE s.resource_observation_id IS NOT NULL"
+                    "WHERE s.resource_observation_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_obs_ids ak WHERE ak.id = s.resource_observation_id)"
                 )
 
         if has_obs:
@@ -253,14 +286,16 @@ def _expand_kept_run_ids(
                     "SELECT prior.run_id AS referenced "
                     "FROM kept_obs o "
                     "JOIN collection_observations prior ON prior.id = o.supersedes_observation_id "
-                    "WHERE o.supersedes_observation_id IS NOT NULL"
+                    "WHERE o.supersedes_observation_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_obs_ids ak WHERE ak.id = o.supersedes_observation_id)"
                 )
             if "scope_run_id" in obs_cols and has_scopes:
                 parts.append(
                     "SELECT s.run_id AS referenced "
                     "FROM kept_obs o "
                     "JOIN collection_scope_runs s ON s.id = o.scope_run_id "
-                    "WHERE o.scope_run_id IS NOT NULL"
+                    "WHERE o.scope_run_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_scope_ids ak WHERE ak.id = o.scope_run_id)"
                 )
             if "request_id" in obs_cols and has_requests:
                 parts.append(
@@ -268,7 +303,8 @@ def _expand_kept_run_ids(
                     "FROM kept_obs o "
                     "JOIN collection_requests req ON req.id = o.request_id "
                     "JOIN collection_attempts a ON a.id = req.attempt_id "
-                    "WHERE o.request_id IS NOT NULL"
+                    "WHERE o.request_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_req_ids ak WHERE ak.id = o.request_id)"
                 )
 
         if "collection_observation_inputs" in source_tables and has_obs:
@@ -278,7 +314,8 @@ def _expand_kept_run_ids(
                     "FROM collection_observation_inputs i "
                     "JOIN kept_obs o ON o.id = i.observation_id "
                     "JOIN collection_observations prior ON prior.id = i.input_observation_id "
-                    "WHERE i.input_observation_id IS NOT NULL"
+                    "WHERE i.input_observation_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_obs_ids ak WHERE ak.id = i.input_observation_id)"
                 )
             if "input_request_id" in inp_cols and has_requests:
                 parts.append(
@@ -287,7 +324,8 @@ def _expand_kept_run_ids(
                     "JOIN kept_obs o ON o.id = i.observation_id "
                     "JOIN collection_requests req ON req.id = i.input_request_id "
                     "JOIN collection_attempts a ON a.id = req.attempt_id "
-                    "WHERE i.input_request_id IS NOT NULL"
+                    "WHERE i.input_request_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM all_kept_req_ids ak WHERE ak.id = i.input_request_id)"
                 )
 
         if (
@@ -302,7 +340,8 @@ def _expand_kept_run_ids(
                 "JOIN kept_obs o ON o.id = g.observation_id "
                 "JOIN collection_requests req ON req.id = g.evidence_request_id "
                 "JOIN collection_attempts a ON a.id = req.attempt_id "
-                "WHERE g.evidence_request_id IS NOT NULL"
+                "WHERE g.evidence_request_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM all_kept_req_ids ak WHERE ak.id = g.evidence_request_id)"
             )
 
         if (
@@ -315,7 +354,8 @@ def _expand_kept_run_ids(
                 "FROM collection_resource_snapshots rs "
                 "JOIN kept_obs o ON o.id = rs.observation_id "
                 "JOIN collection_observations prior ON prior.id = rs.prior_snapshot_id "
-                "WHERE rs.prior_snapshot_id IS NOT NULL"
+                "WHERE rs.prior_snapshot_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM all_kept_obs_ids ak WHERE ak.id = rs.prior_snapshot_id)"
             )
 
         if (
@@ -328,16 +368,17 @@ def _expand_kept_run_ids(
                 "FROM collection_scope_request_uses u "
                 "JOIN kept_scopes s ON s.id = u.scope_run_id "
                 "JOIN collection_requests req ON req.id = u.request_id "
-                "JOIN collection_attempts a ON a.id = req.attempt_id"
+                "JOIN collection_attempts a ON a.id = req.attempt_id "
+                "WHERE NOT EXISTS (SELECT 1 FROM all_kept_req_ids ak WHERE ak.id = u.request_id)"
             )
 
         if has_requests and "scope_run_id" in req_cols and has_scopes:
             parts.append(
                 "SELECT s.run_id AS referenced "
-                "FROM collection_requests req "
-                "JOIN kept_attempts a ON a.id = req.attempt_id "
+                "FROM kept_reqs req "
                 "JOIN collection_scope_runs s ON s.id = req.scope_run_id "
-                "WHERE req.scope_run_id IS NOT NULL"
+                "WHERE req.scope_run_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM all_kept_scope_ids ak WHERE ak.id = req.scope_run_id)"
             )
 
         if not parts:
