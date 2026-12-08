@@ -35,6 +35,7 @@ across tests, skills, and plans do not drift.
 
 | Subject | Authoritative path | Purpose |
 |---|---|---|
+| Render management skill | [`.claude/skills/manage-render-resources/SKILL.md`](../../.claude/skills/manage-render-resources/SKILL.md) (`.agents/skills/manage-render-resources`) | Mandatory workflow before creating, updating, resizing, suspending, auditing, or deleting Render resources |
 | Production Blueprint | [`render.yaml`](../../render.yaml) | Declared production web, workers, crons, Key Value stores, and database (`pushinweight-benchmark` is currently configured via Render API rather than Blueprint) |
 | Staging Blueprint | [`render-staging.yaml`](../../render-staging.yaml) | Isolated `staging`-branch stack |
 | Shared build script | [`build.sh`](../../build.sh) | Production and staging build entry point |

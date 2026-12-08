@@ -286,6 +286,18 @@ python manage.py check --deploy
 
 ## Render deploy
 
+Before creating, updating, rewriting, resizing, suspending, resuming, auditing,
+or deleting Render resources—or editing `render.yaml` / `render-staging.yaml`—read
+and follow `.claude/skills/manage-render-resources/SKILL.md` (also exposed at
+`.agents/skills/manage-render-resources` for agents using that discovery path).
+This applies to every agent working in this repository, including Claude Code,
+Codex, and Antigravity.
+
+The central Render hub lives in `docs/deploy/`:
+- `docs/deploy/render.md` — live workspace inventory, topology, suspend/resume commands, and pointers to Blueprints, operations runbooks, and Render post-mortems.
+- `docs/deploy/render-action-log.md` — append-only log of non-deploy Render state changes.
+- `docs/deploy/YYYY-MM-DD-HHMMSS-render-resource-audit.md` — dated resource and cost audits.
+
 ### Protect the live web service
 
 The production web service serves visitors and has limited memory. Commands

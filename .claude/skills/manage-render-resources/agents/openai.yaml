@@ -1,0 +1,4 @@
+interface:
+  display_name: "Manage Render Resources"
+  short_description: "Audit, size, suspend, update, or clean up Render services and Blueprints"
+  default_prompt: "Use $manage-render-resources before creating, updating, rewriting, suspending, resuming, auditing, or deleting Render services, crons, workers, Postgres databases, Key Value stores, or render.yaml / render-staging.yaml. Start from docs/deploy/render.md and live `render services -o json`, keep actions reversible before deletion, preserve live production continuity, and record changes in docs/deploy/render-action-log.md."
