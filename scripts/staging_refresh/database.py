@@ -1089,8 +1089,10 @@ class PsycopgSnapshotAdapter:
     def _assume_target_owner(self, cursor: Any) -> None:
         owner = self.policy.target.role
         cursor.execute(
-            "SELECT current_user <> %s AND pg_has_role(session_user, %s, 'SET')",
-            [owner, owner],
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) "
+            "AND current_user <> %s "
+            "AND COALESCE((SELECT pg_has_role(session_user, oid, 'SET') FROM pg_roles WHERE rolname = %s), FALSE)",
+            [owner, owner, owner],
         )
         row = cursor.fetchone()
         if row and row[0]:

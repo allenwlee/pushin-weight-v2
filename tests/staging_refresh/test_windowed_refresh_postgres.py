@@ -477,6 +477,12 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
         classified_at=base_now - timedelta(days=50),
     )
 
+    # Snapshot any migration-seeded archives (e.g., RG4 geolocation source archives)
+    # so the archive retention assertion is strict AND test-order independent.
+    baseline_archive_ids = {
+        str(pk) for pk in CollectionEvidenceArchive.objects.values_list("pk", flat=True)
+    }
+
     # Archives: geo (referenced by NOT NULL PROTECT FK), metric (referenced by metric run),
     # and unreferenced content archive (MUST be dropped!).
     def _archive(label: bytes) -> CollectionEvidenceArchive:
@@ -878,12 +884,12 @@ def test_real_postgres18_windowed_refresh_verify_insert_rollback_prune(
                 "SELECT post_id FROM event_dossier_sources"
             ).fetchone() == ("200006",)
 
-            # Archives: geo + metric retained, unreferenced content archive dropped.
+            # Archives: baseline + geo + metric retained, unreferenced content archive dropped.
             archive_ids = {
                 str(row[0])
                 for row in conn.execute("SELECT id FROM collection_evidence_archives").fetchall()
             }
-            assert archive_ids == {str(arch_geo.pk), str(arch_metric.pk)}
+            assert archive_ids == baseline_archive_ids | {str(arch_geo.pk), str(arch_metric.pk)}
             assert str(arch_content_drop.pk) not in archive_ids
 
             # Collection runs/observations: only metric retained; content job paused & pointers cleared.
