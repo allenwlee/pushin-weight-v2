@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -14,7 +15,7 @@ from heapq import nlargest
 from itertools import pairwise
 from typing import Any
 
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 
 from core.classification_contract import (
     COMPATIBLE_TAXONOMY_VERSIONS,
@@ -1270,16 +1271,22 @@ def _attach_peak_evidence(snapshot, *, as_of, policy, brand_aliases, observed_at
         return
     options = {"observed_at": observed_at} if observed_at else {}
     rows: list[dict[str, Any]] = []
-    for offset in range(0, len(requests), 3):
-        rows.extend(
-            _fetch_evidence_rows(
-                requests[offset : offset + 3],
-                as_of=as_of,
-                rank_limit=4,
-                peak_sources=True,
-                **options,
-            )
-        )
+    for request in requests:
+        try:
+            with transaction.atomic() if connection.in_atomic_block else nullcontext():
+                rows.extend(
+                    _fetch_evidence_rows(
+                        [request],
+                        as_of=as_of,
+                        rank_limit=4,
+                        peak_sources=True,
+                        **options,
+                    )
+                )
+        except OperationalError as exc:
+            if getattr(exc.__cause__, "sqlstate", None) != "57014":
+                raise
+            continue
     pools = _prepare_evidence_pools(rows, policy=policy)
     for key, dossier, peak in owners:
         brand = dossier["brand_key"]
@@ -2769,6 +2776,28 @@ def _fetch_evidence_rows(
                 LIMIT r.rank_limit
             ) picked
     """ if peak_sources else ""
+    single_brand = peak_sources and len(candidates) == 1
+    candidate_pool_join = (
+        """
+                JOIN posts_brands pb
+                  ON pb.post_id = p.tweet_id
+                 AND pb.brand_id = %s::varchar COLLATE case_insensitive
+        """
+        if single_brand
+        else ""
+    )
+    candidate_pool_exists = (
+        ""
+        if single_brand
+        else """
+                  AND EXISTS (
+                        SELECT 1
+                        FROM posts_brands pb
+                        WHERE pb.post_id = p.tweet_id
+                          AND pb.brand_id = bucket.brand_key
+                  )
+        """
+    )
     sql = f"""
         WITH compatible_state_versions AS (
             SELECT %s::text AS contract_version,
@@ -2826,6 +2855,7 @@ def _fetch_evidence_rows(
             CROSS JOIN LATERAL (
                 SELECT p.tweet_id::text AS tweet_id
                 FROM posts p
+                {candidate_pool_join}
                 WHERE p.created_at >= bucket.bucket_start
                   AND p.created_at < bucket.bucket_end
                   AND p.created_at < bucket.as_of
@@ -2843,12 +2873,7 @@ def _fetch_evidence_rows(
                             AND nullif(btrim(p.quoted_text), '') IS NOT NULL
                         )
                   )
-                  AND EXISTS (
-                        SELECT 1
-                        FROM posts_brands pb
-                        WHERE pb.post_id = p.tweet_id
-                          AND pb.brand_id = bucket.brand_key
-                  )
+                  {candidate_pool_exists}
                 ORDER BY p.created_at DESC, p.tweet_id ASC
                 LIMIT bucket.rank_limit
             ) ranked
@@ -3409,6 +3434,7 @@ def _fetch_evidence_rows(
         as_of,
         *([observed_at] if observed_at else []),
         rank_limit,
+        *([str(candidates[0]["brand_key"])] if single_brand else []),
     ]
     if peak_sources:
         params.append(sorted(RELEASE_LABELS))

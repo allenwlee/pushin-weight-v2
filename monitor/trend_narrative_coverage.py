@@ -221,6 +221,7 @@ def _brand_earliest_buckets(
     cursor,
     keys: list[str],
     *,
+    start: datetime,
     end: datetime,
     observation_cutoff: datetime,
     boundary: datetime | None,
@@ -229,8 +230,14 @@ def _brand_earliest_buckets(
     if not keys:
         return {}
     earliest: dict[str, datetime] = {}
-    if boundary is not None:
-        mv_end = min(boundary, end)
+    mv_boundary = boundary or home_counts_usable_boundary(
+        cursor,
+        start=datetime(1970, 1, 1, tzinfo=UTC),
+        end=end,
+        observation_cutoff=observation_cutoff,
+    )
+    if mv_boundary is not None:
+        mv_end = min(mv_boundary, end)
         cursor.execute(
             """
             SELECT h.brand_id::text, min(h.bucket_start)
@@ -270,19 +277,47 @@ def _brand_earliest_buckets(
                 earliest[str(brand_id)] = first_bucket
         return earliest
 
+    # Unpopulated-MV fallback: check whether each brand has any post before start
+    # (bounded backwards lookup, never scanning all historical rows) before checking [start, end).
     cursor.execute(
         """
-        SELECT pb.brand_id::text,
-               date_bin('15 minutes', min(p.created_at),
-                        TIMESTAMPTZ '2000-01-01 00:00:00+00')
-        FROM posts_brands pb
-        JOIN posts p ON p.tweet_id = pb.post_id
-        WHERE pb.brand_id = ANY(%s::text[])
-          AND p.created_at < %s::timestamptz
-          AND p.fetched_at <= %s::timestamptz
-        GROUP BY pb.brand_id
+        WITH present AS (
+            SELECT k.brand_id
+            FROM unnest(%s::text[]) AS k(brand_id)
+            WHERE EXISTS (
+                SELECT 1 FROM posts_brands pb
+                WHERE pb.brand_id = k.brand_id::varchar COLLATE case_insensitive
+                LIMIT 1
+            )
+        )
+        SELECT r.brand_id,
+               COALESCE(
+                   (
+                       SELECT %s::timestamptz
+                       FROM posts p
+                       JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                       WHERE pb.brand_id = r.brand_id::varchar COLLATE case_insensitive
+                         AND p.created_at < %s::timestamptz
+                         AND p.fetched_at <= %s::timestamptz
+                       ORDER BY p.created_at DESC
+                       LIMIT 1
+                   ),
+                   (
+                       SELECT date_bin('15 minutes', p.created_at,
+                                       TIMESTAMPTZ '2000-01-01 00:00:00+00')
+                       FROM posts p
+                       JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                       WHERE pb.brand_id = r.brand_id::varchar COLLATE case_insensitive
+                         AND p.created_at >= %s::timestamptz
+                         AND p.created_at < %s::timestamptz
+                         AND p.fetched_at <= %s::timestamptz
+                       ORDER BY p.created_at ASC
+                       LIMIT 1
+                   )
+               ) AS earliest_bucket
+        FROM present r
         """,
-        [keys, end, observation_cutoff],
+        [keys, start, start, observation_cutoff, start, end, observation_cutoff],
     )
     return {
         str(brand_id): first_bucket
@@ -334,6 +369,7 @@ def brand_window_coverage(
         earliest_by_brand = _brand_earliest_buckets(
             cursor,
             keys,
+            start=start,
             end=end,
             observation_cutoff=observation_cutoff,
             boundary=boundary,
