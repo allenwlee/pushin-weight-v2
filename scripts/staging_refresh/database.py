@@ -49,6 +49,7 @@ from .windowed_copy import (
     build_retained_posts_cte,
     cleanup_shadow_pre_post_data,
     compute_kept_run_ids,
+    compute_pinned_observation_post_ids,
     discover_copied_to_excluded_nullable_fks,
     estimate_copied_bytes,
     stream_windowed_tables,
@@ -909,6 +910,17 @@ class PsycopgSnapshotAdapter:
                 if self.policy.post_window is not None and window_cutoff is not None
                 else frozenset()
             )
+            pinned_obs_post_ids = (
+                compute_pinned_observation_post_ids(
+                    cursor,
+                    self.policy,
+                    kept_run_ids=kept_run_ids,
+                    source_tables=source_tables,
+                    columns_by_table=columns_by_table,
+                )
+                if windowed_tables and window_cutoff is not None
+                else ()
+            )
             row_counts: dict[str, int] = {}
             for table in self.policy.validation.exact_count_tables:
                 source_table = (
@@ -927,6 +939,7 @@ class PsycopgSnapshotAdapter:
                         kept_run_ids=kept_run_ids,
                         source_tables=source_tables,
                         columns_by_table=columns_by_table,
+                        pinned_obs_post_ids=pinned_obs_post_ids,
                     )
                 else:
                     row_counts[table] = _table_count(cursor, source_table)
@@ -947,6 +960,8 @@ class PsycopgSnapshotAdapter:
                     kept_run_ids=kept_run_ids,
                     source_tables=source_tables,
                     columns_by_table=columns_by_table,
+                    collection_subset_active=self.policy.collection_subset is not None,
+                    pinned_obs_post_ids=pinned_obs_post_ids,
                 )
                 cursor.execute(
                     sql.SQL(
@@ -988,6 +1003,7 @@ class PsycopgSnapshotAdapter:
                                     kept_run_ids=kept_run_ids,
                                     source_tables=source_tables,
                                     columns_by_table=columns_by_table,
+                                    pinned_obs_post_ids=pinned_obs_post_ids,
                                 )
                             )
 
@@ -1004,6 +1020,7 @@ class PsycopgSnapshotAdapter:
                         kept_run_ids=kept_run_ids,
                         source_tables=source_tables,
                         columns_by_table=columns_by_table,
+                        pinned_obs_post_ids=pinned_obs_post_ids,
                     )
                 else:
                     classification_counts[cls_table] = _table_count(cursor, cls_table)
@@ -1025,6 +1042,7 @@ class PsycopgSnapshotAdapter:
                         kept_run_ids=kept_run_ids,
                         source_tables=source_tables,
                         columns_by_table=columns_by_table,
+                        pinned_obs_post_ids=pinned_obs_post_ids,
                     )
                 estimated_dump_bytes, estimated_copied_bytes = estimate_copied_bytes(
                     cursor,

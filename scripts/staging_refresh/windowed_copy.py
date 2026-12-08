@@ -88,6 +88,48 @@ def _run_purpose_sql(columns_by_table: Mapping[str, Sequence[str]]) -> str:
     return job_purpose
 
 
+def _text_array_sql(values: Sequence[str]) -> sql.Composable:
+    if not values:
+        return sql.SQL("ARRAY[]::text[]")
+    return sql.SQL("ARRAY[{}]::text[]").format(
+        sql.SQL(", ").join(sql.Literal(v) for v in values)
+    )
+
+
+def compute_pinned_observation_post_ids(
+    cursor: Any,
+    policy: RefreshPolicy,
+    *,
+    kept_run_ids: Sequence[str],
+    source_tables: frozenset[str],
+    columns_by_table: Mapping[str, Sequence[str]],
+) -> tuple[str, ...]:
+    """Compute distinct post IDs pinned by kept collection_observations once via index scan."""
+    if (
+        policy.post_window is None
+        or policy.collection_subset is None
+        or not kept_run_ids
+        or "collection_observations" not in source_tables
+    ):
+        return ()
+    cols = policy.post_window.pinned_post_fk_sources.get("collection_observations", ())
+    table_cols = set(columns_by_table.get("collection_observations", ()))
+    found: set[str] = set()
+    kept_list = list(kept_run_ids)
+    for col in cols:
+        if col not in table_cols:
+            continue
+        cursor.execute(
+            sql.SQL(
+                "SELECT DISTINCT {col}::text FROM collection_observations "
+                "WHERE run_id = ANY(%s::uuid[]) AND {col} IS NOT NULL"
+            ).format(col=sql.Identifier(col)),
+            [kept_list],
+        )
+        found.update(str(row[0]) for row in cursor.fetchall())
+    return tuple(sorted(found))
+
+
 def build_retained_posts_cte(
     post_window: PostWindowPolicy,
     *,
@@ -96,6 +138,7 @@ def build_retained_posts_cte(
     source_tables: frozenset[str],
     columns_by_table: Mapping[str, Sequence[str]],
     collection_subset_active: bool = True,
+    pinned_obs_post_ids: Sequence[str] | None = None,
 ) -> sql.Composable:
     """Build a WITH CTE defining retained_posts(tweet_id) using safe SQL literals."""
     ts_col = sql.Identifier(post_window.timestamp_column)
@@ -105,6 +148,7 @@ def build_retained_posts_cte(
     ]
     run_ids_expr = _uuid_array_sql(kept_run_ids)
 
+    obs_precomputed_added = False
     for table, columns in sorted(post_window.pinned_post_fk_sources.items()):
         if table not in source_tables:
             continue
@@ -113,7 +157,15 @@ def build_retained_posts_cte(
             if col not in table_cols:
                 continue
             if table == "collection_observations" and collection_subset_active:
-                if kept_run_ids:
+                if pinned_obs_post_ids is not None:
+                    if pinned_obs_post_ids and not obs_precomputed_added:
+                        base_parts.append(
+                            sql.SQL("SELECT unnest({}) AS tweet_id").format(
+                                _text_array_sql(pinned_obs_post_ids)
+                            )
+                        )
+                        obs_precomputed_added = True
+                elif kept_run_ids:
                     base_parts.append(
                         sql.SQL(
                             "SELECT o.{col} AS tweet_id FROM {tbl} o "
@@ -480,7 +532,16 @@ def compute_kept_run_ids(
         and "account_query_memberships" in source_tables
         and "collection_observations" in source_tables
     ):
-        while True:
+        cursor.execute("SELECT EXISTS (SELECT 1 FROM account_query_memberships)")
+        has_aqm = bool(cursor.fetchone()[0])
+        while has_aqm:
+            pinned_obs = compute_pinned_observation_post_ids(
+                cursor,
+                policy,
+                kept_run_ids=sorted(kept),
+                source_tables=source_tables,
+                columns_by_table=columns_by_table,
+            )
             cte = build_retained_posts_cte(
                 policy.post_window,
                 cutoff=cutoff,
@@ -488,6 +549,7 @@ def compute_kept_run_ids(
                 source_tables=source_tables,
                 columns_by_table=columns_by_table,
                 collection_subset_active=policy.collection_subset is not None,
+                pinned_obs_post_ids=pinned_obs,
             )
             query = sql.SQL(
                 "{cte} "
@@ -762,6 +824,7 @@ def windowed_table_count(
     kept_run_ids: Sequence[str],
     source_tables: frozenset[str],
     columns_by_table: Mapping[str, Sequence[str]],
+    pinned_obs_post_ids: Sequence[str] | None = None,
 ) -> int:
     """Count exact rows that will be streamed for one post-windowed table."""
     assert policy.post_window is not None
@@ -772,6 +835,7 @@ def windowed_table_count(
         source_tables=source_tables,
         columns_by_table=columns_by_table,
         collection_subset_active=policy.collection_subset is not None,
+        pinned_obs_post_ids=pinned_obs_post_ids,
     )
     if table == "posts":
         query = sql.SQL(
@@ -832,6 +896,7 @@ def windowed_nonblank_count(
     kept_run_ids: Sequence[str],
     source_tables: frozenset[str],
     columns_by_table: Mapping[str, Sequence[str]],
+    pinned_obs_post_ids: Sequence[str] | None = None,
 ) -> int:
     """Count nonblank values in a column on a post-windowed table."""
     assert policy.post_window is not None
@@ -842,6 +907,7 @@ def windowed_nonblank_count(
         source_tables=source_tables,
         columns_by_table=columns_by_table,
         collection_subset_active=policy.collection_subset is not None,
+        pinned_obs_post_ids=pinned_obs_post_ids,
     )
     if table == "posts":
         query = sql.SQL(
@@ -1029,12 +1095,21 @@ def stream_windowed_tables(
                 dst_copy.write(chunk)
 
     if policy.post_window is not None and cutoff is not None:
+        pinned_obs = compute_pinned_observation_post_ids(
+            source_cursor,
+            policy,
+            kept_run_ids=kept_run_ids,
+            source_tables=source_tables,
+            columns_by_table=columns_by_table,
+        )
         cte = build_retained_posts_cte(
             policy.post_window,
             cutoff=cutoff,
             kept_run_ids=kept_run_ids,
             source_tables=source_tables,
             columns_by_table=columns_by_table,
+            collection_subset_active=policy.collection_subset is not None,
+            pinned_obs_post_ids=pinned_obs,
         )
         for table in sorted(policy.post_window.windowed_tables):
             if table not in source_tables:
