@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BATCH = 50;
+  var BATCH = 20;
   var REFRESH_MS = 60_000;
   var FETCH_TIMEOUT_MS = 15_000;
 
@@ -1638,8 +1638,76 @@
       })
       .then(function (committed) {
         if (requestGate.finish(ticket)) state.fetching = false;
+        syncLoadMore();
         return committed;
       });
+  }
+
+  var loadMoreError = false;
+  var sentinelArmed = false;
+  var sentinelObserver = null;
+
+  function syncLoadMore() {
+    var root = getFeedRoot();
+    if (!root) return;
+    var wrap = $('[data-pw-feed-load-more-wrap]', root);
+    var btn = $('[data-pw-feed-load-more]', root);
+    if (!wrap || !btn) return;
+    var scrollRoot = $('[data-pw-feed-scroll]', root);
+    var hasMore = !state.exhausted && Boolean(state.cursor);
+    var nonOverflowing = !scrollRoot || scrollRoot.scrollHeight <= scrollRoot.clientHeight + 2;
+    var shouldShow = hasMore && (nonOverflowing || loadMoreError);
+    wrap.hidden = !shouldShow;
+    btn.disabled = Boolean(state.fetching);
+    btn.setAttribute('aria-busy', state.fetching ? 'true' : 'false');
+    var labelAttr = loadMoreError ? 'data-label-retry' : 'data-label-default';
+    var label = btn.getAttribute(labelAttr);
+    if (label) btn.textContent = label;
+    if (loadMoreError) {
+      btn.setAttribute('data-pw-feed-load-more-retry', 'true');
+    } else {
+      btn.removeAttribute('data-pw-feed-load-more-retry');
+    }
+  }
+
+  function loadNextPage(opts) {
+    opts = opts || {};
+    var root = getFeedRoot();
+    if (!root || state.fetching || state.exhausted || !state.cursor) return Promise.resolve(false);
+    var body = $('[data-pw-feed-body]', root);
+    if (!body) return Promise.resolve(false);
+    var filters = (window.pwFilter && window.pwFilter.get) ? window.pwFilter.get() : {};
+    if (state.committedKey !== requestKey(requestFilters(filters))) {
+      return clearAndRefetch(filters);
+    }
+    var previousCount = $$('.feed-row[data-pw-feed-row]', body).length;
+    loadMoreError = false;
+    syncLoadMore();
+    return runFeedRequest(filters, { cursor: state.cursor }, function (payload, committedFilters) {
+      appendRows(body, payload.rows);
+      state.cursor = payload.next_cursor;
+      state.total += payload.rows.length;
+      state.committedKey = requestKey(committedFilters);
+      if (!state.cursor) {
+        state.exhausted = true;
+        showEnd();
+      } else {
+        state.exhausted = false;
+        hideEnd();
+      }
+      if (opts.shiftFocus) {
+        var allRows = $$('.feed-row[data-pw-feed-row]', body);
+        var focusTarget = allRows[previousCount] || $('[data-pw-feed-end]', root);
+        if (focusTarget) {
+          if (!focusTarget.hasAttribute('tabindex')) focusTarget.setAttribute('tabindex', '-1');
+          focusTarget.focus();
+        }
+      }
+    }).then(function (committed) {
+      if (!committed) loadMoreError = true;
+      syncLoadMore();
+      return committed;
+    });
   }
 
   function clearAndRefetch(filters) {
@@ -1647,6 +1715,7 @@
     if (!root) return;
     var body = $('[data-pw-feed-body]', root);
     if (!body) return;
+    loadMoreError = false;
     // Keep the current rows and their requests active until replacement succeeds.
     // The refetch uses the current control-panel filters.
     var filterSnapshot = filters || filtersForEvent();
@@ -1662,6 +1731,7 @@
         state.exhausted = false;
         hideEnd();
       }
+      syncLoadMore();
     });
   }
 
@@ -1672,6 +1742,7 @@
     var sentinel = $('[data-pw-feed-sentinel]', root);
     if (end) end.hidden = false;
     if (sentinel) sentinel.hidden = true;
+    syncLoadMore();
   }
   function hideEnd() {
     var root = getFeedRoot();
@@ -1680,6 +1751,7 @@
     var sentinel = $('[data-pw-feed-sentinel]', root);
     if (end) end.hidden = true;
     if (sentinel) sentinel.hidden = false;
+    syncLoadMore();
   }
 
   function wireSentinel() {
@@ -1687,34 +1759,44 @@
     if (!root) return;
     var sentinel = $('[data-pw-feed-sentinel]', root);
     if (!sentinel) return;
-    var body = $('[data-pw-feed-body]', root);
-    if (!body) return;
+    var scrollRoot = $('[data-pw-feed-scroll]', root);
 
-    var observer = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (!entry.isIntersecting) return;
-        if (state.fetching || state.exhausted) return;
-        var filters = (window.pwFilter && window.pwFilter.get) ? window.pwFilter.get() : {};
-        if (state.committedKey !== requestKey(requestFilters(filters))) {
-          clearAndRefetch(filters);
-          return;
-        }
-        runFeedRequest(filters, { cursor: state.cursor }, function (payload, committedFilters) {
-          appendRows(body, payload.rows);
-          state.cursor = payload.next_cursor;
-          state.total += payload.rows.length;
-          state.committedKey = requestKey(committedFilters);
-          if (!state.cursor) {
-            state.exhausted = true;
-            showEnd();
-          } else {
-            state.exhausted = false;
-            hideEnd();
-          }
+    function armObserver() {
+      if (sentinelArmed || typeof IntersectionObserver === 'undefined') return;
+      sentinelArmed = true;
+      var observerRoot = (scrollRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight + 2)
+        ? scrollRoot
+        : null;
+      sentinelObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (!entry.isIntersecting) return;
+          if (state.fetching || state.exhausted || !state.cursor) return;
+          loadNextPage();
         });
-      });
-    }, { root: null, rootMargin: '100px' });
-    observer.observe(sentinel);
+      }, { root: observerRoot, rootMargin: '100px' });
+      sentinelObserver.observe(sentinel);
+    }
+
+    function onUserScroll() {
+      armObserver();
+      if (state.fetching || state.exhausted || !state.cursor) return;
+      if (scrollRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight + 2) {
+        if (scrollRoot.scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 120) {
+          loadNextPage();
+        }
+      } else if (window.scrollY > 0 &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 120) {
+        loadNextPage();
+      }
+    }
+
+    if (scrollRoot) {
+      scrollRoot.addEventListener('scroll', onUserScroll, { passive: true });
+    }
+    window.addEventListener('scroll', onUserScroll, { passive: true });
+    window.addEventListener('resize', function () {
+      syncLoadMore();
+    }, { passive: true });
   }
 
   function wireSortHeaders() {
@@ -1849,11 +1931,16 @@
         refreshFirstPage();
         return;
       }
+      if (e.target.closest('[data-pw-feed-load-more]')) {
+        loadNextPage({ shiftFocus: true });
+        return;
+      }
       if (!e.target.closest('.feed-row .text[data-text-cycle]')) {
         $$('.text.is-expanded').forEach(collapseText);
       }
     });
     wireSentinel();
+    syncLoadMore();
     wireSortHeaders();
     wireFilterChange();
     startAutoRefresh();

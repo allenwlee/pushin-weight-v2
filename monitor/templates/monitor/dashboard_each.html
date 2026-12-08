@@ -133,6 +133,9 @@
           <div class="feed-rows" id="feed-rows" data-feed-rows data-pw-feed-body>
             {% include "monitor/_feed_initial_v22.html" %}
           </div>
+          <div class="feed-load-more-wrap" data-pw-feed-load-more-wrap hidden>
+            <button type="button" class="feed-load-more" data-pw-feed-load-more data-label-default="{% if is_zh_chrome %}加载更多{% elif active_locale == 'ja' or is_ja_chrome %}さらに表示{% else %}Load more{% endif %}" data-label-retry="{% if is_zh_chrome %}重试{% elif active_locale == 'ja' or is_ja_chrome %}再試行{% else %}Retry{% endif %}">{% if is_zh_chrome %}加载更多{% elif active_locale == 'ja' or is_ja_chrome %}さらに表示{% else %}Load more{% endif %}</button>
+          </div>
           <div class="feed-scroll-sentinel" data-pw-feed-sentinel data-feed-sentinel aria-hidden="true"></div>
           <div class="feed-scroll-status" data-pw-feed-status data-feed-status hidden>{% trans "loading more…" %}</div>
           <div class="feed-end" data-pw-feed-end hidden>{% trans "end of feed" %}</div>

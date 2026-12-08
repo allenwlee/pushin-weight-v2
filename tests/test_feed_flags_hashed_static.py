@@ -60,10 +60,14 @@ class FeedFlagsHashedStaticBrowserTests(StaticLiveServerTestCase):
                     "url => document.body.setAttribute('data-pw-country-flag-sprite-url', url)", HASHED
                 )
                 sentinel = page.locator("[data-pw-feed-sentinel]")
-                with page.expect_response(lambda response: "/feed/?" in response.url and response.status == 200):
-                    sentinel.scroll_into_view_if_needed()
                 page_two = self.fixture["page_two_id"]
-                page.locator(f'[data-tweet-id="{page_two}"]').wait_for()
+                page_two_locator = page.locator(f'[data-tweet-id="{page_two}"]')
+                for _ in range(3):
+                    if page_two_locator.count() > 0:
+                        break
+                    with page.expect_response(lambda response: "/feed/?" in response.url and response.status == 200):
+                        sentinel.scroll_into_view_if_needed()
+                page_two_locator.wait_for()
                 rows = {row["id"]: row["hrefs"] for row in page.evaluate(FLAG_HREFS)}
                 self.assertEqual(rows[page_two], [f"{HASHED}#flag-us"])
                 appended = [hrefs for tweet_id, hrefs in rows.items() if hrefs and hrefs[0].startswith(HASHED)]

@@ -433,7 +433,7 @@ HOME_WINDOW_DEFAULT: int = 1  # U2 default: 24h window per plan § U2. Was 7; in
 HOME_WINDOW_DEFAULT_BEFORE: int = 7  # pinned for Net B regression (BEFORE value, not used in code)
 HOME_WINDOW_COOKIE: str = "home_window"
 
-FEED_DEFAULT_LIMIT: int = 50
+FEED_DEFAULT_LIMIT: int = 20
 FEED_REQUEST_MAX: int = 100
 BRAND_CHART_ROW_LIMIT: int = 500
 
@@ -766,11 +766,20 @@ def _build_label_cache(
     return cache
 
 
+_DASHBOARD_FILTER_CACHE_TTL_SECONDS = 300
+_DASHBOARD_FILTER_CACHE_KEYS: set[str] = set()
+_DASHBOARD_FILTER_CACHE_LOCK = Lock()
+
+
 def _dashboard_filter_entries(
     locale: str,
     sentiment_keys: list[str],
 ) -> dict[str, list[dict[str, Any]]]:
     """Project stable filter keys to request-localized display labels."""
+    cache_key = f"home:dashboard-filter-entries:v1:{locale}:{','.join(sentiment_keys)}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
     keys_by_family = {
         "product_label": set(_DASHBOARD_PRODUCT_LABEL_KEYS),
         "post_type": set(_DASHBOARD_POST_TYPE_KEYS),
@@ -818,7 +827,7 @@ def _dashboard_filter_entries(
         if use_zh
         else _DASHBOARD_LANG_DISPLAY_NAMES
     )
-    return {
+    result = {
         "product_label_entries": [
             {
                 **entry,
@@ -865,6 +874,10 @@ def _dashboard_filter_entries(
             "nationalism", _DASHBOARD_NATIONALISM_KEYS
         ),
     }
+    cache.set(cache_key, result, timeout=_DASHBOARD_FILTER_CACHE_TTL_SECONDS)
+    with _DASHBOARD_FILTER_CACHE_LOCK:
+        _DASHBOARD_FILTER_CACHE_KEYS.add(cache_key)
+    return result
 
 
 def _resolve_locale(request: HttpRequest, *, persist: bool = True) -> str:
@@ -3968,6 +3981,10 @@ def _clear_home_pulse_cache() -> None:
         f"home:prepared-fallback:{locale}{suffix}"
         for locale in PREPARED_LOCALES for suffix in ("", ":cooldown")
     ])
+    with _DASHBOARD_FILTER_CACHE_LOCK:
+        if _DASHBOARD_FILTER_CACHE_KEYS:
+            cache.delete_many(list(_DASHBOARD_FILTER_CACHE_KEYS))
+            _DASHBOARD_FILTER_CACHE_KEYS.clear()
 
 
 def _build_home_pulse_payload(
@@ -4259,11 +4276,9 @@ def build_prepared_home(kind, locale, now):
             locale=locale, window_days=HOME_WINDOW_DEFAULT, filters=filters,
             now=now, include_geography=True,
         )
-        data = {
-            "refs": [[row["row_key"], row["created_at"]] for row in rows],
-            "has_more": has_more,
-            "promotion": _default_home_promotion(),
-        }
+        data = _pack_prepared_feed_payload(
+            key, now, rows, has_more=has_more, promotion=_default_home_promotion(),
+        )
     else:
         raise ValueError(f"Unsupported prepared homepage component {kind}")
     return key, data, None
@@ -5802,7 +5817,155 @@ def _feed_page_wire(
     return rows, next_cursor, has_more, normalized
 
 
-def _restore_prepared_home_feed(record, normalized, locale, now):
+def _compact_prepared_feed_row(row: dict[str, Any]) -> dict[str, Any]:
+    compact = dict(row)
+    compact.pop("signal_inspections_json", None)
+    if compact.get("text") == compact.get("text_original"):
+        compact.pop("text", None)
+    return compact
+
+
+def _pack_prepared_feed_payload(
+    key: ComponentKey, now: datetime, rows: list[dict[str, Any]], *, has_more: bool, promotion: str,
+) -> dict[str, Any]:
+    from monitor.prepared_reader_components import MAX_AGE, ReaderStore
+
+    refs = [[row["row_key"], row["created_at"]] for row in rows]
+    base = {
+        "refs": refs,
+        "has_more": has_more,
+        "promotion": promotion,
+    }
+    hydrated = {
+        **base,
+        "rows": [_compact_prepared_feed_row(row) for row in rows],
+    }
+    try:
+        ReaderStore.encode(key, now, now + MAX_AGE, hydrated, published_at=now)
+    except ValueError:
+        # Exceeded MAX_BYTES (512 KiB) on unusually long threads; degrade cleanly to refs-only.
+        return base
+    return hydrated
+
+
+def _hydrate_prepared_feed_row(row: dict[str, Any], locale: str, now: datetime) -> dict[str, Any]:
+    from copy import deepcopy
+
+    hydrated = deepcopy(row)
+    if "text" not in hydrated:
+        hydrated["text"] = hydrated.get("text_original", "")
+    if "signal_inspections_json" not in hydrated:
+        hydrated["signal_inspections_json"] = json.dumps(
+            hydrated.get("signal_inspections") or {},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    created_raw = hydrated.get("created_at")
+    if isinstance(created_raw, str) and created_raw:
+        try:
+            created_at = datetime.fromisoformat(created_raw)
+        except ValueError:
+            created_at = None
+        if created_at is not None:
+            hydrated["meta_text"] = _feed_relative_age(created_at, now=now)
+            hydrated["ts_abs_text"] = _feed_abs_stamp(created_at, now=now, locale=locale)
+    return hydrated
+
+
+def _prepared_row_needs_live_overlay(row: dict[str, Any]) -> bool:
+    if row.get("source_kind") == "official_job" or not row.get("tweet_id"):
+        return False
+    stages = row.get("enrichment_stages") or {}
+    return (
+        row.get("synthesis_status") != "ready"
+        or row.get("enrichment_status") != PostEnrichmentState.Status.SUCCEEDED
+        or stages.get("translation") == "pending"
+    )
+
+
+def _overlay_incomplete_prepared_posts(
+    rows: list[dict[str, Any]], locale: str, now: datetime,
+) -> None:
+    from monitor.post_artifacts import read_post_content_many
+
+    incomplete_rows = [row for row in rows if _prepared_row_needs_live_overlay(row)]
+    if not incomplete_rows:
+        return
+    incomplete_ids = [str(row["tweet_id"]) for row in incomplete_rows]
+    posts = list(Post.objects.filter(pk__in=incomplete_ids))
+    posts_by_id = {str(post.pk): post for post in posts}
+    if not posts_by_id:
+        return
+    projections = read_post_content_many(posts)
+    enrichment_states = list(
+        PostEnrichmentState.objects.filter(post_id__in=incomplete_ids).values(
+            "post_id", "translation_status", "translation_attempts", "translation_requested",
+            "classification_status", "classification_attempts", "claim_owner", "claim_expires_at",
+        )
+    )
+    feed_axes_complete = _feed_axes_complete_post_ids([
+        str(state["post_id"])
+        for state in enrichment_states
+        if state["classification_status"] != "succeeded"
+    ])
+    states_by_id = {
+        str(state["post_id"]): _enrichment_stage_states(
+            state, now, feed_axes_complete=str(state["post_id"]) in feed_axes_complete,
+        )
+        for state in enrichment_states
+    }
+    raw_states_by_id = {str(state["post_id"]): state for state in enrichment_states}
+    for row in incomplete_rows:
+        post_id = str(row["tweet_id"])
+        post = posts_by_id.get(post_id)
+        projection = projections.get(post_id)
+        if post is None or projection is None:
+            continue
+        literal = projection.literal
+        synthesis = projection.synthesis
+        text_en = literal.get("en")
+        text_zh = literal.get("zh_cn")
+        text_ja = literal.get("ja")
+        translated = (
+            text_zh if _is_zh_locale(locale)
+            else text_ja if _is_ja_locale(locale)
+            else text_en
+        )
+        stages = states_by_id.get(post_id, row.get("enrichment_stages") or {})
+        lang = _post_language(post.lang_detected, post.lang)
+        row["lang_detected"] = lang
+        row["language_display"] = _compact_language_display(lang, locale)
+        row["text_en"] = text_en
+        row["text_zh_cn"] = text_zh
+        row["text_ja"] = text_ja
+        row["text_translated"] = translated
+        row["is_translated"] = bool(translated)
+        row["text"] = translated or row.get("text_original", "")
+        row["commentary_en"] = synthesis.get("en")
+        row["commentary_zh_cn"] = synthesis.get("zh_cn")
+        row["commentary_ja"] = synthesis.get("ja")
+        row["synthesis_status"] = projection.synthesis_status
+        row["synthesis_attempts"] = projection.synthesis_attempts
+        row["synthesis_expired"] = projection.synthesis_expired
+        raw_state = raw_states_by_id.get(post_id)
+        if raw_state is not None:
+            row["enrichment_status"] = raw_state["classification_status"]
+        row["enrichment_stages"] = stages
+        badges = _processing_badges({
+            "lang_detected": lang,
+            "enrichment_stages": stages,
+            "synthesis_status": projection.synthesis_status,
+            "synthesis_attempts": projection.synthesis_attempts,
+            "synthesis_expired": projection.synthesis_expired,
+        }, locale)
+        row["processing_badges"] = badges
+        row["language_pending_badge"] = next(
+            (badge for badge in badges if badge.get("position") == "language"),
+            None,
+        )
+
+
+def _restore_prepared_home_feed(record, normalized, locale, now, *, brand_scope: str | None = None):
     if record is None:
         return None
     data = record.data
@@ -5835,28 +5998,67 @@ def _restore_prepared_home_feed(record, normalized, locale, now):
 
     cutoff = record.cutoff
     start = cutoff - timedelta(days=HOME_WINDOW_DEFAULT)
-    posts = _feed_posts_for_serving(_filter_home_posts_queryset(
-        HOME_WINDOW_DEFAULT, normalized, now=now, queryset=Post.objects.filter(pk__in=post_ids),
-        created_at_start=start, created_at_end=cutoff, deduplicate=False,
-    ))
-    rows = _feed_post_rows(posts, locale, normalized, _FEED_DEFAULT_SORT, now=now, include_geography=True)
-    for row in rows:
-        row.pop("_sort_value")
-    if job_ids:
-        jobs = _direct_jobs_queryset(
-            window_days=HOME_WINDOW_DEFAULT, normalized=normalized, now=now,
-            created_at_start=start, created_at_end=cutoff,
-        ).filter(pk__in=job_ids).select_related("brand")
-        rows.extend(_serialize_direct_job(job, locale, now=now) for job in jobs)
+    cached_rows = data.get("rows")
+    if isinstance(cached_rows, list) and len(cached_rows) == len(refs):
+        eligible_posts = (
+            dict(
+                _filter_home_posts_queryset(
+                    HOME_WINDOW_DEFAULT, normalized, now=now,
+                    queryset=Post.objects.filter(pk__in=post_ids),
+                    created_at_start=start, created_at_end=cutoff, deduplicate=False,
+                ).values_list("pk", "created_at")
+            )
+            if post_ids
+            else {}
+        )
+        eligible_jobs = (
+            dict(
+                _direct_jobs_queryset(
+                    window_days=HOME_WINDOW_DEFAULT, normalized=normalized, now=now,
+                    created_at_start=start, created_at_end=cutoff,
+                ).filter(pk__in=job_ids).values_list("pk", "_feed_created_at")
+            )
+            if job_ids
+            else {}
+        )
+        for key, stamp in refs:
+            kind, _, pk = key.partition(":")
+            if kind == "p":
+                actual = eligible_posts.get(pk)
+            else:
+                actual = eligible_jobs.get(int(pk))
+            if actual is None or actual.isoformat() != stamp:
+                return None
+        ordered = [_hydrate_prepared_feed_row(row, locale, now) for row in cached_rows]
+        if any(row.get("row_key") != key for row, (key, _) in zip(ordered, refs, strict=True)):
+            return None
+        _overlay_incomplete_prepared_posts(ordered, locale, now)
+    else:
+        posts = _feed_posts_for_serving(_filter_home_posts_queryset(
+            HOME_WINDOW_DEFAULT, normalized, now=now, queryset=Post.objects.filter(pk__in=post_ids),
+            created_at_start=start, created_at_end=cutoff, deduplicate=False,
+        ))
+        rows = _feed_post_rows(posts, locale, normalized, _FEED_DEFAULT_SORT, now=now, include_geography=True)
+        for row in rows:
+            row.pop("_sort_value")
+        if job_ids:
+            jobs = _direct_jobs_queryset(
+                window_days=HOME_WINDOW_DEFAULT, normalized=normalized, now=now,
+                created_at_start=start, created_at_end=cutoff,
+            ).filter(pk__in=job_ids).select_related("brand")
+            rows.extend(_serialize_direct_job(job, locale, now=now) for job in jobs)
 
-    by_key = {row["row_key"]: row for row in rows}
-    if any(key not in by_key or by_key[key]["created_at"] != stamp for key, stamp in refs):
-        return None
-    ordered = [by_key[key] for key, _ in refs]
+        by_key = {row["row_key"]: row for row in rows}
+        if any(key not in by_key or by_key[key]["created_at"] != stamp for key, stamp in refs):
+            return None
+        ordered = [by_key[key] for key, _ in refs]
+
     next_cursor = None
     if has_more:
         key, stamp = refs[-1]
         scope = _prepared_feed_cursor_scope(normalized, locale)
+        if brand_scope is not None:
+            scope = {**scope, "brand": brand_scope}
         next_cursor = _prepared_feed_cursor(cutoff, stamp, key, scope)
     return ordered, next_cursor, has_more, normalized
 

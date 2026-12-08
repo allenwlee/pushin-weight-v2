@@ -311,6 +311,11 @@ body.pw-v20.pw-general .feed-row .pw-inspection-trigger:hover, body.pw-v20.pw-ge
 body.pw-v20.pw-general .feed-signals .classification-state-label, body.pw-v20.pw-general .feed-signals .nationalism-region { color: var(--muted); }
 body.pw-v20.pw-general .feed-row .official-job-link { border-color: var(--panel-border); color: var(--link); }
 body.pw-v20.pw-general .feed-scroll-status { color: var(--muted); font-size: 11px; }
+body.pw-v20.pw-general .feed-load-more-wrap { display: flex; justify-content: center; padding: 14px 0 8px; }
+body.pw-v20.pw-general .feed-load-more-wrap[hidden] { display: none; }
+body.pw-v20.pw-general .feed-load-more { min-height: 36px; padding: 7px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--blue); font: 600 13px/1.2 var(--font-sans, inherit); cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
+body.pw-v20.pw-general .feed-load-more:hover:not(:disabled) { background: var(--tint); border-color: var(--blue); }
+body.pw-v20.pw-general .feed-load-more:disabled { opacity: 0.6; cursor: wait; }
 /* brands on each post: logos above the sentiment signals */
 body.pw-v20.pw-general .feed-signals .pw-post-brands { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
 body.pw-v20.pw-general .pw-post-brand { display: inline-flex; align-items: center; justify-content: center; padding: 1px; border: 0; background: none; border-radius: 4px; cursor: default; line-height: 0; }

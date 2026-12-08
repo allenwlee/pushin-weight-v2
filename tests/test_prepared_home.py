@@ -244,7 +244,7 @@ def test_prepared_feed_continuation_preserves_first_window(chart_context, prepar
     client, brand = chart_context
     posts = [
         Post(tweet_id=f"prepared-{index:02d}", created_at=NOW - timedelta(minutes=index + 15))
-        for index in range(50)
+        for index in range(views.FEED_DEFAULT_LIMIT)
     ]
     trailing = Post(tweet_id="prepared-edge", created_at=NOW - timedelta(days=1))
     Post.objects.bulk_create([*posts, trailing])
@@ -253,7 +253,7 @@ def test_prepared_feed_continuation_preserves_first_window(chart_context, prepar
     with override_settings(PREPARED_READER_HOME_ENABLED=True):
         first = client.get("/feed/", _query(brand), secure=True).json()
         assert first["has_more"]
-        assert len(first["rows"]) == 50
+        assert len(first["rows"]) == views.FEED_DEFAULT_LIMIT
         with patch.object(views, "_dashboard_now", return_value=NOW + timedelta(minutes=10)):
             more = client.get("/feed/", _query(brand, cursor=first["next_cursor"]), secure=True).json()
         assert [row["row_key"] for row in more["rows"]] == ["p:prepared-edge"]
@@ -425,3 +425,114 @@ def test_browser_default_poll_preserves_legacy_policy(chart_context, prepared, l
         actual.wait_for(state="visible")
         context.close()
         browser.close()
+
+
+def test_hydrated_home_feed_sql_ceiling_overlay_revocation_and_overflow(chart_context, prepared):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from core.models import (
+        Post,
+        PostEnrichmentState,
+        PostSynthesisArtifact,
+        PostSynthesisText,
+        SentimentKey,
+    )
+
+    def _add_synthesis(post, text, ordinal):
+        artifact = PostSynthesisArtifact.objects.create(
+            post=post,
+            input_context_fingerprint=f"{ordinal:064x}",
+            prompt_version="fixture-v1",
+            model="fixture",
+            provider_role="fixture",
+            state=PostSynthesisArtifact.State.SUCCEEDED,
+            is_current=True,
+            started_at=NOW - timedelta(minutes=2),
+            completed_at=NOW - timedelta(minutes=1),
+        )
+        PostSynthesisText.objects.bulk_create([
+            PostSynthesisText(artifact=artifact, locale="en", text=text),
+            PostSynthesisText(artifact=artifact, locale="zh-cn", text=text),
+            PostSynthesisText(artifact=artifact, locale="ja", text=text),
+        ])
+
+    client, brand = chart_context
+    for idx in range(22):
+        post = _post(brand, f"hyd-{idx:02d}", NOW - timedelta(minutes=idx + 1))
+        PostEnrichmentState.objects.create(
+            post=post,
+            translation_status="succeeded",
+            classification_status="succeeded",
+        )
+        if idx > 0:
+            _add_synthesis(post, f"Ready summary {idx}", idx)
+    # Mark hyd-00 pending at publish time so we can test live overlay after publish.
+    pending_post = Post.objects.get(pk="hyd-00")
+    PostEnrichmentState.objects.filter(post=pending_post).update(translation_status="pending")
+
+    record = prepared("home-feed")
+    assert "rows" in record.data and len(record.data["rows"]) == 20
+    assert all("signal_inspections_json" not in row for row in record.data["rows"])
+
+    # 1. Complete hyd-00 synthesis AFTER publish and verify live overlay preserves fresh text without live fallback.
+    PostEnrichmentState.objects.filter(post=pending_post).update(translation_status="succeeded")
+    _add_synthesis(pending_post, "Freshly completed commentary", 999)
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+        patch.object(views, "_feed_page_wire", side_effect=AssertionError("hydrated hit fell back to live")),
+    ):
+        with CaptureQueriesContext(connection) as ctx:
+            resp = client.get("/feed/", _query(brand), secure=True)
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert len(payload["rows"]) == 20
+        assert payload["rows"][0]["tweet_id"] == "hyd-00"
+        assert payload["rows"][0]["commentary_en"] == "Freshly completed commentary"
+        assert payload["rows"][0]["synthesis_status"] == "ready"
+        assert "signal_inspections_json" in payload["rows"][0]
+        assert len(ctx) <= 25
+
+    # 2. Re-publish now that all 20 rows are complete -> warm /feed/ runs strictly fewer queries
+    #    and _restore_prepared_home_feed itself runs <= 2 SQL queries.
+    warm_record = prepared("home-feed")
+    with (
+        override_settings(PREPARED_READER_HOME_ENABLED=True),
+        patch.object(views, "_feed_page_wire", side_effect=AssertionError("warm hydrated hit fell back to live")),
+    ):
+        with CaptureQueriesContext(connection) as ctx_warm:
+            resp_warm = client.get("/feed/", _query(brand), secure=True)
+        assert resp_warm.status_code == 200
+        assert len(resp_warm.json()["rows"]) == 20
+        assert len(ctx_warm) < len(ctx)
+        normalized = views._normalize_home_filters({"brands": [brand.nickname], "window": views.HOME_WINDOW_DEFAULT})
+        with CaptureQueriesContext(connection) as ctx_restore:
+            restored = views._restore_prepared_home_feed(warm_record, normalized, "en", NOW)
+        assert restored is not None and len(restored[0]) == 20
+        assert len(ctx_restore) <= 2
+
+    # 3. Deleting a cached post triggers clean live fallback so removed row never appears.
+    Post.objects.filter(pk="hyd-01").delete()
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        resp_after_del = client.get("/feed/", _query(brand), secure=True)
+        assert resp_after_del.status_code == 200
+        ids = [r["tweet_id"] for r in resp_after_del.json()["rows"]]
+        assert "hyd-01" not in ids and len(ids) == 20
+
+    # 4. 512 KiB overflow degrades cleanly to refs-only and still restores all 20 rows.
+    Post.objects.filter(pk="hyd-00").update(text="X" * 600000)
+    overflow_record = prepared("home-feed")
+    assert "rows" not in overflow_record.data and len(overflow_record.data["refs"]) == 20
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        resp_overflow = client.get("/feed/", _query(brand), secure=True)
+        assert resp_overflow.status_code == 200
+        assert len(resp_overflow.json()["rows"]) == 20
+
+    # 5. Static filter label cache clears via _clear_home_pulse_cache().
+    views._clear_home_pulse_cache()
+    entries_before = views._dashboard_filter_entries("en", ["positive"])
+    assert any(e["key"] == "positive" for e in entries_before["sentiment_entries"])
+    SentimentKey.objects.get_or_create(key="custom_u4_test")
+    views._clear_home_pulse_cache()
+    entries_after = views._dashboard_filter_entries("en", ["positive", "custom_u4_test"])
+    assert any(e["key"] == "custom_u4_test" for e in entries_after["sentiment_entries"])

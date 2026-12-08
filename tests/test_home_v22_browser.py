@@ -7733,9 +7733,13 @@ class HomeV22MetadataParityBrowserTests(StaticLiveServerTestCase):
                     self._assert_selected_taxonomy_glyphs(page)
 
                     sentinel = page.locator("[data-pw-feed-sentinel]")
-                    with page.expect_response(lambda response: "/feed/?" in response.url and response.status == 200):
-                        sentinel.scroll_into_view_if_needed()
-                    page.locator(f".feed-row[data-tweet-id='{self.fixture['page_two_id']}']").wait_for()
+                    page_two_locator = page.locator(f".feed-row[data-tweet-id='{self.fixture['page_two_id']}']")
+                    for _ in range(3):
+                        if page_two_locator.count() > 0:
+                            break
+                        with page.expect_response(lambda response: "/feed/?" in response.url and response.status == 200):
+                            sentinel.scroll_into_view_if_needed()
+                    page_two_locator.wait_for()
                     self._assert_visible_metadata(page, self.fixture["page_two_id"], "tint-neg-mixed")
                     self._assert_selected_taxonomy_glyphs(page)
                 finally:
