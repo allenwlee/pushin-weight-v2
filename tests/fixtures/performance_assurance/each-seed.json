@@ -70,7 +70,7 @@
     {
       "id": "preview-transport",
       "path": "tests/ui_assurance/local_preview.py",
-      "sha256": "7682162897688c0a8dfd8a82ea6d30045139f8b6c30278c91674122887697a3b"
+      "sha256": "6c248eb30d657449bd23145a2c6ca4435b79819b7022d0ba8d3b2f7141718bb0"
     }
   ],
   "recipe": [

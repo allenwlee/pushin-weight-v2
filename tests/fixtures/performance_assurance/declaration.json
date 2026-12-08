@@ -7,12 +7,15 @@
     "sha256": "7a9d352f2f6657048737117f20e5a1923063287c52c9d158643f834b4f0eecea"
   },
   "base_origin": "https://pushinweight-web.onrender.com",
-  "asset_origins": ["https://unpkg.com"],
+  "asset_origins": [],
   "profiles": [
     {
       "id": "desktop",
       "device": "desktop",
-      "viewport": {"width": 1440, "height": 960},
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
       "device_scale_factor": 1,
       "throttling": "desktop",
       "cache_mode": "warm",
@@ -26,12 +29,18 @@
         "max_stdout_bytes": 200000,
         "max_stderr_bytes": 200000
       },
-      "output_limits": {"max_artifact_bytes": 10000000, "max_network_observations": 250}
+      "output_limits": {
+        "max_artifact_bytes": 10000000,
+        "max_network_observations": 250
+      }
     },
     {
       "id": "mobile",
       "device": "mobile",
-      "viewport": {"width": 390, "height": 844},
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
       "device_scale_factor": 1,
       "throttling": "mobile",
       "cache_mode": "warm",
@@ -45,7 +54,10 @@
         "max_stdout_bytes": 200000,
         "max_stderr_bytes": 200000
       },
-      "output_limits": {"max_artifact_bytes": 10000000, "max_network_observations": 250}
+      "output_limits": {
+        "max_artifact_bytes": 10000000,
+        "max_network_observations": 250
+      }
     }
   ],
   "scenarios": [
@@ -55,32 +67,90 @@
       "profile": "desktop",
       "runs": 2,
       "state_seeds": [
-        {"storage": "cookie", "name": "locale", "value": "en"},
-        {"storage": "cookie", "name": "home_window", "value": "365"},
+        {
+          "storage": "cookie",
+          "name": "locale",
+          "value": "en"
+        },
+        {
+          "storage": "cookie",
+          "name": "home_window",
+          "value": "365"
+        },
         {
           "storage": "local_storage",
           "name": "pushinweight.home.preferences.v1:anonymous",
           "value": "{\"version\":1,\"locale\":\"zh_cn\",\"timezone\":\"ca\",\"lens\":{\"brands\":\"closed\",\"nationalism\":\"cn\"},\"window\":365,\"filters\":{\"brands\":[\"qwen\"],\"window\":365},\"pulseBrands\":[\"qwen\"]}"
         }
       ],
-      "actions": [{"kind": "click", "target": ".follower-magnitude.pw-inspection-trigger"}],
-      "required_metrics": ["lcp", "cls", "inp"],
-      "metric_engines": {"lcp": "lighthouse", "cls": "lighthouse", "inp": "web-vitals"},
-      "web_vitals_metrics": ["lcp", "cls", "inp"],
+      "actions": [
+        {
+          "kind": "click",
+          "target": ".follower-magnitude.pw-inspection-trigger"
+        }
+      ],
+      "required_metrics": [
+        "lcp",
+        "cls",
+        "inp"
+      ],
+      "metric_engines": {
+        "lcp": "lighthouse",
+        "cls": "lighthouse",
+        "inp": "web-vitals"
+      },
+      "web_vitals_metrics": [
+        "lcp",
+        "cls",
+        "inp"
+      ],
       "lighthouse_assertions": [
-        {"id": "lcp-advisory-desktop", "audit": "largest-contentful-paint", "operator": "lte", "threshold": 5000, "enforcement": "advisory"},
-        {"id": "cls-advisory-desktop", "audit": "cumulative-layout-shift", "operator": "lte", "threshold": 0.5, "enforcement": "advisory"}
+        {
+          "id": "lcp-advisory-desktop",
+          "audit": "largest-contentful-paint",
+          "operator": "lte",
+          "threshold": 5000,
+          "enforcement": "advisory"
+        },
+        {
+          "id": "cls-advisory-desktop",
+          "audit": "cumulative-layout-shift",
+          "operator": "lte",
+          "threshold": 0.5,
+          "enforcement": "advisory"
+        }
       ],
       "budgets": [
-        {"metric": "dom-elements", "max_value": 6000, "enforcement": "blocking"}
+        {
+          "metric": "dom-elements",
+          "max_value": 6000,
+          "enforcement": "blocking"
+        }
       ],
       "network_expectations": [
-        {"path": "/static/country-flags.e1ef2c1d1cff.svg", "max_requests": 2, "max_bytes": 600000},
-        {"path": "/feed/", "max_requests": 0, "max_bytes": 0},
-        {"path": "/chart.html", "max_requests": 0, "max_bytes": 0}
+        {
+          "path": "/static/country-flags.e1ef2c1d1cff.svg",
+          "max_requests": 2,
+          "max_bytes": 600000
+        },
+        {
+          "path": "/feed/",
+          "max_requests": 0,
+          "max_bytes": 0
+        },
+        {
+          "path": "/chart.html",
+          "max_requests": 0,
+          "max_bytes": 0
+        }
       ],
       "cache_expectations": [
-        {"path": "/static/country-flags.e1ef2c1d1cff.svg", "policy": "immutable", "min_max_age_seconds": 31536000, "must_reuse": true}
+        {
+          "path": "/static/country-flags.e1ef2c1d1cff.svg",
+          "policy": "immutable",
+          "min_max_age_seconds": 31536000,
+          "must_reuse": true
+        }
       ]
     },
     {
@@ -89,32 +159,90 @@
       "profile": "mobile",
       "runs": 2,
       "state_seeds": [
-        {"storage": "cookie", "name": "locale", "value": "en"},
-        {"storage": "cookie", "name": "home_window", "value": "365"},
+        {
+          "storage": "cookie",
+          "name": "locale",
+          "value": "en"
+        },
+        {
+          "storage": "cookie",
+          "name": "home_window",
+          "value": "365"
+        },
         {
           "storage": "local_storage",
           "name": "pushinweight.home.preferences.v1:anonymous",
           "value": "{\"version\":1,\"locale\":\"zh_cn\",\"timezone\":\"ca\",\"lens\":{\"brands\":\"closed\",\"nationalism\":\"cn\"},\"window\":365,\"filters\":{\"brands\":[\"qwen\"],\"window\":365},\"pulseBrands\":[\"qwen\"]}"
         }
       ],
-      "actions": [{"kind": "click", "target": ".follower-magnitude.pw-inspection-trigger"}],
-      "required_metrics": ["lcp", "cls", "inp"],
-      "metric_engines": {"lcp": "lighthouse", "cls": "lighthouse", "inp": "web-vitals"},
-      "web_vitals_metrics": ["lcp", "cls", "inp"],
+      "actions": [
+        {
+          "kind": "click",
+          "target": ".follower-magnitude.pw-inspection-trigger"
+        }
+      ],
+      "required_metrics": [
+        "lcp",
+        "cls",
+        "inp"
+      ],
+      "metric_engines": {
+        "lcp": "lighthouse",
+        "cls": "lighthouse",
+        "inp": "web-vitals"
+      },
+      "web_vitals_metrics": [
+        "lcp",
+        "cls",
+        "inp"
+      ],
       "lighthouse_assertions": [
-        {"id": "lcp-advisory-mobile", "audit": "largest-contentful-paint", "operator": "lte", "threshold": 6000, "enforcement": "advisory"},
-        {"id": "cls-advisory-mobile", "audit": "cumulative-layout-shift", "operator": "lte", "threshold": 0.5, "enforcement": "advisory"}
+        {
+          "id": "lcp-advisory-mobile",
+          "audit": "largest-contentful-paint",
+          "operator": "lte",
+          "threshold": 6000,
+          "enforcement": "advisory"
+        },
+        {
+          "id": "cls-advisory-mobile",
+          "audit": "cumulative-layout-shift",
+          "operator": "lte",
+          "threshold": 0.5,
+          "enforcement": "advisory"
+        }
       ],
       "budgets": [
-        {"metric": "dom-elements", "max_value": 6000, "enforcement": "blocking"}
+        {
+          "metric": "dom-elements",
+          "max_value": 6000,
+          "enforcement": "blocking"
+        }
       ],
       "network_expectations": [
-        {"path": "/static/country-flags.e1ef2c1d1cff.svg", "max_requests": 2, "max_bytes": 600000},
-        {"path": "/feed/", "max_requests": 0, "max_bytes": 0},
-        {"path": "/chart.html", "max_requests": 0, "max_bytes": 0}
+        {
+          "path": "/static/country-flags.e1ef2c1d1cff.svg",
+          "max_requests": 2,
+          "max_bytes": 600000
+        },
+        {
+          "path": "/feed/",
+          "max_requests": 0,
+          "max_bytes": 0
+        },
+        {
+          "path": "/chart.html",
+          "max_requests": 0,
+          "max_bytes": 0
+        }
       ],
       "cache_expectations": [
-        {"path": "/static/country-flags.e1ef2c1d1cff.svg", "policy": "immutable", "min_max_age_seconds": 31536000, "must_reuse": true}
+        {
+          "path": "/static/country-flags.e1ef2c1d1cff.svg",
+          "policy": "immutable",
+          "min_max_age_seconds": 31536000,
+          "must_reuse": true
+        }
       ]
     }
   ]
