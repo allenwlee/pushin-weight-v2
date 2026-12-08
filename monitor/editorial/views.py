@@ -164,6 +164,8 @@ def _serve_graphics_thumbnail(request, cfg, edition, picture, metadata):
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            lock_file.close()
+            lock_file = None
             response = HttpResponse("Thumbnail generation busy", status=503)
             response["Retry-After"] = "2"
             return private_cache(response)

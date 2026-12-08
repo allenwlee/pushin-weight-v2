@@ -6170,7 +6170,10 @@ def _restore_prepared_home_feed(record, normalized, locale, now, *, brand_scope:
             HOME_WINDOW_DEFAULT, normalized, now=now, queryset=Post.objects.filter(pk__in=post_ids),
             created_at_start=start, created_at_end=cutoff, deduplicate=False,
         ))
-        rows = _feed_post_rows(posts, locale, normalized, _FEED_DEFAULT_SORT, now=now, include_geography=True)
+        rows = _feed_post_rows(
+            posts, locale, normalized, _FEED_DEFAULT_SORT, now=now,
+            brand_nickname=brand_scope, include_geography=True,
+        )
         for row in rows:
             row.pop("_sort_value")
         if job_ids:
@@ -6188,8 +6191,13 @@ def _restore_prepared_home_feed(record, normalized, locale, now, *, brand_scope:
     next_cursor = None
     if has_more:
         key, stamp = refs[-1]
-        scope = _prepared_feed_cursor_scope(normalized, locale)
-        next_cursor = _prepared_feed_cursor(cutoff, stamp, key, scope)
+        if brand_scope is not None:
+            next_cursor = _encode_feed_cursor_values(
+                stamp, key, sort=_FEED_DEFAULT_SORT, order=_FEED_DEFAULT_ORDER,
+            )
+        else:
+            scope = _prepared_feed_cursor_scope(normalized, locale)
+            next_cursor = _prepared_feed_cursor(cutoff, stamp, key, scope)
     return ordered, next_cursor, has_more, normalized
 
 

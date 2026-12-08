@@ -1681,20 +1681,21 @@
     showFeedStatus('loading');
     return fetchBatch(committedRequestFilters, opts, ticket.signal)
       .then(function (payload) {
-        if (!requestGate.isCurrent(ticket)) return false;
+        if (!requestGate.isCurrent(ticket)) return 'superseded';
         if (!isFeedPayload(payload)) throw new Error('malformed feed payload');
         commit(payload, committedRequestFilters);
         hideFeedStatus();
-        return true;
+        return 'committed';
       })
       .catch(function () {
-        if (requestGate.isCurrent(ticket)) showFeedStatus('error');
-        return false;
+        if (!requestGate.isCurrent(ticket)) return 'superseded';
+        showFeedStatus('error');
+        return 'error';
       })
-      .then(function (committed) {
+      .then(function (outcome) {
         if (requestGate.finish(ticket)) state.fetching = false;
         syncLoadMore();
-        return committed;
+        return outcome;
       });
   }
 
@@ -1758,10 +1759,10 @@
           focusTarget.focus();
         }
       }
-    }).then(function (committed) {
-      if (!committed) loadMoreError = true;
+    }).then(function (outcome) {
+      if (outcome === 'error') loadMoreError = true;
       syncLoadMore();
-      return committed;
+      return outcome === 'committed';
     });
   }
 

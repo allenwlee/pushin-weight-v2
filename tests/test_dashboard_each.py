@@ -502,6 +502,7 @@ class DashboardEachTests(PostgreSQLV22TestCase):
                         self.assertEqual(actual, reference)
 
     def test_prepared_each_chart_and_feed_embed_initial_chart_and_respect_guards(self):
+        import json
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -544,6 +545,26 @@ class DashboardEachTests(PostgreSQLV22TestCase):
                 self.assertEqual(res.status_code, 200)
                 self.assertContains(res, 'id="each-initial-chart"')
                 self.assertEqual(len(res.context["feed"]["rows"]), 20)
+                # Page 2 continuation from prepared each-feed cursor must return rows 21-22 (never repeat page 1).
+                next_cursor = res.context["feed"]["next_cursor"]
+                self.assertTrue(next_cursor)
+                p1_ids = {r["tweet_id"] for r in res.context["feed"]["rows"]}
+                p2 = self.client.get(
+                    "/feed/",
+                    {
+                        "brand": first_brand.nickname,
+                        "cursor": next_cursor,
+                        "limit": "20",
+                        "window": "1",
+                        "locale": "en",
+                        "filters": json.dumps({"brands": [first_brand.nickname], "window": 1, "unsanctioned": "any"}),
+                    },
+                    secure=True,
+                )
+                self.assertEqual(p2.status_code, 200)
+                p2_ids = {r["tweet_id"] for r in p2.json()["rows"]}
+                self.assertEqual(len(p2_ids), 2)
+                self.assertFalse(p1_ids & p2_ids)
 
                 # 2. Default /dashboard/each/chart/ JSON serves from Redis without calling _each_chart_payload.
                 with patch.object(views, "_each_chart_payload", side_effect=AssertionError("prepared each-chart ran live")):

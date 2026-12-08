@@ -154,7 +154,7 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
                             "build_ms": round((monotonic() - started) * 1000),
                         }
         return {
-            "status": "published" if all(o["status"] == "published" for o in outcomes.values()) else "partial",
+            "status": "published" if all(o["status"] in ("published", "skipped") for o in outcomes.values()) else "partial",
             "cutoff": cutoff.isoformat(),
             "components": outcomes,
         }
