@@ -1092,7 +1092,7 @@ def test_u5_live_cycle_runner_e2e_single_build_and_pulse_preserved(monkeypatch, 
     monkeypatch.setattr(
         cycle_mod,
         "plan_calls_for_cycle",
-        lambda _cfg: [
+        lambda _cfg, **_k: [
             PlannedCall(call_id="A", call_kind="account", brand_id="*", bucket=None, query_string="list:999000111", query_length=14),
             PlannedCall(call_id="B2", call_kind="brand_wide", brand_id="*", bucket=None, query_string="Qwen", query_length=4),
         ],
