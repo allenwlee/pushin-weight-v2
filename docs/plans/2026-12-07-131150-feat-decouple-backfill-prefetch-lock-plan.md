@@ -9,8 +9,10 @@ ollija:
   change_id: feat-decouple-backfill-prefetch-lock-2026-12-07-131150
   branch: feat/decouple-backfill-prefetch-lock
   workflow: lfg
-  delivery_target: staging
+  delivery_target: production
   delivery_selected_by_user: true
+  delivery_route: direct
+  delivery_route_selected_by_user: true
 ---
 
 # Decouple Backfill Archive Prefetch From Live Harvest Writer Lock - Plan
@@ -19,7 +21,7 @@ ollija:
 
 Production X backfills currently crawl (~0.5–0.7 routes per hour) because the 15-minute scheduled live harvester holds the shared database write lock (`harvest_writer_lock`) for 13–15 minutes per tick, and the backfiller refuses to even download pages from TwitterAPI.io while live holds that lock. When a ~50-second gap opens between live runs, 15-second polling eats part of the gap and a single `503 Service Unavailable` crashes the whole attempt, sleeps 60–90 seconds, and wastes the entire 15-minute slot.
 
-This plan separates "downloading and archiving raw search pages" from "saving posts into canonical tables" inside the existing archive prefetch path, without touching the live scheduled harvester or adding database migrations. While live holds `harvest_writer_lock`, the backfiller continuously downloads historical pages using its on-demand API key, chains cursors across pages up to strict page and byte buffer caps, isolates single-route `503` retries instead of crashing the attempt, and records lock/wait timing. The moment live releases `harvest_writer_lock`, the backfiller drains its archived pages into `Post` / `Account` / `PostBrand` one page at a time (refreshing scope state per page) and yields immediately if the next live tick arrives. Completion requires strict end-to-end PostgreSQL call-chain regression nets proving live priority, multi-page crash recovery, buffer caps, 5xx isolation, and higher overlapping throughput, followed by staging delivery verification.
+This plan separates "downloading and archiving raw search pages" from "saving posts into canonical tables" inside the existing archive prefetch path, without touching the live scheduled harvester or adding database migrations. While live holds `harvest_writer_lock`, the backfiller continuously downloads historical pages using its on-demand API key, chains cursors across pages up to strict page and byte buffer caps, isolates single-route `503` retries instead of crashing the attempt, and records lock/wait timing. The moment live releases `harvest_writer_lock`, the backfiller drains its archived pages into `Post` / `Account` / `PostBrand` one page at a time (refreshing scope state per page) and yields immediately if the next live tick arrives. Completion requires strict end-to-end PostgreSQL call-chain regression nets proving live priority, multi-page crash recovery, buffer caps, 5xx isolation, and higher overlapping throughput, followed by owner-authorized direct-to-production delivery verification (skipping occupied shared staging).
 
 ---
 
@@ -27,9 +29,9 @@ This plan separates "downloading and archiving raw search pages" from "saving po
 
 - **Objective** — Enable historical X post backfills running against the shared database to complete routes multiple times faster while scheduled 15-minute live harvesting runs uninterrupted and without losing live-cycle throughput, cursor safety, or paid-request accounting.
 - **Means** — Decouple archive prefetch HTTP capture and multi-page cursor chaining from `harvest_writer_lock`, keeping `harvest_writer_lock` strictly on per-page canonical `Post` replay, with bounded backlog caps, per-scope 5xx cooldowns, circuit-open waiting, and fast campaign polling (KTD1–KTD5).
-- **Authority** — The owner explicitly authorized autonomous LFG execution through **staging** delivery for Option 2 with strict regression nets. Scheduled production harvesting remains active and untouched (release invariant).
-- **Stop conditions** — Stop before mutating production services, production databases, or an occupied shared staging lane (`origin/staging` or an active owner preview on `pushinweight-staging-web`). Stop if any existing live-writer priority, fail-closed unknown-send, or cursor-ancestry invariant fails.
-- **Execution profile** — Standard-to-Deep code change with strict end-to-end PostgreSQL call-chain regression nets (`M18`), zero schema migrations (`M19`), and Ollija-managed staging delivery verification.
+- **Authority** — Initially authorized for staging delivery; on 2026-12-08 11:08 JST, after observing shared staging occupied by an unrelated release/preview, the owner explicitly selected direct-to-production delivery (`delivery_target: production`, `delivery_route: direct`, skipping staging) for Option 2 with strict regression nets. Scheduled production harvesting remains active and untouched (release invariant).
+- **Stop conditions** — Never pause, suspend, or interrupt live scheduled harvesting (`pushinweight-harvest` / `crn-d9gv94o4n6ts739tqaug`), never reactivate suspended legacy worker/beat services, never force-push `main`, never mutate occupied shared staging (`origin/staging` or `pushinweight-staging-web`), and do not launch or resume the Dec 5–6 production backfill job without explicit follow-up authorization. Stop if any existing live-writer priority, fail-closed unknown-send, or cursor-ancestry invariant fails.
+- **Execution profile** — Standard-to-Deep code change with strict end-to-end PostgreSQL call-chain regression nets (`M18`), zero schema migrations (`M19`), and Ollija-managed direct production delivery verification.
 
 ---
 
@@ -82,7 +84,7 @@ During the December 5–6 production X recovery (`dec05-06-20261207-bc-retry/1`)
 
 - **Touch:** `monitor/backfill_prefetch.py`, `monitor/backfill_collection.py`, `monitor/backfill_resources.py`, `scripts/backfill_campaign.py`, and regression tests under `tests/`.
 - **Preserve:** `monitor/cycle.py` scheduled cycle behavior, `monitor/management/commands/run_cycle.py`, `monitor/run_lock.py` lock semantics, `monitor/backfill_staging.py` direct-staging behavior, `core/models.py` (no schema changes or migrations), `config.yaml`, TwitterAPI on-demand vs scheduled credential separation, and all live production services/jobs.
-- **Deferred to follow-up work:** Narrowing `harvest_writer_lock` inside live `run_cycle.py` (e.g., releasing the lock during HuggingFace/metrics/post-fetch phases), diagnosing live scheduled runtime drift (10.4m → 13.7m), refreshing `--runtime-attestation` for any existing `--month-recipe` campaigns after deploy, and applying the deployed fix to the active production Dec 5–6 recovery job after staging verification and owner production authorization.
+- **Deferred to follow-up work:** Narrowing `harvest_writer_lock` inside live `run_cycle.py` (e.g., releasing the lock during HuggingFace/metrics/post-fetch phases), diagnosing live scheduled runtime drift (10.4m → 13.7m), refreshing `--runtime-attestation` for any existing `--month-recipe` campaigns after deploy, and launching/resuming the Dec 5–6 production recovery backfill job after exact-SHA production deploy verification.
 
 ### Acceptance Examples
 
@@ -316,13 +318,13 @@ Run against a small, empty branch-specific local PostgreSQL test database on `/U
 - All Implementation Units (U1–U4) are implemented cleanly with zero schema migrations and zero modifications to live scheduled harvesting (`run_cycle.py` / `CycleRunner` scheduled path).
 - Every regression pin in the Verification Contract passes on a fresh branch-specific PostgreSQL database with executed/skipped/error counts explicitly reported (skips != green).
 - Code simplification (`ce-simplify-code`) and code review (`ce-code-review`) complete with all actionable findings resolved and committed, and abandoned/experimental artifacts removed.
-- Feature branch `feat/decouple-backfill-prefetch-lock` is pushed and verified on `origin`, `ollija annotate-plan <plan-path> --check` passes, and staging delivery is either completed & verified at exact SHA or cleanly reported with verified occupancy evidence if shared staging is held by an unrelated release/preview.
+- Feature branch `feat/decouple-backfill-prefetch-lock` is pushed and verified on `origin`, `ollija annotate-plan <plan-path> --check` passes for direct production delivery, the exact candidate SHA is fast-forward pushed non-forced to `refs/heads/main` (merging PR #102), production Render services (`pushinweight-web` and `pushinweight-harvest` plus other active `main`-tracking services) are verified `live` at the exact production candidate SHA, post-deploy read-only `harvester-latest-n-health-check` passes without interrupting live harvesting, and canonical worktree cleanup follows Ollija's guarded removal rules.
 
 ---
 
 ## Delivery Exceptions
 
-None.
+- **2026-12-08 11:08 JST — Direct-to-production route selected (shared staging waived by owner):** Shared staging is occupied by unrelated active work (`origin/staging` at `fa85d9d3d26dabcf717ef499f5524f036ff5f00d` / `feat/g2-chatter-integration-20261119`, `pushinweight-staging-web` serving owner preview `7b517df5149eb45424e3ef751d1d39c11945ca26`, and `pushinweight-staging-db` at `0247_release_access_channels`, 9 migrations behind `main`). Owner explicitly selected Option 3 (`delivery_target: production`, `delivery_selected_by_user: true`, `delivery_route: direct`, `delivery_route_selected_by_user: true`, `staging_transport` omitted) to skip staging and ship directly to production. Staging deploy and staging checks are explicitly **waived** (not passed); pre-existing unrelated CI workflow failures on `origin/main` (identical 28 failures in `backfill.yml`, 2 in `official-company-discovery.yml`, 5 in `g1-staff-library.yml`, and pre-existing `g2-editorial.yml` failures unrelated to touched backfill code) are reported distinctly from our passing 247-test PostgreSQL regression suite and `ruff check`.
 
 <!-- BEGIN OLLIJA DELIVERY GUIDE -->
 ## Ollija Delivery Guide
@@ -334,8 +336,8 @@ Generated by `ollija annotate-plan`; do not edit between the markers. Delivery p
 - Change: `feat-decouple-backfill-prefetch-lock-2026-12-07-131150`
 - Active worktree: `/Users/fuchitalee/development/pushin-weight-v2/.worktrees/feat/decouple-backfill-prefetch-lock`
 - Workflow: `lfg`
-- Delivery target: `staging`
-- Route: `staged`
+- Delivery target: `production`
+- Route: `direct`
 - Owner selection recorded: `true`
 
 ### Placement
@@ -348,10 +350,13 @@ This worktree is inside the Ollija release worktree area. Reuse it for the whole
 2. Run the configured focused checks:
    - `pytest tests/ollija`
 3. The parent workflow commits only this plan's changes, pushes the feature branch, and records the candidate SHA.
-4. Fetch the remote staging lane: `git fetch origin refs/heads/staging`.
-5. Require the unchanged candidate SHA to be a fast-forward of that fetched remote ref, then push the exact candidate SHA to `refs/heads/staging` with the server-enforced fast-forward command `git push origin <candidate-sha>:refs/heads/staging`.
-6. Verify the remote staging ref resolves to the candidate SHA and the deployment for `pushinweight-staging-web` reports that same SHA.
-7. Run staging checks. Stop here if they fail.
+4. On the owner-selected direct route, fetch the remote production lane: `git fetch origin refs/heads/main`.
+5. Require the same unchanged candidate SHA to be a fast-forward of that fetched remote ref, then push the exact candidate SHA to `refs/heads/main` with the server-enforced fast-forward command `git push origin <candidate-sha>:refs/heads/main`.
+6. Verify the remote production ref resolves to the candidate SHA and the deployment for `pushinweight-web` reports that same SHA before reporting completion.
+7. After step 6 succeeds, perform worktree cleanup as the final filesystem action:
+    - From `/Users/fuchitalee/development/pushin-weight-v2`, require `/Users/fuchitalee/development/pushin-weight-v2/.worktrees/feat/decouple-backfill-prefetch-lock` to remain registered, clean, unlocked, and at the verified candidate SHA. If any guard fails, retain it and report the reason.
+    - Run `git -C /Users/fuchitalee/development/pushin-weight-v2 worktree remove /Users/fuchitalee/development/pushin-weight-v2/.worktrees/feat/decouple-backfill-prefetch-lock` without `--force`.
+    - Preserve the local and remote feature branches. Continue final reporting from the authoritative repository root.
 
 Occupied staging: if a staged route finds `staging` in use by an unrelated release while production is authorized, follow the occupied-staging default in `AGENTS.md`.
 <!-- END OLLIJA DELIVERY GUIDE -->
