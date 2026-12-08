@@ -42,6 +42,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
@@ -409,6 +410,31 @@ def extract_hashtag_mentions(
 # --- Extractor 3: body keywords (R5) ------------------------------------
 
 
+_REGEX_META_CHARS = frozenset("()[]{}.*+?\\^$|")
+_EA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_LITERAL_ALLOWED_CHARS = (
+    r"\u2460-\u24ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\U00020000-\U0002fa1f"
+)
+_LITERAL_LEFT_BOUNDARY = rf"(?-i:(?<![^\W{_LITERAL_ALLOWED_CHARS}]))"
+_LITERAL_RIGHT_BOUNDARY = rf"(?-i:(?![^\W{_LITERAL_ALLOWED_CHARS}]))"
+
+
+def _build_token_lookup(
+    token_to_brand: dict[str, str],
+) -> tuple[dict[str, str], tuple[tuple[re.Pattern[str], str], ...]]:
+    casefold_to_brand: dict[str, str] = {}
+    compiled_regex_keys: list[tuple[re.Pattern[str], str]] = []
+    for tok, brand_id in token_to_brand.items():
+        casefold_to_brand.setdefault(tok.casefold(), brand_id)
+        if any(ch in _REGEX_META_CHARS for ch in tok):
+            try:
+                compiled_regex_keys.append((re.compile(tok, re.IGNORECASE), brand_id))
+            except re.error:
+                continue
+    return casefold_to_brand, tuple(compiled_regex_keys)
+
+
 @dataclass(frozen=True)
 class ContextualKeywordIndex:
     base: tuple[re.Pattern[str] | None, dict[str, str]]
@@ -418,15 +444,64 @@ class ContextualKeywordIndex:
     url_roots: dict[str, tuple[str, ...]] = field(default_factory=dict)
     url_terms: dict[str, tuple[str, ...]] = field(default_factory=dict)
     exclusions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    _casefold_to_brand: dict[str, str] = field(init=False, compare=False, repr=False)
+    _compiled_regex_keys: tuple[tuple[re.Pattern[str], str], ...] = field(
+        init=False, compare=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        _, token_to_brand = self.base
+        casefold_to_brand, compiled_regex_keys = _build_token_lookup(token_to_brand)
+        object.__setattr__(self, "_casefold_to_brand", casefold_to_brand)
+        object.__setattr__(self, "_compiled_regex_keys", compiled_regex_keys)
+
+
+def _is_east_asian_literal(term: str) -> bool:
+    return bool(_EA_CHAR_RE.search(term))
+
+
+@lru_cache(maxsize=256)
+def _cached_brand_context_rules(brand: Any) -> tuple[Any, ...]:
+    from .specs_from_policy import effective_alias_context
+
+    return (*effective_alias_context(brand), *brand.attribution_context)
 
 
 def _literal_term_pattern(term: str) -> str:
     # Permit adjoining East Asian text, while retaining Unicode word guards
     # for Latin/Greek/etc. names (MiMoé must not become a MiMo match).
+    # (?-i:...) skips case-folding the negated Unicode charset (0 code-point diffs
+    # across all 1,114,112 Python 3.12 code points) while keeping term IGNORECASE.
     escaped = re.escape(term)
-    east_asian = _is_cjk(term) or any("\u3040" <= ch <= "\u30ff" for ch in term)
-    allowed = r"\u2460-\u24ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\U00020000-\U0002fa1f"
-    return escaped if east_asian else rf"(?<![^\W{allowed}]){escaped}(?![^\W{allowed}])"
+    if _is_east_asian_literal(term):
+        return escaped
+    return f"{_LITERAL_LEFT_BOUNDARY}{escaped}{_LITERAL_RIGHT_BOUNDARY}"
+
+
+@lru_cache(maxsize=512)
+def _compile_literal_alternation(terms: tuple[str, ...]) -> re.Pattern[str] | None:
+    ea_parts: list[str] = []
+    non_ea_parts: list[str] = []
+    for term in terms:
+        if not term:
+            continue
+        if _is_east_asian_literal(term):
+            ea_parts.append(re.escape(term))
+        else:
+            non_ea_parts.append(re.escape(term))
+    parts: list[str] = []
+    if ea_parts:
+        parts.extend(ea_parts)
+    if non_ea_parts:
+        parts.append(
+            f"{_LITERAL_LEFT_BOUNDARY}(?:{'|'.join(non_ea_parts)}){_LITERAL_RIGHT_BOUNDARY}"
+        )
+    if not parts:
+        return None
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_F1_EXCLUSION_RE = re.compile(_literal_term_pattern("f1"), re.IGNORECASE)
 
 
 def matches_brand_exclusion(text: str, terms: tuple[str, ...] | list[str]) -> bool:
@@ -438,7 +513,7 @@ def matches_brand_exclusion(text: str, terms: tuple[str, ...] | list[str]) -> bo
     """
     haystack = text.lower()
     return any(
-        bool(re.search(_literal_term_pattern(term), text, re.IGNORECASE))
+        bool(_F1_EXCLUSION_RE.search(text))
         if term.lower() == "f1" else term.lower() in haystack
         for term in terms if term
     )
@@ -477,7 +552,6 @@ def compile_keyword_index(
         keys. Returns (None, {}) when brand_keywords is empty.
     """
     from .harvest_policy import normalize_policy_token
-    from .specs_from_policy import effective_alias_context
 
     contexts = {}
     enabled = {brand for brand, _, _ in brand_keywords}
@@ -494,29 +568,52 @@ def compile_keyword_index(
         frozenset(b.nickname for b in policy.brands.values() if b.match_link_urls and b.nickname in enabled)
         if policy is not None else frozenset()
     )
+    policy_has_contexts = False
     if policy is not None:
         for brand in policy.brands.values():
-            for rule in (*effective_alias_context(brand), *brand.attribution_context):
-                contexts[(brand.nickname, normalize_policy_token(rule.alias))] = re.compile(
-                    "|".join(_literal_term_pattern(term) for term in rule.any_of), re.IGNORECASE,
-                )
-    if contexts:
+            rules = _cached_brand_context_rules(brand)
+            if rules:
+                policy_has_contexts = True
+            if brand.nickname not in enabled:
+                continue
+            for rule in rules:
+                compiled_rule = _compile_literal_alternation(tuple(rule.any_of))
+                if compiled_rule is not None:
+                    contexts[(brand.nickname, normalize_policy_token(rule.alias))] = compiled_rule
+    if policy_has_contexts:
         # Longer literal evidence (腾讯混元, Muse Voice, Meta Llama) must win
         # before its ambiguous substring. Leave legacy callers unchanged.
         brand_keywords = sorted(brand_keywords, key=lambda row: -len(row[1]) if not row[2] else 0)
+    ignored_by_brand: dict[str, frozenset[str]] = {}
+    if policy is not None:
+        for brand_id in enabled:
+            brand_policy = policy.brands.get(brand_id)
+            if brand_policy and brand_policy.ignored_attribution_tokens:
+                ignored_by_brand[brand_id] = frozenset(
+                    normalize_policy_token(token) for token in brand_policy.ignored_attribution_tokens
+                )
     parts: list[str] = []
+    ea_literal_parts: list[str] = []
+    non_ea_literal_parts: list[str] = []
+    regex_parts: list[str] = []
     token_to_brand: dict[str, str] = {}
+
+    def _flush_non_ea_run() -> None:
+        if non_ea_literal_parts:
+            parts.append(
+                f"{_LITERAL_LEFT_BOUNDARY}(?:{'|'.join(non_ea_literal_parts)}){_LITERAL_RIGHT_BOUNDARY}"
+            )
+            non_ea_literal_parts.clear()
+
     for brand_id, pattern, is_regex in brand_keywords:
         if not pattern:
             continue
-        brand_policy = policy.brands.get(brand_id) if policy is not None else None
-        if not is_regex and brand_policy and normalize_policy_token(pattern) in {
-            normalize_policy_token(token) for token in brand_policy.ignored_attribution_tokens
-        }:
+        ignored = ignored_by_brand.get(brand_id)
+        if not is_regex and ignored and normalize_policy_token(pattern) in ignored:
             continue
         if is_regex:
             try:
-                re.compile(f"({pattern})", re.IGNORECASE)
+                re.compile(f"(?:{pattern})", re.IGNORECASE)
             except re.error as e:
                 logger.warning(
                     "compile_keyword_index: skipping invalid regex "
@@ -524,7 +621,11 @@ def compile_keyword_index(
                     pattern, brand_id, e,
                 )
                 continue
-            parts.append(f"({pattern})")
+            if policy_has_contexts:
+                regex_parts.append(f"(?:{pattern})")
+            else:
+                _flush_non_ea_run()
+                parts.append(f"(?:{pattern})")
             # Key by the raw pattern (NOT the matched substring). The
             # matched text varies per post, so extract_body_keywords
             # falls through to per-pattern re-test to identify the
@@ -533,9 +634,24 @@ def compile_keyword_index(
                 token_to_brand[pattern] = brand_id
         else:
             esc = re.escape(pattern)
-            parts.append("(" + _literal_term_pattern(pattern) + ")")
+            if _is_east_asian_literal(pattern):
+                if policy_has_contexts:
+                    ea_literal_parts.append(esc)
+                else:
+                    _flush_non_ea_run()
+                    parts.append(esc)
+            else:
+                non_ea_literal_parts.append(esc)
             if esc not in token_to_brand:
                 token_to_brand[esc] = brand_id
+    if policy_has_contexts:
+        if ea_literal_parts:
+            parts.extend(ea_literal_parts)
+        _flush_non_ea_run()
+        if regex_parts:
+            parts.extend(regex_parts)
+    else:
+        _flush_non_ea_run()
     if not parts:
         return None, {}
     compiled = re.compile("|".join(parts), re.IGNORECASE)
@@ -585,36 +701,31 @@ def _keyword_matches(text, compiled_keyword_index):
     """Resolve and gate evidence once for detection and persisted mentions."""
     contexts = {}
     exclusions = {}
+    casefold_to_brand: dict[str, str] | None = None
+    compiled_regex_keys: tuple[tuple[re.Pattern[str], str], ...] | None = None
     if isinstance(compiled_keyword_index, ContextualKeywordIndex):
         contexts = compiled_keyword_index.contexts
         exclusions = compiled_keyword_index.exclusions
+        casefold_to_brand = compiled_keyword_index._casefold_to_brand
+        compiled_regex_keys = compiled_keyword_index._compiled_regex_keys
         compiled_keyword_index = compiled_keyword_index.base
     pattern, token_to_brand = compiled_keyword_index
     if pattern is None or not token_to_brand or not text:
         return
-    regex_keys = [k for k in token_to_brand if any(
-        c in k for c in "()[]{}.*+?\\^$|"
-    )]
+    if casefold_to_brand is None or compiled_regex_keys is None:
+        casefold_to_brand, compiled_regex_keys = _build_token_lookup(token_to_brand)
     for m in pattern.finditer(text):
         raw_token = m.group(0)
-        brand_id: str | None = None
-        # 1. Literal lookup.
+        # 1. Exact literal lookup, then insertion-ordered casefold lookup.
         brand_id = token_to_brand.get(raw_token)
         if brand_id is None:
-            cf = raw_token.casefold()
-            for tok, b in token_to_brand.items():
-                if tok.casefold() == cf:
-                    brand_id = b
+            brand_id = casefold_to_brand.get(raw_token.casefold())
+        # 2. Precompiled regex-pattern re-test in insertion order.
+        if brand_id is None and compiled_regex_keys:
+            for compiled_pat, pat_brand in compiled_regex_keys:
+                if compiled_pat.fullmatch(raw_token):
+                    brand_id = pat_brand
                     break
-        # 2. Regex-pattern re-test.
-        if brand_id is None and regex_keys:
-            for pat_str in regex_keys:
-                try:
-                    if re.fullmatch(pat_str, raw_token, re.IGNORECASE):
-                        brand_id = token_to_brand[pat_str]
-                        break
-                except re.error:
-                    continue
         if brand_id is None or brand_id == UNATTRIBUTED_BRAND_ID:
             continue
         if matches_brand_exclusion(text, exclusions.get(brand_id, ())):
@@ -700,8 +811,12 @@ def extract_url_keywords(
         for brand in compiled_keyword_index.url_brands:
             roots = compiled_keyword_index.url_roots.get(brand, ())
             rooted = any(destination == root.casefold() or destination.startswith(root.casefold() + '/') for root in roots)
-            identified = any(re.search(_literal_term_pattern(term), path, re.IGNORECASE)
-                             for term in compiled_keyword_index.url_terms.get(brand, ()))
+            identified = False
+            if not rooted:
+                url_pattern = _compile_literal_alternation(
+                    tuple(compiled_keyword_index.url_terms.get(brand, ()))
+                )
+                identified = bool(url_pattern is not None and url_pattern.search(path))
             if rooted or identified:
                 mentions.append(MentionRow(post_id, brand, "url_keyword", url, mentioned_at))
     return mentions

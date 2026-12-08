@@ -713,11 +713,51 @@ def _rare_scope_memberships(rows, job_id):
     return owners
 
 
-def _drain_historical_rare(claim, job, cfg, budget):
+class _JobReplayCache:
+    """Lazy per-job cache of read-only planning and attribution artifacts.
+
+    Hydrated strictly outside ``harvest_writer_lock`` on the first yielded
+    replay page or rare-handoff drain, never on ``waiting_for_live_writer``,
+    ``read_only``, or ``completed`` exits.
+    """
+
+    def __init__(self, *, cfg, brands: list[str], current_policy: bool):
+        self._cfg = cfg
+        self._brands = list(brands)
+        self._current_policy = current_policy
+        self.hydrated = False
+        self.planned_calls = None
+        self.brand_index = None
+        self.brand_search_terms = None
+        self.profile_brand_references = None
+
+    def ensure(self):
+        if self.hydrated:
+            return self
+        from core.profile_snapshots import build_brand_reference_index
+        from monitor.cycle import (
+            _build_brand_index,
+            _load_brand_search_terms,
+            _resolve_enabled_models,
+            plan_calls_for_cycle,
+        )
+
+        enabled_models = _resolve_enabled_models(self._cfg, self._brands or None)
+        if self._current_policy:
+            with _brand_scope(self._brands):
+                self.planned_calls = tuple(plan_calls_for_cycle(self._cfg))
+        self.brand_index = _build_brand_index(enabled_models)
+        self.brand_search_terms = _load_brand_search_terms()
+        self.profile_brand_references = build_brand_reference_index()
+        self.hydrated = True
+        return self
+
+
+def _drain_historical_rare(claim, job, cfg, budget, *, replay_cache=None):
     """Process only this job's saved inbox; never reserve a scheduled slot."""
     from core.models import RareTypeSearchHit
     from core.provider_batches import record_post_membership
-    from monitor.cycle import CycleRunner, _build_brand_index, _load_brand_search_terms
+    from monitor.cycle import CycleRunner
     from x_monitor.jev_decisions import build_jev_decision_gate
 
     rows = list(CollectionScopeRun.objects.filter(run_id=claim.run_id, scope_kind="x_query"))
@@ -752,8 +792,20 @@ def _drain_historical_rare(claim, job, cfg, budget):
         with fenced_run(claim):
             pass
         gate.process_hit(hit_id, owner=f"backfill:{claim.run_id}")
+    if replay_cache is None:
+        replay_cache = _JobReplayCache(
+            cfg=cfg,
+            brands=list(job.scope.get("brands") or []),
+            current_policy=job.scope.get("adapter") == POLICY_ADAPTER_VERSION,
+        )
+    replay_cache.ensure()
     context = BackfillContext(budget=budget, enrichment_limit=0)
-    runner = CycleRunner(cfg=cfg, cycle_kind="backfill", _backfill_context=context)
+    runner = CycleRunner(
+        cfg=cfg,
+        cycle_kind="backfill",
+        _backfill_context=context,
+        _profile_brand_references=replay_cache.profile_brand_references,
+    )
     with harvest_writer_lock(execution_mode="backfill", entrypoint="management.backfill.rare") as lease:
         if not lease.acquired:
             # Preserve the reason for incomplete ingestion so the campaign can
@@ -764,9 +816,11 @@ def _drain_historical_rare(claim, job, cfg, budget):
             # inbox to progress; this never visits the global pending queue.
             while True:
                 result = runner._ingest_kept_rare_type_hits(
-                    run_id=str(claim.run_id), hit_ids=hit_ids, hit_call_ids=hit_call_ids,
-                    index=_build_brand_index(job.scope["brands"]),
-                    search_terms=_load_brand_search_terms(),
+                    run_id=str(claim.run_id),
+                    hit_ids=hit_ids,
+                    hit_call_ids=hit_call_ids,
+                    index=replay_cache.brand_index,
+                    search_terms=replay_cache.brand_search_terms,
                 )
                 if result["selected"] == 0 or result["failed"]:
                     break
@@ -1019,7 +1073,13 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
         else:
             pages = serial_scopes()
         archive_prefetch = prefetch is not None and not direct_staging
+        replay_cache = _JobReplayCache(
+            cfg=cfg,
+            brands=list(scope["brands"]),
+            current_policy=current_policy,
+        )
         for scoped, capture in pages:
+            replay_cache.ensure()
             owner = x_scope_ownership(scoped)
             seen_cursors = scoped.recorded_cursors
             yield_after_page = False
@@ -1053,10 +1113,19 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
                         )
                         apply_started = time.monotonic()
                         try:
-                            stats = CycleRunner(cfg=cfg, cycle_kind="backfill", dry_run=False,
-                                                _backfill_call_ids=[owner["call_id"]], _backfill_context=context,
-                                                _relevancy_llm_call=budget.relevance(cfg) if current_policy and not force_twexapi else None,
-                                                _max_llm_calls=0 if force_twexapi else budget.remaining_llm_calls).run()
+                            stats = CycleRunner(
+                                cfg=cfg,
+                                cycle_kind="backfill",
+                                dry_run=False,
+                                _backfill_call_ids=[owner["call_id"]],
+                                _backfill_context=context,
+                                _relevancy_llm_call=budget.relevance(cfg) if current_policy and not force_twexapi else None,
+                                _max_llm_calls=0 if force_twexapi else budget.remaining_llm_calls,
+                                _planned_calls=replay_cache.planned_calls,
+                                _brand_index=replay_cache.brand_index,
+                                _brand_search_terms=replay_cache.brand_search_terms,
+                                _profile_brand_references=replay_cache.profile_brand_references,
+                            ).run()
                         except (StaleClaim, BackfillBudgetExhausted):
                             raise
                         except Exception as exc:  # noqa: BLE001 - retain this scope and continue independent queries
@@ -1101,7 +1170,9 @@ def execute_job(job_id, *, read_only=False, retry_blocked=False, collection_opti
         if current_policy and not CollectionScopeRun.objects.filter(
             run_id=claim.run_id, scope_kind="x_query", enumeration_complete=False,
         ).exists():
-            deferred_state = _drain_historical_rare(claim, job, cfg, budget)
+            deferred_state = _drain_historical_rare(
+                claim, job, cfg, budget, replay_cache=replay_cache
+            )
     except StaleClaim:
         # The owner paused or replaced this worker. It cannot publish a finish.
         raise

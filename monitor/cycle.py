@@ -1105,6 +1105,8 @@ def _requeue_recent_incomplete_translations(
     post_ids: set[str] | None = None,
 ) -> int:
     """Reopen recent false successes without resurrecting historical debt."""
+    if post_ids is not None and not post_ids:
+        return 0
     now = now or django_timezone.now()
     age_cutoff = now - timedelta(hours=cfg.max_age_hours)
     candidates = PostEnrichmentState.objects.filter(
@@ -2630,6 +2632,10 @@ class CycleRunner:
         _monotonic=None,
         _collection_window_end: datetime | None = None,
         _cycle_started_monotonic: float | None = None,
+        _planned_calls: list[PlannedCall] | tuple[PlannedCall, ...] | None = None,
+        _brand_index: Any | None = None,
+        _brand_search_terms: dict[str, str] | None = None,
+        _profile_brand_references: Any | None = None,
     ) -> None:
         # Single config source-of-truth (plan 2026-08-01-001). When None,
         # load from config.yaml at the repo root. Tests pass a pre-built
@@ -2666,6 +2672,12 @@ class CycleRunner:
         self._monotonic = _monotonic or time.monotonic
         self._collection_window_end = _collection_window_end
         self._cycle_started_monotonic = _cycle_started_monotonic
+        self._cached_planned_calls: tuple[PlannedCall, ...] | None = (
+            tuple(_planned_calls) if _planned_calls is not None else None
+        )
+        self._cached_brand_index = _brand_index
+        self._cached_brand_search_terms = _brand_search_terms
+        self._profile_brand_references = _profile_brand_references
         self._llm_call_count: int = 0
         # KTD6 first-page fairness: ordinary calls after the current one that
         # have not been sent this cycle. Zero outside the live call loop.
@@ -2919,12 +2931,16 @@ class CycleRunner:
                 return [PlannedCall(call_id=selected[0],
                     call_kind="account" if selected[0] == "A" else "brand_wide",
                     brand_id="*", bucket=None, query_string=query, query_length=len(query))]
-        try:
-            calls = plan_calls_for_cycle(self.cfg)
-        except (TypeError, ValueError) as exc:
-            logger.warning("CycleRunner._plan_calls: plan_calls failed: %s", exc)
-            self._errors.append(f"plan: {exc}")
-            return []
+        cached_planned_calls = getattr(self, "_cached_planned_calls", None)
+        if cached_planned_calls is not None:
+            calls = list(cached_planned_calls)
+        else:
+            try:
+                calls = plan_calls_for_cycle(self.cfg)
+            except (TypeError, ValueError) as exc:
+                logger.warning("CycleRunner._plan_calls: plan_calls failed: %s", exc)
+                self._errors.append(f"plan: {exc}")
+                return []
 
         if self._backfill_context is not None and self._backfill_context.query_override:
             selected = self._backfill_call_ids or []
@@ -4050,7 +4066,10 @@ class CycleRunner:
         n_updated = 0
         n_attributed = 0
         n_failed = 0
-        profile_brand_references = build_brand_reference_index()
+        profile_brand_references = getattr(self, "_profile_brand_references", None)
+        if profile_brand_references is None:
+            profile_brand_references = build_brand_reference_index()
+            self._profile_brand_references = profile_brand_references
         profile_account_contexts = build_account_affiliation_contexts(
             str(it.get("author_id") or it.get("authorId") or "") for it in items
         )
@@ -4266,7 +4285,19 @@ class CycleRunner:
                 recovery = {"status": "error"}
             recovery.update(measurements, elapsed_ms=round((time.monotonic() - started) * 1000, 3), provider_calls=0)
             result["provider_admission_recovery"] = recovery
-        if kwargs.get("repair_manifest") is None and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
+        post_ids = kwargs.get("post_ids")
+        collection_only_backfill = (
+            self._backfill_context is not None
+            and self._backfill_context.enrichment_limit == 0
+            and not self._backfill_context.enrichment_cohort_ids
+            and post_ids is not None
+            and not post_ids
+        )
+        if (
+            not collection_only_backfill
+            and kwargs.get("repair_manifest") is None
+            and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED
+        ):
             from monitor.pulse_processing import process_saved_findings
 
             source_ids = set()
@@ -4363,6 +4394,8 @@ class CycleRunner:
             if post_ids is not None
             else None
         )
+        if selected_post_ids is not None and not selected_post_ids:
+            return counters
         claim_safe_envelope = enrichment_cfg.claim_safe_envelope_seconds
         model_allowance_empty = (
             self._backfill_context is not None
@@ -5959,7 +5992,12 @@ class CycleRunner:
                 "errors": list(self._errors),
             }
         api = XClient.from_env(TwitterApiCredentialPurpose.ON_DEMAND)
-        search_terms = _load_brand_search_terms()
+        cached_search_terms = getattr(self, "_cached_brand_search_terms", None)
+        search_terms = (
+            cached_search_terms
+            if cached_search_terms is not None
+            else _load_brand_search_terms()
+        )
         kept_all: list[dict[str, Any]] = []
         replay_started_monotonic = self._monotonic()
         deadline = self.cfg.harvest.start_deadline()
@@ -6146,13 +6184,17 @@ class CycleRunner:
                 b.strip() for b in brand_filter_str.split(",") if b.strip()
             ]
         enabled_models = _resolve_enabled_models(self.cfg, brand_filter)
-        try:
-            index = _build_brand_index(enabled_models)
-        except Exception as exc:
-            logger.exception("CycleRunner.run: attribution preflight failed")
-            summary["status"] = "aborted"
-            summary["degraded"]["attribution_preflight"] = str(exc)
-            return self._finish_summary(summary, started_monotonic=t0)
+        cached_index = getattr(self, "_cached_brand_index", None)
+        if cached_index is not None:
+            index = cached_index
+        else:
+            try:
+                index = _build_brand_index(enabled_models)
+            except Exception as exc:
+                logger.exception("CycleRunner.run: attribution preflight failed")
+                summary["status"] = "aborted"
+                summary["degraded"]["attribution_preflight"] = str(exc)
+                return self._finish_summary(summary, started_monotonic=t0)
 
         # Build TwitterAPI client from environment only after attribution
         # policy and database coverage have passed preflight.
@@ -6206,7 +6248,12 @@ class CycleRunner:
             api.before_request = context.budget.claim_api_request
             api.after_response = context.budget.record_api_response
 
-        search_terms = _load_brand_search_terms()
+        cached_search_terms = getattr(self, "_cached_brand_search_terms", None)
+        search_terms = (
+            cached_search_terms
+            if cached_search_terms is not None
+            else _load_brand_search_terms()
+        )
         list_id = _resolve_x_monitor_list_id(self.cfg)
 
         kept_all: list[dict[str, Any]] = []

@@ -13,10 +13,11 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from functools import lru_cache
+from typing import Any, overload
 from urllib.parse import unquote, urlparse
 
 from django.db import transaction
@@ -55,6 +56,18 @@ _MOVEMENT_CUE = re.compile(
     r"(?:@\w+|\b(?:at|joined|left|former|now at|with)\b|加入|离开|入社|退社)",
     re.IGNORECASE,
 )
+_WORD_ONLY_RE = re.compile(r"^\w+$")
+_ASCII_LOWER_WORD_RE = re.compile(r"^[a-z0-9_]+$")
+_WORD_TOKEN_RE = re.compile(r"\w+")
+_WORD_CHAR_RE = re.compile(r"\w")
+_AT_WORD_HANDLE_RE = re.compile(r"(?<![\w])@(\w+)(?![\w])")
+# All four non-ASCII Python 3.12 code points that match ASCII [a-z] under re.IGNORECASE.
+_RE_IGNORECASE_ASCII_FOLD = str.maketrans({
+    "\u0130": "i",
+    "\u0131": "i",
+    "\u017f": "s",
+    "\u212a": "k",
+})
 
 _PROFILE_SOURCE_MAP: tuple[tuple[str, str], ...] = (
     ("handle", "author_handle"),
@@ -558,14 +571,10 @@ def record_profile_movement_candidate(
     previous = str(prior.description or "").strip()
     if not previous or previous == current:
         return None
-    def mentioned_brands(text: str) -> set[str]:
-        return {
-            reference.brand_id
-            for reference in references
-            if _reference_mentions(text, reference)
-        }
-
-    brand_change = mentioned_brands(previous) != mentioned_brands(current)
+    reference_index = _ensure_brand_reference_index(references)
+    brand_change = _movement_mentioned_brands(previous, reference_index) != _movement_mentioned_brands(
+        current, reference_index
+    )
     if not brand_change and not (
         _MOVEMENT_CUE.search(previous) or _MOVEMENT_CUE.search(current)
     ):
@@ -590,7 +599,271 @@ def record_profile_movement_candidate(
     return candidate
 
 
-def build_brand_reference_index() -> tuple[BrandReference, ...]:
+def _ascii_alias_matches(text_folded: str, alias_folded: str) -> bool:
+    """Exact equivalent of re.search(rf'(?<![\\w]){re.escape(alias_folded)}(?![\\w])', text_folded)."""
+
+    text_len = len(text_folded)
+    alias_len = len(alias_folded)
+    start = 0
+    while True:
+        pos = text_folded.find(alias_folded, start)
+        if pos < 0:
+            return False
+        left_ok = pos == 0 or _WORD_CHAR_RE.match(text_folded[pos - 1]) is None
+        right_pos = pos + alias_len
+        right_ok = right_pos == text_len or _WORD_CHAR_RE.match(text_folded[right_pos]) is None
+        if left_ok and right_ok:
+            return True
+        start = pos + 1
+
+
+class BrandReferenceIndex(Sequence[BrandReference]):
+    """Immutable, picklable inverted index over ``BrandReference`` records."""
+
+    __slots__ = (
+        "always_check_movement",
+        "badge_handles",
+        "by_brand_id",
+        "movement_extra_word_tokens",
+        "movement_non_ascii_chars",
+        "multi_word_ascii_aliases",
+        "non_ascii_aliases_by_char",
+        "other_handles",
+        "references",
+        "single_word_ascii_aliases",
+        "symbol_ascii_aliases",
+        "word_handles",
+    )
+
+    def __init__(
+        self,
+        references: tuple[BrandReference, ...],
+        by_brand_id: dict[str, BrandReference],
+        badge_handles: dict[str, tuple[tuple[int, int, str], ...]],
+        word_handles: dict[str, tuple[tuple[int, int, str], ...]],
+        other_handles: tuple[tuple[re.Pattern[str], int, int, str], ...],
+        single_word_ascii_aliases: dict[str, tuple[int, ...]],
+        multi_word_ascii_aliases: dict[str, tuple[tuple[str, int], ...]],
+        symbol_ascii_aliases: tuple[tuple[str, int], ...],
+        non_ascii_aliases_by_char: dict[str, tuple[tuple[str, int], ...]],
+        movement_extra_word_tokens: dict[str, tuple[int, ...]],
+        movement_non_ascii_chars: dict[str, tuple[int, ...]],
+        always_check_movement: tuple[int, ...],
+    ) -> None:
+        self.references = references
+        self.by_brand_id = by_brand_id
+        self.badge_handles = badge_handles
+        self.word_handles = word_handles
+        self.other_handles = other_handles
+        self.single_word_ascii_aliases = single_word_ascii_aliases
+        self.multi_word_ascii_aliases = multi_word_ascii_aliases
+        self.symbol_ascii_aliases = symbol_ascii_aliases
+        self.non_ascii_aliases_by_char = non_ascii_aliases_by_char
+        self.movement_extra_word_tokens = movement_extra_word_tokens
+        self.movement_non_ascii_chars = movement_non_ascii_chars
+        self.always_check_movement = always_check_movement
+
+    @classmethod
+    def from_references(cls, references: Iterable[BrandReference]) -> BrandReferenceIndex:
+        refs = tuple(references)
+        by_brand_id: dict[str, BrandReference] = {}
+        badge_map: dict[str, tuple[tuple[int, int, str], ...]] = {}
+        word_handle_map: dict[str, tuple[tuple[int, int, str], ...]] = {}
+        other_handles: list[tuple[re.Pattern[str], int, int, str]] = []
+        single_word_ascii: dict[str, tuple[int, ...]] = {}
+        pending_multi_ascii: list[tuple[str, int, list[str]]] = []
+        symbol_ascii: list[tuple[str, int]] = []
+        non_ascii_map: dict[str, tuple[tuple[str, int], ...]] = {}
+        token_freq: dict[str, int] = {}
+
+        movement_extra_map: dict[str, set[int]] = {}
+        movement_non_ascii_map: dict[str, tuple[int, ...]] = {}
+        always_check_movement: set[int] = set()
+
+        nfkc = unicodedata.normalize
+        ascii_word_only = _ASCII_LOWER_WORD_RE.match
+        word_only = _WORD_ONLY_RE.match
+        word_findall = _WORD_TOKEN_RE.findall
+        re_compile = re.compile
+        re_escape = re.escape
+        ascii_fold = _RE_IGNORECASE_ASCII_FOLD
+
+        for ref_idx, reference in enumerate(refs):
+            by_brand_id[reference.brand_id] = reference
+
+            handles = reference.handles
+            seen_handles: set[str] | None = set() if len(handles) > 1 else None
+            for handle_idx, handle in enumerate(handles):
+                if handle and (seen_handles is None or handle not in seen_handles):
+                    if seen_handles is not None:
+                        seen_handles.add(handle)
+                    entry = (ref_idx, handle_idx, handle)
+                    bucket = badge_map.get(handle)
+                    badge_map[handle] = (entry,) if bucket is None else (*bucket, entry)
+                    if ascii_word_only(handle) is not None:
+                        wbucket = word_handle_map.get(handle)
+                        word_handle_map[handle] = (entry,) if wbucket is None else (*wbucket, entry)
+                        continue
+
+                if handle and word_only(handle) is not None and handle == handle.casefold():
+                    entry = (ref_idx, handle_idx, handle)
+                    wbucket = word_handle_map.get(handle)
+                    if wbucket is None:
+                        word_handle_map[handle] = (entry,)
+                    elif not any(existing[0] == ref_idx for existing in wbucket):
+                        word_handle_map[handle] = (*wbucket, entry)
+                else:
+                    other_handles.append(
+                        (
+                            re_compile(rf"(?<![\w])@{re_escape(handle)}(?![\w])"),
+                            ref_idx,
+                            handle_idx,
+                            handle,
+                        )
+                    )
+
+                norm_handle = (
+                    handle.lower().removeprefix("@")
+                    if handle.isascii()
+                    else nfkc("NFKC", handle).casefold().removeprefix("@")
+                )
+                if norm_handle:
+                    if not norm_handle.isascii():
+                        always_check_movement.add(ref_idx)
+                    else:
+                        h_tokens = word_findall(norm_handle)
+                        if not h_tokens:
+                            always_check_movement.add(ref_idx)
+                        else:
+                            # Anchor non-standard ASCII handle (uppercase, @-prefixed, hyphenated) on longest token
+                            anchor = max(h_tokens, key=len)
+                            movement_extra_map.setdefault(anchor, set()).add(ref_idx)
+
+            aliases = reference.aliases
+            seen_aliases: set[str] | None = set() if len(aliases) > 1 else None
+            for alias in aliases:
+                if not alias:
+                    continue
+                if alias.isascii():
+                    alias_folded = alias.lower()
+                    is_ascii_folded = True
+                else:
+                    alias_folded = nfkc("NFKC", alias).casefold()
+                    if not alias_folded:
+                        continue
+                    is_ascii_folded = alias_folded.isascii()
+                if seen_aliases is not None:
+                    if alias_folded in seen_aliases:
+                        continue
+                    seen_aliases.add(alias_folded)
+
+                if is_ascii_folded:
+                    if ascii_word_only(alias_folded) is not None:
+                        sbucket = single_word_ascii.get(alias_folded)
+                        single_word_ascii[alias_folded] = (
+                            (ref_idx,) if sbucket is None else (*sbucket, ref_idx)
+                        )
+                        token_freq[alias_folded] = token_freq.get(alias_folded, 0) + 1
+                    else:
+                        tokens = word_findall(alias_folded)
+                        if tokens:
+                            for tok in tokens:
+                                token_freq[tok] = token_freq.get(tok, 0) + 1
+                            pending_multi_ascii.append((alias_folded, ref_idx, tokens))
+                        else:
+                            symbol_ascii.append((alias_folded, ref_idx))
+                            always_check_movement.add(ref_idx)
+                else:
+                    first_non_ascii = ""
+                    safe_non_ascii = ""
+                    for ch in alias_folded:
+                        if ch >= "\x80":
+                            if not first_non_ascii:
+                                first_non_ascii = ch
+                            if ch != "\u0131":
+                                safe_non_ascii = ch
+                                break
+                    nentry = (alias_folded, ref_idx)
+                    nbucket = non_ascii_map.get(first_non_ascii)
+                    non_ascii_map[first_non_ascii] = (
+                        (nentry,) if nbucket is None else (*nbucket, nentry)
+                    )
+                    if safe_non_ascii:
+                        mov_ch = safe_non_ascii.translate(ascii_fold)
+                        if len(mov_ch) == 1 and mov_ch >= "\x80":
+                            mbucket = movement_non_ascii_map.get(mov_ch)
+                            if mbucket is None:
+                                movement_non_ascii_map[mov_ch] = (ref_idx,)
+                            elif mbucket[-1] != ref_idx:
+                                movement_non_ascii_map[mov_ch] = (*mbucket, ref_idx)
+                        else:
+                            always_check_movement.add(ref_idx)
+                    else:
+                        always_check_movement.add(ref_idx)
+
+        multi_word_ascii: dict[str, tuple[tuple[str, int], ...]] = {}
+        for alias_folded, ref_idx, tokens in pending_multi_ascii:
+            best_tok = tokens[0]
+            best_key = (token_freq.get(best_tok, 0), -len(best_tok), best_tok)
+            for tok in tokens[1:]:
+                cand_key = (token_freq.get(tok, 0), -len(tok), tok)
+                if cand_key < best_key:
+                    best_tok = tok
+                    best_key = cand_key
+            mentry = (alias_folded, ref_idx)
+            mbucket = multi_word_ascii.get(best_tok)
+            multi_word_ascii[best_tok] = (
+                (mentry,) if mbucket is None else (*mbucket, mentry)
+            )
+
+        return cls(
+            references=refs,
+            by_brand_id=by_brand_id,
+            badge_handles=badge_map,
+            word_handles=word_handle_map,
+            other_handles=tuple(other_handles),
+            single_word_ascii_aliases=single_word_ascii,
+            multi_word_ascii_aliases=multi_word_ascii,
+            symbol_ascii_aliases=tuple(symbol_ascii),
+            non_ascii_aliases_by_char=non_ascii_map,
+            movement_extra_word_tokens={
+                k: tuple(v) if len(v) <= 1 else tuple(sorted(v))
+                for k, v in movement_extra_map.items()
+            },
+            movement_non_ascii_chars=movement_non_ascii_map,
+            always_check_movement=tuple(sorted(always_check_movement)),
+        )
+
+    @overload
+    def __getitem__(self, index: int) -> BrandReference: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[BrandReference, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> BrandReference | tuple[BrandReference, ...]:
+        return self.references[index]
+
+    def __len__(self) -> int:
+        return len(self.references)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, BrandReferenceIndex):
+            return self.references == other.references
+        return NotImplemented
+
+    def __reduce__(self) -> tuple[Any, tuple[tuple[BrandReference, ...]]]:
+        return (BrandReferenceIndex.from_references, (self.references,))
+
+
+def _ensure_brand_reference_index(
+    references: Iterable[BrandReference],
+) -> BrandReferenceIndex:
+    if isinstance(references, BrandReferenceIndex):
+        return references
+    return BrandReferenceIndex.from_references(references)
+
+
+def build_brand_reference_index() -> BrandReferenceIndex:
     handles: dict[str, set[str]] = {}
     for brand_id, handle in BrandAccount.objects.filter(account__data_source_id="x").exclude(
         account__handle__isnull=True
@@ -621,7 +894,7 @@ def build_brand_reference_index() -> tuple[BrandReference, ...]:
                 ),
             )
         )
-    return tuple(references)
+    return BrandReferenceIndex.from_references(references)
 
 
 def build_account_affiliation_contexts(
@@ -659,6 +932,9 @@ def _mentioned_references(
     observation: ProfileObservation,
     references: Iterable[BrandReference],
 ) -> dict[str, tuple[BrandReference, str, str | None]]:
+    index = _ensure_brand_reference_index(references)
+    if not index.references:
+        return {}
     text = "\n".join(
         str(observation.profile_data.get(field) or "")
         for field in ("description", "profile_bio_text", "affiliate_label_description")
@@ -669,45 +945,86 @@ def _mentioned_references(
         .removeprefix("@")
         .casefold()
     )
-    matches: dict[str, tuple[BrandReference, str, str | None]] = {}
-    for reference in references:
-        for handle in reference.handles:
-            if badge_username and badge_username == handle:
-                matches[reference.brand_id] = (reference, "business_label", handle)
-                break
-        if reference.brand_id in matches:
-            continue
-        for handle in reference.handles:
-            if re.search(rf"(?<![\w])@{re.escape(handle)}(?![\w])", text_folded):
-                matches[reference.brand_id] = (reference, "handle", handle)
-                break
-        if reference.brand_id in matches:
-            continue
-        for alias in reference.aliases:
-            alias_folded = unicodedata.normalize("NFKC", alias).casefold()
-            if not alias_folded:
+
+    badge_hits: dict[int, tuple[int, str]] = {}
+    if badge_username:
+        for ref_idx, handle_idx, handle in index.badge_handles.get(badge_username, ()):
+            prev = badge_hits.get(ref_idx)
+            if prev is None or handle_idx < prev[0]:
+                badge_hits[ref_idx] = (handle_idx, handle)
+
+    handle_hits: dict[int, tuple[int, str]] = {}
+    if "@" in text_folded:
+        if index.word_handles:
+            for m in _AT_WORD_HANDLE_RE.finditer(text_folded):
+                for ref_idx, handle_idx, handle in index.word_handles.get(m.group(1), ()):
+                    prev = handle_hits.get(ref_idx)
+                    if prev is None or handle_idx < prev[0]:
+                        handle_hits[ref_idx] = (handle_idx, handle)
+        for compiled_handle, ref_idx, handle_idx, handle in index.other_handles:
+            prev = handle_hits.get(ref_idx)
+            if prev is not None and handle_idx >= prev[0]:
                 continue
-            if alias_folded.isascii():
-                found = re.search(
-                    rf"(?<![\w]){re.escape(alias_folded)}(?![\w])", text_folded
-                )
-            else:
-                found = alias_folded in text_folded
-            if found:
-                matches[reference.brand_id] = (reference, "name", None)
-                break
+            if compiled_handle.search(text_folded):
+                handle_hits[ref_idx] = (handle_idx, handle)
+
+    name_hits: set[int] = set()
+    if text_folded:
+        text_word_tokens = set(_WORD_TOKEN_RE.findall(text_folded))
+        if text_word_tokens:
+            single_map = index.single_word_ascii_aliases
+            multi_map = index.multi_word_ascii_aliases
+            for tok in text_word_tokens:
+                refs_for_tok = single_map.get(tok)
+                if refs_for_tok:
+                    name_hits.update(refs_for_tok)
+                multi_candidates = multi_map.get(tok)
+                if multi_candidates:
+                    for alias_folded, ref_idx in multi_candidates:
+                        if ref_idx not in name_hits and _ascii_alias_matches(text_folded, alias_folded):
+                            name_hits.add(ref_idx)
+        for alias_folded, ref_idx in index.symbol_ascii_aliases:
+            if ref_idx not in name_hits and _ascii_alias_matches(text_folded, alias_folded):
+                name_hits.add(ref_idx)
+        if index.non_ascii_aliases_by_char and not text_folded.isascii():
+            seen_chars = {ch for ch in text_folded if ord(ch) >= 128}
+            non_ascii_map = index.non_ascii_aliases_by_char
+            for ch in seen_chars:
+                for alias_folded, ref_idx in non_ascii_map.get(ch, ()):
+                    if ref_idx not in name_hits and alias_folded in text_folded:
+                        name_hits.add(ref_idx)
+
+    if not badge_hits and not handle_hits and not name_hits:
+        return {}
+
+    matches: dict[str, tuple[BrandReference, str, str | None]] = {}
+    refs = index.references
+    for ref_idx in sorted(badge_hits.keys() | handle_hits.keys() | name_hits):
+        reference = refs[ref_idx]
+        if ref_idx in badge_hits:
+            matches[reference.brand_id] = (reference, "business_label", badge_hits[ref_idx][1])
+            continue
+        if reference.brand_id in matches:
+            continue
+        if ref_idx in handle_hits:
+            matches[reference.brand_id] = (reference, "handle", handle_hits[ref_idx][1])
+            continue
+        if ref_idx in name_hits:
+            matches[reference.brand_id] = (reference, "name", None)
     return matches
 
 
-def _reference_mentions(text: str, reference: BrandReference) -> tuple[tuple[int, int], ...]:
-    """Return bio spans that refer to one brand."""
-
+@lru_cache(maxsize=4096)
+def _compile_reference_mentions_pattern(
+    handles: tuple[str, ...],
+    aliases: tuple[str, ...],
+) -> re.Pattern[str] | None:
     expressions: list[str] = []
-    for handle in reference.handles:
+    for handle in handles:
         normalized = unicodedata.normalize("NFKC", handle).casefold().removeprefix("@")
         if normalized:
             expressions.append(rf"(?<![\w])@?{re.escape(normalized)}(?![\w])")
-    for alias in reference.aliases:
+    for alias in aliases:
         normalized = unicodedata.normalize("NFKC", alias).casefold()
         if not normalized:
             continue
@@ -716,9 +1033,69 @@ def _reference_mentions(text: str, reference: BrandReference) -> tuple[tuple[int
         else:
             expressions.append(re.escape(normalized))
     if not expressions:
+        return None
+    return re.compile("|".join(dict.fromkeys(expressions)), re.IGNORECASE)
+
+
+def _reference_mentions(text: str, reference: BrandReference) -> tuple[tuple[int, int], ...]:
+    """Return bio spans that refer to one brand."""
+
+    pattern = _compile_reference_mentions_pattern(
+        tuple(reference.handles),
+        tuple(reference.aliases),
+    )
+    if pattern is None:
         return ()
-    pattern = re.compile("|".join(dict.fromkeys(expressions)), re.IGNORECASE)
     return tuple(match.span() for match in pattern.finditer(text))
+
+
+def _movement_mentioned_brands(
+    text: str,
+    references: Iterable[BrandReference],
+) -> set[str]:
+    index = _ensure_brand_reference_index(references)
+    if not text or not index.references:
+        return set()
+    candidates: set[int] = set(index.always_check_movement)
+    word_handles = index.word_handles
+    single_map = index.single_word_ascii_aliases
+    multi_map = index.multi_word_ascii_aliases
+    extra_map = index.movement_extra_word_tokens
+    if word_handles or single_map or multi_map or extra_map:
+        # Extract \w+ tokens on unfolded text first so combining marks like U+0345
+        # do not fuse adjacent word tokens before case-folding.
+        ascii_fold = _RE_IGNORECASE_ASCII_FOLD
+        for tok in _WORD_TOKEN_RE.findall(text):
+            folded_tok = tok.lower() if tok.isascii() else tok.translate(ascii_fold).casefold()
+            wh = word_handles.get(folded_tok)
+            if wh:
+                for ref_idx, _h_idx, _h in wh:
+                    candidates.add(ref_idx)
+            sr = single_map.get(folded_tok)
+            if sr:
+                candidates.update(sr)
+            mr = multi_map.get(folded_tok)
+            if mr:
+                for _alias, ref_idx in mr:
+                    candidates.add(ref_idx)
+            er = extra_map.get(folded_tok)
+            if er:
+                candidates.update(er)
+    if index.movement_non_ascii_chars and not text.isascii():
+        text_mov_folded = text.translate(_RE_IGNORECASE_ASCII_FOLD).casefold()
+        non_ascii_map = index.movement_non_ascii_chars
+        for ch in {c for c in text_mov_folded if ord(c) >= 128}:
+            refs_for_ch = non_ascii_map.get(ch)
+            if refs_for_ch:
+                candidates.update(refs_for_ch)
+    if not candidates:
+        return set()
+    refs = index.references
+    return {
+        refs[ref_idx].brand_id
+        for ref_idx in candidates
+        if _reference_mentions(text, refs[ref_idx])
+    }
 
 
 def _brand_local_relationship(
@@ -726,10 +1103,12 @@ def _brand_local_relationship(
     bio_text: str,
     reference: BrandReference,
     other_brand_mentions: tuple[tuple[int, int], ...],
+    mentions: tuple[tuple[int, int], ...] | None = None,
 ) -> tuple[str | None, bool, bool]:
     """Find relationship words attached to this brand rather than the whole bio."""
 
-    mentions = _reference_mentions(bio_text, reference)
+    if mentions is None:
+        mentions = _reference_mentions(bio_text, reference)
     community_type: str | None = None
     former = False
     staff = False
@@ -789,9 +1168,9 @@ def classify_affiliation_signals(
 ) -> tuple[AffiliationSignal, ...]:
     """Classify conservative staff/community/unknown profile evidence."""
 
-    references = tuple(references)
-    references_by_id = {reference.brand_id: reference for reference in references}
-    matched = _mentioned_references(observation=observation, references=references)
+    reference_index = _ensure_brand_reference_index(references)
+    references_by_id = reference_index.by_brand_id
+    matched = _mentioned_references(observation=observation, references=reference_index)
     if context is None:
         reviewed_edges = {
             str(edge.brand_id): str(edge.role_id)
@@ -831,6 +1210,7 @@ def classify_affiliation_signals(
             bio_text=bio_text,
             reference=reference,
             other_brand_mentions=other_brand_mentions,
+            mentions=mention_spans[brand_id],
         )
         reviewed_role = reviewed_edges.get(brand_id)
         if reviewed_role == "official":
@@ -1013,7 +1393,11 @@ def capture_post_profile_snapshot(
         source_kind="post",
         source_post=post,
     )
-    reference_rows = tuple(references or build_brand_reference_index())
+    reference_rows = (
+        build_brand_reference_index()
+        if references is None
+        else _ensure_brand_reference_index(references)
+    )
     signals = classify_affiliation_signals(
         account=post.author,
         observation=observation,

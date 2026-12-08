@@ -184,6 +184,8 @@ def claim_enrichment_states(
     fair_queue: bool = False,
     include_targeted_release: bool = False,
 ) -> EnrichmentClaimBatch:
+    if post_ids is not None and not post_ids:
+        return EnrichmentClaimBatch()
     now = now or timezone.now()
     available = (
         Q(claim_expires_at__isnull=True) | Q(claim_expires_at__lte=now)
