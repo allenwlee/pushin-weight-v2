@@ -1086,12 +1086,23 @@ class PsycopgSnapshotAdapter:
             )
             return int(cursor.fetchone()[0])
 
+    def _assume_target_owner(self, cursor: Any) -> None:
+        owner = self.policy.target.role
+        cursor.execute(
+            "SELECT current_user <> %s AND pg_has_role(session_user, %s, 'SET')",
+            [owner, owner],
+        )
+        row = cursor.fetchone()
+        if row and row[0]:
+            cursor.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
+
     def create_shadow(self, database_url: str, name: str, marker: str) -> None:
         parameters = admin_connection_parameters(database_url)
         with (
             self.connect(**parameters, autocommit=True) as connection,
             connection.cursor() as cursor,
         ):
+            self._assume_target_owner(cursor)
             cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", [name])
             if cursor.fetchone() is not None:
                 raise RefreshError("shadow_database_already_exists")
@@ -1280,6 +1291,7 @@ class PsycopgSnapshotAdapter:
             self.connect(**parameters, autocommit=True) as connection,
             connection.cursor() as cursor,
         ):
+            self._assume_target_owner(cursor)
             cursor.execute(
                 "SELECT shobj_description(oid, 'pg_database') "
                 "FROM pg_database WHERE datname = %s",
@@ -1339,6 +1351,7 @@ class PsycopgSnapshotAdapter:
             self.connect(**parameters, autocommit=True) as connection,
             connection.cursor() as cursor,
         ):
+            self._assume_target_owner(cursor)
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, false)", [timeout]
             )
@@ -1415,6 +1428,7 @@ class PsycopgSnapshotAdapter:
             self.policy.lifecycle.administration_statement_timeout_seconds * 1000
         )
         with self.connect(**parameters) as connection, connection.cursor() as cursor:
+            self._assume_target_owner(cursor)
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, true)", [timeout]
             )
@@ -1437,6 +1451,7 @@ class PsycopgSnapshotAdapter:
             self.policy.lifecycle.administration_statement_timeout_seconds * 1000
         )
         with self.connect(**parameters) as connection, connection.cursor() as cursor:
+            self._assume_target_owner(cursor)
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, true)", [timeout]
             )
@@ -2701,7 +2716,11 @@ class PostgresRuntime:
             self.engine.cleanup_stale_artifacts()
 
     @staticmethod
-    def _inspect(url: str) -> DatabaseInspection:
+    def _inspect(
+        url: str,
+        *,
+        target_owner_role: str | None = None,
+    ) -> DatabaseInspection:
         with psycopg.connect(url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT current_database(), session_user, "
@@ -2712,6 +2731,17 @@ class PostgresRuntime:
                 "FROM pg_roles r WHERE r.rolname = session_user"
             )
             database, role, version, read_only, can_create, elevated = cursor.fetchone()
+            can_create = bool(can_create)
+            if not can_create and target_owner_role:
+                cursor.execute(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM pg_roles o "
+                    "WHERE o.rolname = %s AND o.rolcreatedb "
+                    "AND pg_has_role(session_user, o.rolname, 'SET')"
+                    ")",
+                    [target_owner_role],
+                )
+                can_create = bool(cursor.fetchone()[0])
             cursor.execute(
                 "SELECT EXISTS ("
                 "SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl"
@@ -2777,7 +2807,7 @@ class PostgresRuntime:
         return self._inspect(url)
 
     def inspect_target(self, url: str) -> DatabaseInspection:
-        return self._inspect(url)
+        return self._inspect(url, target_owner_role=self.policy.target.role)
 
     def _lifecycle(self) -> LifecycleManager:
         if not self.target_url:
