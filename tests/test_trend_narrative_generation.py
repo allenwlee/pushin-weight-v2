@@ -936,6 +936,12 @@ def test_focus_window_critic_request_omits_two_peak_prompt_when_no_peaks():
     assert "Review the two measured peaks" not in system
     assert "Make three propositions: peak1 and peak2" not in system
     assert "Preserve every proposition referenced" in system
+    from monitor.trend_narrative_generation import _provider_request_profile, provider_request_for_budget
+
+    assert _provider_request_profile(critic_req, config, "critic") == "headline_critic_v4"
+    wire = provider_request_for_budget(critic_req, config, "critic")
+    schema = wire["response_format"]["json_schema"]["schema"]
+    assert "source_check" not in json.dumps(schema)
 
 
 def test_critic_restores_omitted_unchanged_validated_secondary_proposition(caplog):

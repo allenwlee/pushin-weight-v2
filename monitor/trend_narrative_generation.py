@@ -1452,7 +1452,9 @@ def _messages_request(
 
 
 def _provider_request_profile(request, config, stage):
-    if stage == "critic" and request["system"].startswith(_PEAK_CRITIC_INSTRUCTION):
+    if stage == "critic" and request["system"].startswith(
+        (_PEAK_CRITIC_INSTRUCTION, _FOCUS_CRITIC_INSTRUCTION)
+    ):
         return "headline_critic_v4"
     return getattr(config, f"{stage}_request_profile")
 
