@@ -89,35 +89,37 @@ def _fake_assets(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
     }
 
 
-def test_rewrite_home_html_replaces_only_the_two_pinned_src_attributes() -> None:
-    original = _Upstream.home
-    rewritten = local_preview.rewrite_home_html(original)
-
-    assert b'src="/__bridgewright_assets/htmx-1.9.10.js"' in rewritten
-    assert b'src="/__bridgewright_assets/chart-4.4.0.js"' in rewritten
-    assert b'<script src="/static/app.js" defer></script>' in rewritten
-    assert (
-        rewritten.replace(
-            b'src="/__bridgewright_assets/htmx-1.9.10.js"',
-            b'src="https://unpkg.com/htmx.org@1.9.10"',
-        ).replace(
-            b'src="/__bridgewright_assets/chart-4.4.0.js"',
-            b'src="https://unpkg.com/chart.js@4.4.0"',
-        )
-        == original
-    )
-
-
-def test_rewrite_home_html_rejects_missing_or_unexpected_cdn_script() -> None:
-    with pytest.raises(ValueError, match="exactly one"):
-        local_preview.rewrite_home_html(b"<html></html>")
+def test_rewrite_home_html_passes_self_hosted_html_and_rejects_unpkg() -> None:
+    clean = b'<!doctype html><html><head><script src="/static/vendor/chartjs/chart.umd-4.4.0.min.js" defer></script></head><body>ok</body></html>'
+    assert local_preview.rewrite_home_html(clean) == clean
     with pytest.raises(ValueError, match="unexpected unpkg"):
         local_preview.rewrite_home_html(
-            _Upstream.home.replace(
+            clean.replace(
                 b"</head>",
-                b'<script src="https://unpkg.com/unexpected.js"></script></head>',
+                b'<script src="https://unpkg.com/chart.js@4.4.0" defer></script></head>',
             )
         )
+
+
+def test_rewrite_home_html_rewrites_configured_pinned_assets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pinned = (
+        local_preview.PinnedAsset(
+            source_url="https://unpkg.com/example.js",
+            download_url="https://unpkg.com/example.js",
+            local_path="/__bridgewright_assets/example.js",
+            filename="example.js",
+            sha256="0" * 64,
+        ),
+    )
+    monkeypatch.setattr(local_preview, "PINNED_ASSETS", pinned)
+    with pytest.raises(ValueError, match="exactly one"):
+        local_preview.rewrite_home_html(b"<html></html>")
+    rewritten = local_preview.rewrite_home_html(
+        b'<head><script src="https://unpkg.com/example.js" defer></script></head>'
+    )
+    assert rewritten == b'<head><script src="/__bridgewright_assets/example.js" defer></script></head>'
 
 
 def test_read_asset_uses_verified_cache_without_network(

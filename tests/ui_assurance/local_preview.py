@@ -28,22 +28,7 @@ class PinnedAsset:
     content_type: str = "application/javascript; charset=utf-8"
 
 
-PINNED_ASSETS: Final = (
-    PinnedAsset(
-        source_url="https://unpkg.com/htmx.org@1.9.10",
-        download_url="https://unpkg.com/htmx.org@1.9.10/dist/htmx.min.js",
-        local_path="/__bridgewright_assets/htmx-1.9.10.js",
-        filename="htmx-1.9.10.js",
-        sha256="b3bdcf5c741897a53648b1207fff0469a0d61901429ba1f6e88f98ebd84e669e",
-    ),
-    PinnedAsset(
-        source_url="https://unpkg.com/chart.js@4.4.0",
-        download_url="https://unpkg.com/chart.js@4.4.0/dist/chart.umd.js",
-        local_path="/__bridgewright_assets/chart-4.4.0.js",
-        filename="chart-4.4.0.js",
-        sha256="321e3a3fa98da4aaa957d10be57cbb514de0989eed8f9d726b5d05902cd01904",
-    ),
-)
+PINNED_ASSETS: Final[tuple[PinnedAsset, ...]] = ()
 _ASSETS_BY_PATH: Final = {asset.local_path: asset for asset in PINNED_ASSETS}
 
 
@@ -98,7 +83,7 @@ def load_pinned_assets(cache_dir: Path | None = None) -> dict[str, bytes]:
 
 
 def rewrite_home_html(payload: bytes) -> bytes:
-    """Replace only the two declared external script URLs in a homepage body."""
+    """Reject any external unpkg.com script URLs on public pages and rewrite any pinned assets."""
 
     text = payload.decode("utf-8")
     rewritten = text

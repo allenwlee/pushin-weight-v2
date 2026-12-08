@@ -63,6 +63,23 @@
         });
       } catch (_) { /* Analytics availability does not affect the page. */ }
     };
-    document.head.appendChild(sdk);
+    var injected = false;
+    var injectSdk = function () {
+      if (injected) return;
+      injected = true;
+      document.head.appendChild(sdk);
+    };
+    var scheduleInject = function () {
+      if (typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(injectSdk, { timeout: 1500 });
+      } else {
+        setTimeout(injectSdk, 0);
+      }
+    };
+    if (document.readyState === "complete") {
+      scheduleInject();
+    } else {
+      window.addEventListener("load", scheduleInject, { once: true });
+    }
   } catch (_) { /* Ignore unavailable analytics. */ }
 })();
