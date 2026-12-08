@@ -6,11 +6,39 @@ from django.utils import timezone
 from redis import RedisError
 
 from monitor.each_request_budget import EachRequestBudget
-from monitor.prepared_reader_components import GENERAL_KINDS, HOME_KINDS, MAX_AGE, reader_store
+from monitor.prepared_reader_components import (
+    CHATTER_KINDS,
+    GENERAL_KINDS,
+    HOME_KINDS,
+    MAX_AGE,
+    _KIND_LOCALES,
+    reader_store,
+)
 
 READER_LOCALES = ("en", "zh_cn", "ja")
-PUBLISH_SECONDS = 90
+PUBLISH_SECONDS = 120
 COMPONENT_SECONDS = 8
+
+
+def _locales_for_kind(kind):
+    allowed = _KIND_LOCALES[kind]
+    return tuple(
+        locale for locale in READER_LOCALES
+        if ("zh-hans" if locale in ("zh_cn", "zh_hans", "zh-cn", "zh-CN") else locale) in allowed
+    )
+
+
+def _publish_single(store, lease, cutoff, outcome_key, outcomes, started, key, data, earlier_deadline):
+    published_at = timezone.now()
+    expiry = earlier_deadline or cutoff + MAX_AGE
+    published = store.publish(
+        lease, key, cutoff, expiry, data, published_at=published_at,
+    )
+    outcomes[outcome_key] = {
+        "status": "published" if published else "superseded",
+        "build_ms": round((monotonic() - started) * 1000),
+        "publication_lag_s": (published_at - cutoff).total_seconds(),
+    }
 
 
 def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
@@ -25,19 +53,64 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
         return {"status": "busy"}
 
     try:
-        from monitor.views import build_prepared_home
+        from monitor import views as home_views
 
-        builders = [(HOME_KINDS, build_prepared_home)]
+        builders = [(HOME_KINDS, home_views.build_prepared_home, getattr(home_views, "build_prepared_home_locales", None))]
         if not home_only:
-            from monitor.general_readers import build_prepared_general
+            from monitor import general_readers
+            from monitor.editorial import readers as editorial_readers
 
-            builders.append((GENERAL_KINDS, build_prepared_general))
+            builders.append((
+                GENERAL_KINDS,
+                general_readers.build_prepared_general,
+                getattr(general_readers, "build_prepared_general_locales", None),
+            ))
+            builders.append((
+                CHATTER_KINDS,
+                editorial_readers.build_prepared_chatter,
+                None,
+            ))
         cutoff = timezone.now()
         deadline = monotonic() + min(seconds, PUBLISH_SECONDS)
         outcomes = {}
-        for kinds, build in builders:
+        for kinds, build, build_multi in builders:
             for kind in kinds:
-                for locale in READER_LOCALES:
+                locales = _locales_for_kind(kind)
+                if build_multi is not None and len(locales) > 1:
+                    remaining = deadline - monotonic()
+                    if remaining < 1:
+                        for locale in locales:
+                            outcomes[f"{kind}:{locale}"] = {"status": "budget"}
+                        continue
+                    started = monotonic()
+                    try:
+                        with EachRequestBudget(seconds=min(remaining, COMPONENT_SECONDS * len(locales))) as budget:
+                            with budget.query_scope():
+                                entries = build_multi(kind, locales, cutoff)
+                            budget.remaining_ms()
+                    except Exception as error:
+                        for locale in locales:
+                            outcomes[f"{kind}:{locale}"] = {
+                                "status": "failed",
+                                "error": type(error).__name__,
+                                "build_ms": round((monotonic() - started) * 1000),
+                            }
+                        continue
+                    for locale, key, data, earlier_deadline in entries:
+                        outcome_key = f"{kind}:{locale}"
+                        try:
+                            _publish_single(
+                                store, lease, cutoff, outcome_key, outcomes,
+                                started, key, data, earlier_deadline,
+                            )
+                        except Exception as error:
+                            outcomes[outcome_key] = {
+                                "status": "failed",
+                                "error": type(error).__name__,
+                                "build_ms": round((monotonic() - started) * 1000),
+                            }
+                    continue
+                for locale in locales:
                     outcome_key = f"{kind}:{locale}"
                     remaining = deadline - monotonic()
                     if remaining < 1:
@@ -49,16 +122,10 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
                             with budget.query_scope():
                                 key, data, earlier_deadline = build(kind, locale, cutoff)
                             budget.remaining_ms()
-                        published_at = timezone.now()
-                        expiry = earlier_deadline or cutoff + MAX_AGE
-                        published = store.publish(
-                            lease, key, cutoff, expiry, data, published_at=published_at,
+                        _publish_single(
+                            store, lease, cutoff, outcome_key, outcomes,
+                            started, key, data, earlier_deadline,
                         )
-                        outcomes[outcome_key] = {
-                            "status": "published" if published else "superseded",
-                            "build_ms": round((monotonic() - started) * 1000),
-                            "publication_lag_s": (published_at - cutoff).total_seconds(),
-                        }
                     except Exception as error:
                         # A failed component retains its prior complete publication.
                         outcomes[outcome_key] = {

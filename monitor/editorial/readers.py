@@ -289,3 +289,93 @@ def find_saved_edition(story_id, track, *, locale="en", pinned=None):
         query.filter(locale=locale).order_by("-revision").first()
         or query.filter(locale="en").order_by("-revision").first()
     )
+
+
+def build_prepared_chatter(kind, locale, now):
+    """Build one default Chatter pool snapshot for Redis without editorial env vars."""
+    from monitor.original_content_readers import build_prepared_chatter_snapshot
+    from monitor.prepared_reader_components import ComponentKey
+
+    if kind != "chatter-feed":
+        raise ValueError(f"Unsupported prepared Chatter component {kind}")
+    data = build_prepared_chatter_snapshot(locale, now=now)
+    return ComponentKey(kind, locale, ()), data, None
+
+
+def restore_prepared_chatter(
+    record, cfg, *, requested_locale, stable_locale=False, limit=20, now=None,
+):
+    """Restore a prepared Chatter Redis record under live web access, picture_mode, delay, and cursor signing."""
+    from copy import deepcopy
+    from uuid import UUID
+
+    from core.models import OriginalContentText
+    from monitor.editorial.chatter_status import delay_from_inputs
+    from monitor.original_content_readers import saved_edition, sign_archive_cursor
+
+    if record is None or not isinstance(record.data, dict):
+        return None
+    data = record.data
+    if (
+        data.get("track") != "chatter"
+        or data.get("requested_locale") != requested_locale
+        or not isinstance(data.get("items"), list)
+        or not isinstance(data.get("history"), list)
+    ):
+        return None
+
+    items = [deepcopy(item) for item in data["items"][:limit]]
+    hero = deepcopy(data["hero"]) if isinstance(data.get("hero"), dict) else None
+    history = [deepcopy(item) for item in data["history"]]
+
+    all_items = items + history + ([hero] if hero else [])
+    pictures_off = cfg.picture_mode("chatter", "x") == "off"
+    if pictures_off:
+        for item in all_items:
+            item.pop("asset_needs_live_resolution", None)
+            item["asset"] = None
+    else:
+        flagged_ids = []
+        for item in all_items:
+            if item.pop("asset_needs_live_resolution", False):
+                try:
+                    flagged_ids.append(UUID(item["id"]))
+                except (KeyError, ValueError, TypeError):
+                    continue
+        if flagged_ids:
+            texts = list(
+                OriginalContentText.objects.select_related("narrative")
+                .filter(public_id__in=set(flagged_ids))
+            )
+            editions = [saved_edition(t) for t in texts]
+            resolved = pictures_for_editions(editions, cfg)
+            assets_by_id = {
+                str(edition.pk): asset_payload(edition, cfg, pictures=resolved)
+                for edition in editions
+            }
+            for item in all_items:
+                if item.get("id") in assets_by_id:
+                    item["asset"] = assets_by_id[item["id"]]
+
+    anchor = data.get("next_cursor_anchor")
+    next_cursor = ""
+    if isinstance(anchor, dict) and len(data["items"]) <= limit:
+        signed_anchor = dict(anchor)
+        if not stable_locale:
+            signed_anchor.pop("requested_locale", None)
+        next_cursor = sign_archive_cursor(signed_anchor)
+
+    return {
+        "track": "chatter",
+        "locale": data["locale"],
+        "requested_locale": requested_locale,
+        "hero": hero,
+        "history": history,
+        "items": items,
+        "next_cursor": next_cursor,
+        "delay": delay_from_inputs(
+            data.get("delay_inputs"),
+            now=now,
+            activated_at=cfg.chatter.activated_at,
+        ),
+    }

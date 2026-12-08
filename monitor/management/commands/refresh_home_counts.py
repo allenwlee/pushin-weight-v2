@@ -12,11 +12,24 @@ from monitor.management.commands.refresh_materializations import (
 
 
 class Command(RefreshCommand):
+    MAINTENANCE_BUDGET_SECONDS = 14 * 60
+    PUBLICATION_FLOOR_MARGIN_SECONDS = 30
+
     def format_results(self, results):
         return {**results['home.brand_time_counts.v1'], 'materializations': results}
 
+    def _allow_materialization_start(self, definition):
+        if not settings.PREPARED_READER_CACHE_URL:
+            return True
+        from monitor.prepared_reader_publisher import PUBLISH_SECONDS
+
+        floor = PUBLISH_SECONDS + self.PUBLICATION_FLOOR_MARGIN_SECONDS
+        elapsed = monotonic() - self._started
+        return elapsed < (self.MAINTENANCE_BUDGET_SECONDS - floor)
+
     def handle(self, *args, **options):
         started = monotonic()
+        self._started = started
         try:
             super().handle(*args, **options)
         except CommandError:
@@ -30,7 +43,7 @@ class Command(RefreshCommand):
             from monitor.prepared_reader_publisher import COMPONENT_SECONDS, publish_prepared_readers
 
             # Leave the next 15-minute maintenance opportunity room to start.
-            remaining = 14 * 60 - (monotonic() - started)
+            remaining = self.MAINTENANCE_BUDGET_SECONDS - (monotonic() - started)
             result = (
                 publish_prepared_readers(seconds=remaining)
                 if remaining >= COMPONENT_SECONDS else {"status": "maintenance_budget"}

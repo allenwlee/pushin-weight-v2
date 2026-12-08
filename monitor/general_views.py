@@ -187,6 +187,31 @@ def _prepared_general_panels(store, state, now):
     return feeds
 
 
+def _prepared_chatter_feed(
+    cfg, *, locale, options, cursor="", stable_locale=False, limit=20,
+):
+    from monitor.editorial.readers import restore_prepared_chatter
+    from monitor.original_content import shared_storage
+
+    if (
+        not settings.PREPARED_READER_CHATTER_ENABLED
+        or cursor
+        or not shared_storage()
+        or not cfg.chatter.enabled
+        or options != {"source_locale": locale, "editorial_group": "rest", "locale": locale}
+    ):
+        return None
+    store = reader_store()
+    if store is None:
+        return None
+    now = timezone.now()
+    key = ComponentKey("chatter-feed", locale, ())
+    record = store.read_many([key], now).get(key)
+    return restore_prepared_chatter(
+        record, cfg, requested_locale=locale, stable_locale=stable_locale, limit=limit, now=now,
+    )
+
+
 def editorial_panels(request, locale, *, bounded=False):
     """Present G2's global publications without changing selection or access."""
     try:
@@ -211,15 +236,23 @@ def editorial_panels(request, locale, *, bounded=False):
             panel["framework"] = {"status": "unavailable"}
         if cfg is not None:
             options = pool_options(request, cfg, track, locale)
-            allowance = GeneralReadBudget(_EDITORIAL_PANEL_BUDGET_SECONDS).on_connection() if bounded else nullcontext()
-            try:
-                with allowance:
-                    feed = editorial_feed(cfg, track=track, limit=6, **({"locale": locale} | options))
-            except (GeneralReadTimeout, OperationalError):
-                if not bounded:
-                    raise
-                log.warning("General %s published content did not complete within its serving allowance", track)
-                continue
+            feed = (
+                _prepared_chatter_feed(
+                    cfg, locale=locale, options=options, stable_locale=False, limit=6,
+                )
+                if track == "chatter"
+                else None
+            )
+            if feed is None:
+                allowance = GeneralReadBudget(_EDITORIAL_PANEL_BUDGET_SECONDS).on_connection() if bounded else nullcontext()
+                try:
+                    with allowance:
+                        feed = editorial_feed(cfg, track=track, limit=6, **({"locale": locale} | options))
+                except (GeneralReadTimeout, OperationalError):
+                    if not bounded:
+                        raise
+                    log.warning("General %s published content did not complete within its serving allowance", track)
+                    continue
             if options:
                 panel["pool_controls"] = pool_controls(request, options)
                 panel["archive_query"] = urlencode({"source_lang": options["source_locale"],
@@ -444,17 +477,26 @@ def chatter(request):
         except Http404:
             cfg = None
         options = pool_options(request, cfg, "chatter", state["locale"]) if cfg else {}
-        feed = (
-            editorial_feed(
+        cursor = request.GET.get("cursor", "")
+        if cfg:
+            feed = _prepared_chatter_feed(
                 cfg,
-                track="chatter",
-                cursor=request.GET.get("cursor", ""),
+                locale=state["locale"],
+                options=options,
+                cursor=cursor,
                 stable_locale=True,
-                **({"locale": state["locale"]} | options),
+                limit=20,
             )
-            if cfg
-            else {"items": [], "next_cursor": ""}
-        )
+            if feed is None:
+                feed = editorial_feed(
+                    cfg,
+                    track="chatter",
+                    cursor=cursor,
+                    stable_locale=True,
+                    **({"locale": state["locale"]} | options),
+                )
+        else:
+            feed = {"items": [], "next_cursor": ""}
     except (ValueError, TypeError, KeyError, signing.BadSignature):
         return HttpResponseBadRequest("Invalid Chatter selection")
     for item in feed["items"]:

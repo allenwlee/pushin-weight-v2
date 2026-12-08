@@ -4269,6 +4269,26 @@ def build_prepared_home(kind, locale, now):
     return key, data, None
 
 
+def build_prepared_home_locales(kind, locales, now):
+    """Build home-chart once across locales (series/pulse are locale-independent)."""
+    if kind != "home-chart":
+        return [(locale, *build_prepared_home(kind, locale, now)) for locale in locales]
+    first_locale = locales[0]
+    first_brands = _build_brands_context(first_locale, tracked_only=True)
+    open_keys = _open_home_brand_keys(first_brands)
+    filters = {"brands": open_keys, "window": HOME_WINDOW_DEFAULT}
+    base_data = _live_home_chart_data(filters, first_locale, first_brands, now)
+    if base_data is None:
+        raise EachChartUnavailable("Homepage chart source generation is unavailable")
+    entries = []
+    for locale in locales:
+        brands = first_brands if locale == first_locale else _build_brands_context(locale, tracked_only=True)
+        locale_keys = _open_home_brand_keys(brands)
+        data = base_data if locale == first_locale else {**base_data, "brands": brands}
+        entries.append((locale, ComponentKey(kind, locale, tuple(locale_keys)), data, None))
+    return entries
+
+
 def _restore_prepared_home_chart(
     record, brands, normalized, locale, now, generation=None, *, check_generation=True,
 ):

@@ -415,3 +415,130 @@ def test_existing_archive_and_api_cursor_format_is_unchanged(
         "/api/v2/editorial-stories/", {"cursor": token, **query}, secure=True
     )
     assert response.status_code == 200 and len(response.json()["items"]) == 1
+
+
+def test_chatter_prepared_redis_cross_service_cursor_access_and_fallback(
+    client, monkeypatch, settings,
+):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from django.utils import timezone
+
+    from monitor import general_views
+    from monitor.editorial.chatter_status import delay_from_inputs
+    from monitor.editorial.readers import build_prepared_chatter
+    from monitor.prepared_reader_components import PreparedRecord
+    from tests.test_chatter_chain import chain_config
+    from tests.test_chatter_pool_readers import (
+        consideration,
+        publish_content,
+        published,
+        text_spec,
+    )
+
+    # Seed 22 English editions in default 'rest' pool so page 1 has next_cursor.
+    for i in range(22):
+        published("rest", str(998000 + i))
+    # Seed 1 Japanese-source 'rest' story with only an English edition to exercise locale fallback + hero.
+    ja_content = consideration(consideration_state="selected", editorial_group="rest", source_locale_id="ja")
+    from core.models import Post
+    ja_post = Post.objects.create(tweet_id="998999", text="JA source post", created_at=timezone.now())
+    publish_content(
+        ja_content, [text_spec(ja_content, ja_post, "en")], fence=ja_content.run.fence,
+        selected_scope="featured:social-brief:ja:rest:en",
+    )
+
+    now = timezone.now()
+    # 1. Publish under cron-like conditions: different SECRET_KEY, ORIGINAL_CONTENT_STORAGE unset.
+    monkeypatch.delenv("ORIGINAL_CONTENT_STORAGE", raising=False)
+    settings.SECRET_KEY = "cron-service-secret-key"
+    key_en, data_en, _ = build_prepared_chatter("chatter-feed", "en", now)
+    key_ja, data_ja, _ = build_prepared_chatter("chatter-feed", "ja", now)
+    assert data_en["next_cursor_anchor"] is not None
+    assert data_ja["requested_locale"] == "ja" and data_ja["locale"] == "en"
+
+    records = {
+        key_en: PreparedRecord(now, now + timedelta(minutes=30), now, data_en),
+        key_ja: PreparedRecord(now, now + timedelta(minutes=30), now, data_ja),
+    }
+    store = SimpleNamespace(read_many=lambda keys, at: {k: records[k] for k in keys if k in records})
+
+    # 2. Read on pushinweight-web under a DIFFERENT SECRET_KEY with ORIGINAL_CONTENT_STORAGE=shared.
+    settings.SECRET_KEY = "web-service-secret-key"
+    settings.PREPARED_READER_CHATTER_ENABLED = True
+    monkeypatch.setenv("ORIGINAL_CONTENT_STORAGE", "shared")
+    cfg = chain_config().model_copy(update={"public_enabled": True, "pictures": {"chatter": "select_only"}})
+    monkeypatch.setattr("monitor.editorial.views.load_editorial_config", lambda: cfg)
+    monkeypatch.setattr(general_views, "reader_store", lambda: store)
+
+    live_feed = Mock(side_effect=AssertionError("prepared chatter page 1 should not run live editorial_feed"))
+    monkeypatch.setattr(general_views, "editorial_feed", live_feed)
+
+    # Page 1 EN serves from Redis and emits web-signed cursor.
+    res_p1 = client.get("/chatter/?lang=en", secure=True)
+    assert res_p1.status_code == 200
+    assert res_p1.context["next_url"] and "cursor=" in res_p1.context["next_url"]
+    assert len(res_p1.context["feed"]["items"]) == 20
+    live_feed.assert_not_called()
+
+    # Page 1 JA preserves English fallback metadata + hero.
+    res_ja = client.get("/chatter/?lang=ja", secure=True)
+    assert res_ja.status_code == 200
+    assert res_ja.context["feed"]["requested_locale"] == "ja"
+    assert res_ja.context["feed"]["locale"] == "en"
+    assert res_ja.context["feed"]["hero"] is not None
+
+    # /general/ Chatter panel serves from Redis without live editorial_feed (pulse may still call live).
+    from monitor.editorial.readers import feed_payload as real_feed_payload
+
+    chatter_calls = []
+
+    def guarded_feed(cfg_arg, *, track="chatter", **kwargs):
+        if track == "chatter":
+            chatter_calls.append(kwargs)
+            raise AssertionError("prepared /general/ chatter panel should not call live editorial_feed")
+        return real_feed_payload(cfg_arg, track=track, **kwargs)
+
+    monkeypatch.setattr(general_views, "editorial_feed", guarded_feed)
+    res_gen = client.get("/general/?lang=en", secure=True)
+    assert res_gen.status_code == 200
+    assert res_gen.context["editorial"]["chatter"]["status"] == "ready"
+    assert chatter_calls == []
+
+    # Page 2 using the web-signed cursor returns HTTP 200 (never 400 BadSignature).
+    monkeypatch.setattr(general_views, "editorial_feed", real_feed_payload)
+    res_p2 = client.get(res_p1.context["next_url"], secure=True)
+    assert res_p2.status_code == 200
+    assert len(res_p2.context["feed"]["items"]) == 2
+
+    # 3. Access & picture_mode revalidation after Redis publish.
+    private_cfg = cfg.model_copy(update={"public_enabled": False})
+    monkeypatch.setattr("monitor.editorial.views.load_editorial_config", lambda: private_cfg)
+    hidden = client.get("/chatter/?lang=en", secure=True)
+    assert hidden.status_code == 200 and hidden.context["feed"]["items"] == []
+
+    no_pic_cfg = cfg.model_copy(update={"pictures": {"chatter": "off"}})
+    monkeypatch.setattr("monitor.editorial.views.load_editorial_config", lambda: no_pic_cfg)
+    no_pic = client.get("/chatter/?lang=en", secure=True)
+    assert all(item["asset"] is None for item in no_pic.context["feed"]["items"])
+
+    # 4. Delay formula parity across 45m / 90m / 3h / last_success_at=None.
+    for notice_s, age_s, expected in (
+        (45 * 60, 44 * 60, False),
+        (45 * 60, 46 * 60, True),
+        (90 * 60, 91 * 60, True),
+        (3 * 3600, 179 * 60, False),
+        (3 * 3600, 181 * 60, True),
+    ):
+        last_at = (now - timedelta(seconds=age_s)).isoformat()
+        assert delay_from_inputs(
+            {"last_success_at": last_at, "earliest_run_at": None, "notice_seconds": notice_s},
+            now=now,
+        )["delayed"] is expected
+    assert delay_from_inputs(
+        {"last_success_at": None, "earliest_run_at": None, "notice_seconds": 45 * 60},
+        now=now,
+        activated_at=now - timedelta(minutes=50),
+    )["delayed"] is True

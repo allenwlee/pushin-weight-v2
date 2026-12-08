@@ -21,12 +21,21 @@ class Command(BaseCommand):
     def format_results(self, results):
         return results
 
+    def _allow_materialization_start(self, definition):
+        return True
+
     def handle(self, *args, **options):
         from monitor.home_sentiment_counts import HOME_CLASSIFICATION
 
         results = {}
         failures = []
         for definition in registered_definitions():
+            if not self._allow_materialization_start(definition):
+                results[definition.dataset_key] = {
+                    "status": "deferred",
+                    "reason": "publication_budget",
+                }
+                continue
             try:
                 results[definition.dataset_key] = refresh_materialization(definition)
                 if (definition.dataset_key == HOME_CLASSIFICATION.dataset_key

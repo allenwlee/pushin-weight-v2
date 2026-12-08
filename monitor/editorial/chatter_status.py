@@ -9,7 +9,8 @@ from core.models import OriginalContentRun
 from .chatter_history import SCOPE, WORKFLOW
 
 
-def delay_status(now=None, *, activated_at=None):
+def delay_inputs(now=None):
+    """Collect pure-DB run timestamps and notice threshold for Chatter delay evaluation."""
     now = now or timezone.now()
     from .chatter_trends import DECISION_SCOPE, TRENDS_SCOPE
 
@@ -27,13 +28,36 @@ def delay_status(now=None, *, activated_at=None):
         except (KeyError, ValueError, TypeError):
             continue
     last = max(successes) if successes else None
-    starts = [row["created_at"] for row in rows]
+    starts = [row["created_at"] for row in rows if row.get("created_at") is not None]
+    earliest = min(starts) if starts else None
+    latest_scope = rows[0]["scope_key"] if rows else SCOPE
+    notice = timedelta(hours=3) if latest_scope == TRENDS_SCOPE else timedelta(minutes=90 if latest_scope == DECISION_SCOPE else 45)
+    return {
+        "last_success_at": last.isoformat() if last else None,
+        "earliest_run_at": earliest.isoformat() if earliest else None,
+        "notice_seconds": int(notice.total_seconds()),
+    }
+
+
+def delay_from_inputs(inputs, *, now=None, activated_at=None):
+    """Compute Chatter delay status from saved run timestamps and live config."""
+    now = now or timezone.now()
+    last_raw = (inputs or {}).get("last_success_at")
+    last = datetime.fromisoformat(last_raw) if last_raw else None
+    starts = []
+    earliest_raw = (inputs or {}).get("earliest_run_at")
+    if earliest_raw:
+        starts.append(datetime.fromisoformat(earliest_raw))
     if activated_at is not None:
         starts.append(activated_at)
     activated = min(starts, default=now)
-    latest_scope = rows[0]["scope_key"] if rows else SCOPE
-    notice = timedelta(hours=3) if latest_scope == TRENDS_SCOPE else timedelta(minutes=90 if latest_scope == DECISION_SCOPE else 45)
+    notice = timedelta(seconds=int((inputs or {}).get("notice_seconds", 45 * 60)))
     return {
         "delayed": now - (last or activated) >= notice,
         "last_success_at": last.isoformat() if last else None,
     }
+
+
+def delay_status(now=None, *, activated_at=None):
+    now = now or timezone.now()
+    return delay_from_inputs(delay_inputs(now), now=now, activated_at=activated_at)

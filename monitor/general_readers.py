@@ -760,12 +760,11 @@ def general_feed(section, *, locale="en", brands=None, limit=GENERAL_PAGE_SIZE, 
         return _general_feed(section, locale=locale, brands=brands, limit=limit, cursor=cursor, as_of=as_of)
 
 
-def build_prepared_general(kind, locale, now):
-    """Rank one complete default public page without serializing private display data."""
+def build_prepared_general_locales(kind, locales, now):
+    """Rank one default public General section once and project across locales."""
     from monitor.general_views import general_open_brands
 
     section = kind.removeprefix("general-")
-    locale = "zh-cn" if ComponentKey(kind, locale, ()).locale == "zh-hans" else locale
     if section not in SECTIONS:
         raise ValueError("Unknown General component")
     transitions = {}
@@ -774,7 +773,7 @@ def build_prepared_general(kind, locale, now):
         transitions[post_id] = min(transition, transitions.get(post_id, transition))
 
     with _general_snapshot(section in _TEMPORAL_SECTIONS):
-        brands = sorted(general_open_brands(locale))
+        brands = sorted(general_open_brands("en"))
         rows, _, _, _ = _ranked_general_posts(
             section, brands, now, None, GENERAL_PAGE_SIZE,
             observe_transition=observe_transition if section in _TEMPORAL_SECTIONS else None,
@@ -788,9 +787,17 @@ def build_prepared_general(kind, locale, now):
                 (transitions[pk] for pk in eligible_transitions.values_list("pk", flat=True)),
                 default=None,
             )
-    return ComponentKey(kind, locale, tuple(brands)), {
-        "rows": rows[:GENERAL_PAGE_SIZE], "has_more": len(rows) > GENERAL_PAGE_SIZE,
-    }, valid_until
+    payload = {"rows": rows[:GENERAL_PAGE_SIZE], "has_more": len(rows) > GENERAL_PAGE_SIZE}
+    return [
+        (locale, ComponentKey(kind, locale, tuple(brands)), payload, valid_until)
+        for locale in locales
+    ]
+
+
+def build_prepared_general(kind, locale, now):
+    """Rank one complete default public page without serializing private display data."""
+    _, key, payload, valid_until = build_prepared_general_locales(kind, (locale,), now)[0]
+    return key, payload, valid_until
 
 
 def _prepared_rows(data, section):

@@ -16,11 +16,18 @@ log = logging.getLogger(__name__)
 
 MAX_AGE = timedelta(minutes=30)
 MAX_BYTES = 512 * 1024
-LEASE_SECONDS = 120
+LEASE_SECONDS = 150
 HOME_KINDS = ("home-chart", "home-feed")
 GENERAL_KINDS = ("general-calendar", "general-free", "general-jobs", "general-moving")
-KINDS = frozenset((*HOME_KINDS, *GENERAL_KINDS))
+CHATTER_KINDS = ("chatter-feed",)
+PULSE_KINDS = ("pulse-releases",)
+EACH_KINDS = ("each-chart", "each-feed")
+KINDS = frozenset((*HOME_KINDS, *GENERAL_KINDS, *CHATTER_KINDS, *PULSE_KINDS, *EACH_KINDS))
 LOCALES = ("en", "zh-hans", "ja")
+_KIND_LOCALES = {
+    **{kind: LOCALES for kind in KINDS},
+    "pulse-releases": ("en",),
+}
 _PREFIX = "pw:prepared-reader:v1"
 
 _ACQUIRE = """
@@ -62,7 +69,7 @@ class ComponentKey:
 
     def __post_init__(self):
         locale = "zh-hans" if self.locale in ("zh_cn", "zh_hans", "zh-cn", "zh-CN") else self.locale
-        if self.kind not in KINDS or locale not in LOCALES:
+        if self.kind not in KINDS or locale not in _KIND_LOCALES[self.kind]:
             raise ValueError("Unsupported prepared component")
         object.__setattr__(self, "locale", locale)
         object.__setattr__(self, "brands", tuple(sorted(set(self.brands))))
@@ -166,7 +173,11 @@ class ReaderStore:
         )
         if generation is None:
             return None
-        keys = [f"{_PREFIX}:{kind}:{locale}:fence" for kind in sorted(KINDS) for locale in LOCALES]
+        keys = [
+            f"{_PREFIX}:{kind}:{locale}:fence"
+            for kind in sorted(KINDS)
+            for locale in _KIND_LOCALES[kind]
+        ]
         fences = dict(zip(keys, self.redis.mget(keys), strict=True))
         return PublisherLease(token, generation, fences)
 

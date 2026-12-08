@@ -207,3 +207,121 @@ def test_scheduled_prepare_runs_after_independent_materialization_failure(monkey
     assert stdout.getvalue() == "counts results\n"
     assert stderr.getvalue() == '{"prepared_readers": {"status": "published"}}\n'
     publish.assert_called_once()
+
+
+def test_single_slot_pulse_releases_acquire_and_publish(redis_clients):
+    writer, reader = redis_clients
+    store = ReaderStore(writer)
+    lease = store.acquire()
+    assert lease is not None
+    key = ComponentKey("pulse-releases", "en", ())
+    assert f"{key.redis_key}:fence" in lease.fences
+    with pytest.raises(ValueError):
+        ComponentKey("pulse-releases", "ja", ())
+    valid = NOW + timedelta(minutes=15)
+    assert store.publish(lease, key, NOW, valid, {"releases": []}, published_at=NOW)
+    assert ReaderStore(reader).read_many([key], NOW)[key].data == {"releases": []}
+    store.release(lease)
+
+
+def test_multi_locale_publish_isolates_per_locale_failure(monkeypatch, redis_clients):
+    from contextlib import nullcontext
+
+    from monitor import prepared_reader_publisher, views
+
+    writer, reader = redis_clients
+    store = ReaderStore(writer)
+    second = ReaderStore(reader)
+    monkeypatch.setattr(prepared_reader_publisher, "reader_store", lambda: store)
+    monkeypatch.setattr(prepared_reader_publisher, "READER_LOCALES", ("en", "zh_cn", "ja"))
+    monkeypatch.setattr(prepared_reader_publisher.EachRequestBudget, "query_scope", lambda self: nullcontext())
+    monkeypatch.setattr(prepared_reader_publisher.timezone, "now", lambda: NOW)
+
+    def build_multi(kind, locales, cutoff):
+        if kind != "home-chart":
+            return [(loc, ComponentKey(kind, loc, ("qwen",)), {"ok": loc}, None) for loc in locales]
+        return [
+            ("en", ComponentKey("home-chart", "en", ("qwen",)), {"ok": "en"}, None),
+            # Overflow MAX_BYTES on zh_cn only; en and ja must still publish cleanly.
+            ("zh_cn", ComponentKey("home-chart", "zh_cn", ("qwen",)), {"blob": "x" * (600 * 1024)}, None),
+            ("ja", ComponentKey("home-chart", "ja", ("qwen",)), {"ok": "ja"}, None),
+        ]
+
+    monkeypatch.setattr(views, "build_prepared_home_locales", build_multi)
+    result = prepared_reader_publisher.publish_prepared_readers(home_only=True)
+    assert result["status"] == "partial"
+    assert result["components"]["home-chart:en"]["status"] == "published"
+    assert result["components"]["home-chart:zh_cn"]["status"] == "failed"
+    assert result["components"]["home-chart:ja"]["status"] == "published"
+    recs = second.read_many([ComponentKey("home-chart", "en", ("qwen",)), ComponentKey("home-chart", "ja", ("qwen",))], NOW)
+    assert recs[ComponentKey("home-chart", "en", ("qwen",))].data == {"ok": "en"}
+    assert recs[ComponentKey("home-chart", "ja", ("qwen",))].data == {"ok": "ja"}
+
+
+@override_settings(PREPARED_READER_CACHE_URL="redis://isolated.test")
+def test_refresh_home_counts_reserves_publication_floor_after_690s(monkeypatch):
+    from io import StringIO
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from monitor import prepared_reader_publisher
+    from monitor.management.commands import refresh_home_counts as command_module
+    from monitor.management.commands import refresh_materializations as base_module
+
+    defs = [
+        SimpleNamespace(dataset_key="home.brand_time_counts.v1"),
+        SimpleNamespace(dataset_key="each.brand_post_facts.v1"),
+        SimpleNamespace(dataset_key="home.post_classification_facts.v3"),
+    ]
+    monkeypatch.setattr(base_module, "registered_definitions", lambda: defs)
+    # Call 0: started=0; Call 1 (def 0): 10s (allowed); Call 2 (def 1): 700s (>=690s -> defer);
+    # Call 3 (def 2): 700s (defer); Call 4 (_publish_prepared): 700s -> 140s remaining.
+    times = iter([0, 10, 700, 700, 700])
+    monkeypatch.setattr(command_module, "monotonic", lambda: next(times))
+    refreshed = []
+    monkeypatch.setattr(
+        base_module, "refresh_materialization",
+        lambda definition: refreshed.append(definition.dataset_key) or {"status": "refreshed"},
+    )
+    publish = Mock(return_value={"status": "published"})
+    monkeypatch.setattr(prepared_reader_publisher, "publish_prepared_readers", publish)
+    stdout, stderr = StringIO(), StringIO()
+    command_module.Command(stdout=stdout, stderr=stderr).handle()
+    assert refreshed == ["home.brand_time_counts.v1"]
+    publish.assert_called_once_with(seconds=140)
+    assert '"status": "deferred"' in stdout.getvalue()
+
+
+def test_prepared_reader_flag_inheritance(monkeypatch):
+    import environ
+
+    def resolve(env_map):
+        env = environ.Env()
+        for key in (
+            "PREPARED_READER_HOME_ENABLED",
+            "PREPARED_READER_GENERAL_ENABLED",
+            "PREPARED_READER_CHATTER_ENABLED",
+            "PREPARED_READER_PULSE_ENABLED",
+            "PREPARED_READER_EACH_ENABLED",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env_map.items():
+            monkeypatch.setenv(key, value)
+        home = env.bool("PREPARED_READER_HOME_ENABLED", default=False)
+        general = env.bool("PREPARED_READER_GENERAL_ENABLED", default=False)
+        return {
+            "chatter": env.bool("PREPARED_READER_CHATTER_ENABLED", default=general),
+            "pulse": env.bool("PREPARED_READER_PULSE_ENABLED", default=general),
+            "each": env.bool("PREPARED_READER_EACH_ENABLED", default=home),
+        }
+
+    assert resolve({}) == {"chatter": False, "pulse": False, "each": False}
+    assert resolve({"PREPARED_READER_GENERAL_ENABLED": "true", "PREPARED_READER_HOME_ENABLED": "true"}) == {
+        "chatter": True, "pulse": True, "each": True,
+    }
+    assert resolve({
+        "PREPARED_READER_GENERAL_ENABLED": "true",
+        "PREPARED_READER_CHATTER_ENABLED": "false",
+        "PREPARED_READER_HOME_ENABLED": "true",
+        "PREPARED_READER_EACH_ENABLED": "false",
+    }) == {"chatter": False, "pulse": True, "each": False}

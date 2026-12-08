@@ -150,17 +150,16 @@ def shared_feed_payload(
         else []
     )
     next_cursor = (
-        signing.dumps(
-            {
-                "track": track,
-                "locale": locale,
-                "source_locale": source_locale,
-                "editorial_group": editorial_group,
-                "at": editions[-1].published_at.isoformat(),
-                "id": str(editions[-1].pk),
-                **({"requested_locale": requested_locale} if stable_locale else {}),
-            },
-            salt="editorial-archive",
+        sign_archive_cursor(
+            build_chatter_cursor_anchor(
+                editions[-1],
+                track=track,
+                locale=locale,
+                source_locale=source_locale,
+                editorial_group=editorial_group,
+                requested_locale=requested_locale,
+                stable_locale=stable_locale,
+            )
         )
         if more
         else ""
@@ -180,4 +179,117 @@ def shared_feed_payload(
         "history": [payloads[e.pk] for e in history],
         "items": [payloads[e.pk] for e in editions],
         "next_cursor": next_cursor,
+    }
+
+
+def build_chatter_cursor_anchor(
+    edition, *, track, locale, source_locale, editorial_group, requested_locale, stable_locale=False,
+):
+    """Build an unsigned archive cursor anchor dict (signed on read in pushinweight-web)."""
+    return {
+        "track": track,
+        "locale": locale,
+        "source_locale": source_locale,
+        "editorial_group": editorial_group,
+        "at": edition.published_at.isoformat(),
+        "id": str(edition.pk),
+        **({"requested_locale": requested_locale} if stable_locale else {}),
+    }
+
+
+def sign_archive_cursor(anchor):
+    return signing.dumps(anchor, salt="editorial-archive")
+
+
+def build_prepared_chatter_snapshot(locale, *, now=None, limit=20):
+    """Build a pure-DB default Chatter pool snapshot without env vars or signing secrets."""
+    from monitor.editorial.chatter_status import delay_inputs
+    from monitor.editorial.graphics_reading import (
+        graphics_assets_for_editions,
+        is_graphics_edition,
+    )
+    from monitor.editorial.readers import edition_payload
+
+    track = "chatter"
+    requested_locale = "zh-cn" if locale in ("zh_cn", "zh-hans", "zh_hans", "zh-CN") else locale
+    source_locale, editorial_group = chatter_pool(requested_locale, "rest")
+    effective_locale = requested_locale
+
+    pool_query = text_query(track).filter(
+        narrative__source_locale_id=source_locale,
+        narrative__editorial_group=editorial_group,
+    )
+    if effective_locale != "en" and not pool_query.filter(locale=effective_locale).exists():
+        effective_locale = "en"
+    query = pool_query.filter(locale=effective_locale).order_by(
+        "-edition_published_at", "-public_id"
+    )
+    editions = [saved_edition(text) for text in query[: limit + 1]]
+    more = len(editions) > limit
+    editions = editions[:limit]
+    pointer = OriginalContentSelection.objects.filter(
+        scope_key=featured_scope(
+            WORKFLOWS[track], effective_locale,
+            source_locale=source_locale, editorial_group=editorial_group,
+        )
+    ).first()
+    selected = pool_query.filter(pk=pointer.text_id, locale=effective_locale).first() if pointer else None
+    current = saved_edition(selected) if selected else None
+    history = [
+        saved_edition(text)
+        for text in pool_query
+        .filter(locale=effective_locale)
+        .exclude(narrative__story_id=current.story_id if current else None)
+        .annotate(
+            story_rank=Window(
+                expression=RowNumber(),
+                partition_by=[F("narrative__story_id")],
+                order_by=[
+                    F("edition_published_at").desc(),
+                    F("public_id").desc(),
+                ],
+            )
+        )
+        .filter(story_rank=1)
+        .order_by("-edition_published_at", "-public_id")[:5]
+    ]
+    all_editions = {
+        e.pk: e for e in editions + history + ([current] if current else [])
+    }
+    graphics_editions = [e for e in all_editions.values() if is_graphics_edition(e)]
+    graphics_map = graphics_assets_for_editions(
+        graphics_editions, verify_video_bytes=False, verify_still_bytes=False,
+    )
+    pictures = {pk: graphics_map.get(pk) for pk in all_editions}
+    payloads = {}
+    for pk, edition in all_editions.items():
+        item = edition_payload(edition, None, pictures=pictures)
+        if not is_graphics_edition(edition):
+            item["asset_needs_live_resolution"] = True
+        payloads[pk] = item
+
+    anchor = (
+        build_chatter_cursor_anchor(
+            editions[-1],
+            track=track,
+            locale=effective_locale,
+            source_locale=source_locale,
+            editorial_group=editorial_group,
+            requested_locale=requested_locale,
+            stable_locale=True,
+        )
+        if more
+        else None
+    )
+    return {
+        "track": track,
+        "locale": effective_locale,
+        "requested_locale": requested_locale,
+        "source_locale": source_locale,
+        "editorial_group": editorial_group,
+        "hero": payloads[current.pk] if current else None,
+        "history": [payloads[e.pk] for e in history],
+        "items": [payloads[e.pk] for e in editions],
+        "next_cursor_anchor": anchor,
+        "delay_inputs": delay_inputs(now),
     }
