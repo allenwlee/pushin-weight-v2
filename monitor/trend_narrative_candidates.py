@@ -1269,7 +1269,17 @@ def _attach_peak_evidence(snapshot, *, as_of, policy, brand_aliases, observed_at
     if not requests:
         return
     options = {"observed_at": observed_at} if observed_at else {}
-    rows = _fetch_evidence_rows(requests, as_of=as_of, rank_limit=4, peak_sources=True, **options)
+    rows: list[dict[str, Any]] = []
+    for offset in range(0, len(requests), 3):
+        rows.extend(
+            _fetch_evidence_rows(
+                requests[offset : offset + 3],
+                as_of=as_of,
+                rank_limit=4,
+                peak_sources=True,
+                **options,
+            )
+        )
     pools = _prepare_evidence_pools(rows, policy=policy)
     for key, dossier, peak in owners:
         brand = dossier["brand_key"]
@@ -2806,7 +2816,7 @@ def _fetch_evidence_rows(
             FROM requested_bounds r
             CROSS JOIN generate_series(0, 3) AS bucket(bucket_index)
         ),
-        candidate_pool AS (
+        candidate_pool AS MATERIALIZED (
             SELECT
                 bucket.position,
                 bucket.candidate_id,
@@ -2843,7 +2853,7 @@ def _fetch_evidence_rows(
                 LIMIT bucket.rank_limit
             ) ranked
         ),
-        resolved_sentiments AS (
+        resolved_sentiments AS MATERIALIZED (
             SELECT
                 pool.position,
                 pool.candidate_id,
@@ -2873,7 +2883,7 @@ def _fetch_evidence_rows(
                 pool.position, pool.candidate_id, pool.brand_key, pool.tweet_id,
                 state_any.post_id, state.sentiment
         ),
-        official_accounts AS (
+        official_accounts AS MATERIALIZED (
             SELECT ba.brand_id::text AS brand_key, ba.accounts_id,
                    min(ba.role_id::text) AS first_party_role
             FROM brands_accounts ba
@@ -2996,7 +3006,7 @@ def _fetch_evidence_rows(
                 LIMIT r.rank_limit
             )) WITH ORDINALITY AS ranked(tweet_id, stream_rank)
         ),
-        evidence_seed AS (
+        evidence_seed AS MATERIALIZED (
             SELECT
                 position,
                 candidate_id,
@@ -3016,7 +3026,7 @@ def _fetch_evidence_rows(
             ) seed_stream_rows
             GROUP BY position, candidate_id, brand_key, tweet_id
         ),
-        requested AS (
+        requested AS MATERIALIZED (
             SELECT
                 r.*,
                 post_type.dominant_post_type,

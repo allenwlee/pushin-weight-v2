@@ -356,3 +356,68 @@ def test_fetch_finance_observations_supports_no_history_and_validates_timeout():
         facts.fetch_finance_observations([brand.pk], window_days=1, as_of=AS_OF, timeout_ms=500)
     with pytest.raises(ValueError, match="invalid_statement_timeout"):
         facts.fetch_finance_observations([brand.pk], window_days=1, as_of=AS_OF, timeout_ms=True)
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("window_days", (1, 7, 30))
+def test_fetch_finance_observations_mv_fast_path_matches_raw_posts(window_days):
+    from core.models import Account, Brand, Post, PostBrand
+    from monitor.home_count_summary import refresh_home_counts
+
+    as_of = datetime(2026, 12, 8, 6, 0, tzinfo=UTC)
+    observed = as_of + timedelta(minutes=10)
+    start = as_of - timedelta(days=window_days)
+    brand = Brand.objects.create(nickname=f"mv_fin_{window_days}")
+    author = Account.objects.create(author_id=f"mv_fin_author_{window_days}")
+
+    # Mix historical closed-day posts (baked into MV), live-tail posts (today),
+    # and one post fetched AFTER observed_at (must be excluded in both paths).
+    timestamps = [
+        (start + timedelta(minutes=5), as_of),
+        (start + timedelta(hours=3, minutes=20), as_of),
+        (as_of - timedelta(hours=7, minutes=10), as_of),  # previous day
+        (as_of - timedelta(hours=2, minutes=5), as_of),   # today's live tail
+        (as_of - timedelta(minutes=10), as_of),           # today's live tail
+        (start + timedelta(hours=1), observed + timedelta(minutes=5)),  # future fetch
+    ]
+    for idx, (posted, fetched) in enumerate(timestamps):
+        post = Post.objects.create(
+            tweet_id=f"mvfin-{window_days}-{idx}", author=author, text="signal", created_at=posted
+        )
+        Post.objects.filter(pk=post.pk).update(fetched_at=fetched)
+        PostBrand.objects.create(post=post, brand=brand)
+
+    raw_full = facts.fetch_finance_observations(
+        [brand.pk], window_days=window_days, as_of=as_of, observed_at=observed,
+        include_fine=True, include_history=False, include_participation=False,
+    )[brand.pk]
+    partial_intervals = {brand.pk: ((start, as_of - timedelta(hours=3)),)}
+    raw_partial = facts.fetch_finance_observations(
+        [brand.pk], window_days=window_days, as_of=as_of, observed_at=observed,
+        include_fine=True, include_history=False, include_participation=False,
+        verified_intervals=partial_intervals,
+    )[brand.pk]
+
+    refresh_home_counts()
+
+    mv_full = facts.fetch_finance_observations(
+        [brand.pk], window_days=window_days, as_of=as_of, observed_at=observed,
+        include_fine=True, include_history=False, include_participation=False,
+    )[brand.pk]
+    mv_partial = facts.fetch_finance_observations(
+        [brand.pk], window_days=window_days, as_of=as_of, observed_at=observed,
+        include_fine=True, include_history=False, include_participation=False,
+        verified_intervals=partial_intervals,
+    )[brand.pk]
+
+    assert mv_full == raw_full
+    assert mv_partial == raw_partial
+    assert mv_full["participation"] == {"status": "count_only", "post_count": 5}
+    ctx = facts.build_finance_context(
+        brand.pk, mv_full["series"], as_of=as_of, window_days=window_days,
+        bucket_seconds=facts._WINDOW_SCHEDULES[window_days].coarse_bucket_seconds,
+        selected_coverage={"state": "sufficient", "known_backlog_overlap": False},
+        participation=mv_full["participation"],
+    )
+    assert all(f["metric"] not in {"distinct_authors", "deduplicated_sources"} for f in ctx["facts"])
