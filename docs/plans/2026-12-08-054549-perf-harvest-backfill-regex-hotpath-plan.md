@@ -12,8 +12,8 @@ ollija:
   delivery_target: staging
   delivery_selected_by_user: true
   delivery_route: staged
-  delivery_route_selected_by_user: false
-  staging_transport: branch
+  delivery_route_selected_by_user: true
+  staging_transport: commit
 ---
 
 # Eliminate Harvest and Backfill Regex and Replay Hotpath Overhead - Plan
@@ -22,7 +22,7 @@ ollija:
 
 Both the 15-minute live X harvester and the historical X post backfiller run through the same shared engine (`CycleRunner`), and production telemetry shows they are spending most of their CPU and writer-lock time recompiling regexes and running no-op background work instead of saving tweets. Every backfill page currently burns ~11.5 seconds rebuilding the keyword regex index, ~16–56 seconds scanning every tweet author's bio against all 1,748 brands (thrashing Python's 512-entry regex cache with 0% hit rate), and up to ~30.6 seconds running post-fetch enrichment/product-release hooks even when `enrichment_limit=0`. Live 15-minute harvesting hits the exact same keyword compile on startup and author-bio scan across ~300 tweets per tick, contributing to 14–15 minute degraded runs that truncate tail calls.
 
-This plan removes those four shared bottlenecks without changing a single search query, brand match, author-affiliation result, cron schedule, or database table. It factors and caches keyword/context regex compilation (`x_monitor/attribution.py`), replaces the uncompiled 1,748-brand bio loop with an exact inverted `BrandReferenceIndex` (`core/profile_snapshots.py`), reuses prebuilt read-only indexes per cycle and per backfill job outside `harvest_writer_lock` (`monitor/cycle.py`, `monitor/backfill_collection.py`), and short-circuits empty-cohort enrichment claims and Pulse background drains on collection-only backfill pages. Completion requires strict differential parity tests against the existing matchers, live-scale benchmarks, and real-PostgreSQL end-to-end call-chain regression nets across both live harvest and backfill. Owner-selected delivery target is `staging` (branch transport, verified on `pushinweight-staging-web`); production remains untouched until separately authorized.
+This plan removes those four shared bottlenecks without changing a single search query, brand match, author-affiliation result, cron schedule, or database table. It factors and caches keyword/context regex compilation (`x_monitor/attribution.py`), replaces the uncompiled 1,748-brand bio loop with an exact inverted `BrandReferenceIndex` (`core/profile_snapshots.py`), reuses prebuilt read-only indexes per cycle and per backfill job outside `harvest_writer_lock` (`monitor/cycle.py`, `monitor/backfill_collection.py`), and short-circuits empty-cohort enrichment claims and Pulse background drains on collection-only backfill pages. Completion requires strict differential parity tests against the existing matchers, live-scale benchmarks, and real-PostgreSQL end-to-end call-chain regression nets across both live harvest and backfill. Owner-selected delivery target is `staging` via exact-commit transport (`staging_transport: commit`, `delivery_route_selected_by_user: true`, verified on `pushinweight-staging-web` and re-suspended afterward); `origin/staging` and production remain untouched until separately authorized.
 
 ---
 
@@ -30,7 +30,7 @@ This plan removes those four shared bottlenecks without changing a single search
 
 - **Objective** — Enable 15-minute scheduled X harvest runs to complete cleanly within their slot with wider unlocked gaps and enable historical X post backfills to drain buffered archive pages tens of times faster, without changing attributed brands, affiliation signals, search coverage, or database storage.
 - **Means** — Factor and cache shared keyword/context regexes (`KTD1`), replace uncompiled 1,748-brand bio scanning with an exact inverted `BrandReferenceIndex` (`KTD2`), reuse read-only indexes per cycle and lazily outside `harvest_writer_lock` per backfill job (`KTD3`), and skip no-op empty-cohort enrichment and Pulse recovery work on collection-only backfill pages (`KTD4`).
-- **Authority** — Owner-authorized delivery to `staging` (`delivery_target: staging`, `delivery_selected_by_user: true`, `delivery_route: staged`, `staging_transport: branch`): authorized to implement, verify locally, commit, push the feature branch, fast-forward `origin/staging`, and verify deployment and staging checks on `pushinweight-staging-web`. Grants no production merge/deploy, live-cron pause, or backfill-restart authority; production `pushinweight-harvest` and the active Dec 5–6 backfill job remain untouched.
+- **Authority** — Owner-authorized delivery to `staging` via exact-commit transport (`delivery_target: staging`, `delivery_selected_by_user: true`, `delivery_route: staged`, `delivery_route_selected_by_user: true`, `staging_transport: commit`): authorized to implement, verify locally, commit, push the feature branch, resume `pushinweight-staging-db` and `pushinweight-staging-web` (without moving `origin/staging`), deploy and verify the exact candidate SHA on `pushinweight-staging-web`, and re-suspend staging resources afterward. Grants no production merge/deploy, live-cron pause, or backfill-restart authority; production `pushinweight-harvest` and the active Dec 5–6 backfill job remain untouched.
 - **Stop conditions** — Stop if any differential parity test finds a single mismatch in brand attribution, contextual alias precedence, profile affiliation signals, or profile movement detection, or if any live scheduled harvest / enrichment-worker product-release hook regresses.
 - **Execution profile** — Standard performance refactor on shared harvest/backfill code with strict parity and PostgreSQL end-to-end call-chain regression nets (`M7`, `M18`, `M19`), zero schema migrations, and Ollija-managed `staging` delivery.
 
@@ -287,13 +287,13 @@ Run against a small, empty branch-specific local PostgreSQL test database (per `
 - All differential parity pins (U1 attribution + U2 1,748-brand profile/movement) pass with `0` mismatches, and all three local latency thresholds (`<= 150 ms` true cold keyword compile after `re.purge()` + `_compile_literal_alternation.cache_clear()`, `< 1 ms` warm repeated compile, `<= 20 ms` 20-bio scan) pass.
 - End-to-end PostgreSQL call-chain pins (`M18`) prove single-build `BrandReferenceIndex` on live `CycleRunner.run()`, outside-lock lazy cache hydration (with `_brand_scope` on `plan_calls_for_cycle`) and per-page `XClient.from_env(...)` isolation on `execute_job()` / `_drain_historical_rare()`, `0` SQL on empty `post_ids=[]` enrichment batches, and `0` Pulse tail calls on collection-only backfill while keeping scheduled harvest and enrichment workers unchanged.
 - Full Verification Contract passes on a fresh branch-specific PostgreSQL database with executed/skipped/error counts explicitly reported (`skips != green`), and any abandoned/experimental scratch code is removed from the diff.
-- `ollija annotate-plan <plan-path> --check` passes, `origin/staging` fast-forwards to the exact candidate SHA, `pushinweight-staging-web` deploys and passes staging checks on that exact SHA, and the canonical linked worktree is retained (staging-only delivery). Production `pushinweight-harvest` and the active Dec 5–6 backfill remain untouched unless separately authorized by the owner.
+- `ollija annotate-plan <plan-path> --check` passes, `pushinweight-staging-web` deploys and passes staging checks on the exact candidate SHA via `staging_transport: commit` without moving `origin/staging`, staging services/DB are re-suspended per owner instruction, and the canonical linked worktree is retained (staging-only delivery). Production `pushinweight-harvest` and the active Dec 5–6 backfill remain untouched unless separately authorized by the owner.
 
 ---
 
 ## Delivery Exceptions
 
-None.
+- `2026-12-08 JST` — Owner explicitly selected `staging_transport: commit` (`delivery_route_selected_by_user: true`) because `origin/staging` is occupied by `feat/g2-chatter-integration-20261119` (`fa85d9d3`), and authorized resuming `pushinweight-staging-db` and `pushinweight-staging-web` for exact-SHA deployment/verification and re-suspending staging afterward.
 
 <!-- BEGIN OLLIJA DELIVERY GUIDE -->
 ## Ollija Delivery Guide
@@ -319,10 +319,10 @@ This worktree is inside the Ollija release worktree area. Reuse it for the whole
 2. Run the configured focused checks:
    - `pytest tests/ollija`
 3. The parent workflow commits only this plan's changes, pushes the feature branch, and records the candidate SHA.
-4. Fetch the remote staging lane: `git fetch origin refs/heads/staging`.
-5. Require the unchanged candidate SHA to be a fast-forward of that fetched remote ref, then push the exact candidate SHA to `refs/heads/staging` with the server-enforced fast-forward command `git push origin <candidate-sha>:refs/heads/staging`.
-6. Verify the remote staging ref resolves to the candidate SHA and the deployment for `pushinweight-staging-web` reports that same SHA.
-7. Run staging checks. Stop here if they fail.
+4. Inspect staging service/database occupancy. Do not interrupt another release.
+5. Use the project's deployment interface to deploy the exact candidate commit to staging without moving its branch. Account for automatic deployment races.
+6. Verify the staging service reports that candidate SHA.
+7. Run the applicable, unwaived staging checks. Diagnose a failure before retrying.
 
 Occupied staging: if a staged route finds `staging` in use by an unrelated release while production is authorized, follow the occupied-staging default in `AGENTS.md`.
 <!-- END OLLIJA DELIVERY GUIDE -->
