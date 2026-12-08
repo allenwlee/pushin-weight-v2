@@ -8,6 +8,7 @@ from redis import RedisError
 from monitor.each_request_budget import EachRequestBudget
 from monitor.prepared_reader_components import (
     CHATTER_KINDS,
+    EACH_KINDS,
     GENERAL_KINDS,
     HOME_KINDS,
     MAX_AGE,
@@ -71,6 +72,11 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
                 editorial_readers.build_prepared_chatter,
                 None,
             ))
+            builders.append((
+                EACH_KINDS,
+                home_views.build_prepared_each,
+                home_views.build_prepared_each_locales,
+            ))
             from core import pulse_readers
 
             builders.append((
@@ -128,8 +134,15 @@ def publish_prepared_readers(*, home_only=False, seconds=PUBLISH_SECONDS):
                     try:
                         with EachRequestBudget(seconds=min(remaining, COMPONENT_SECONDS)) as budget:
                             with budget.query_scope():
-                                key, data, earlier_deadline = build(kind, locale, cutoff)
+                                built = build(kind, locale, cutoff)
                             budget.remaining_ms()
+                        if built is None:
+                            outcomes[outcome_key] = {
+                                "status": "skipped",
+                                "build_ms": round((monotonic() - started) * 1000),
+                            }
+                            continue
+                        key, data, earlier_deadline = built
                         _publish_single(
                             store, lease, cutoff, outcome_key, outcomes,
                             started, key, data, earlier_deadline,

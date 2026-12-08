@@ -500,3 +500,84 @@ class DashboardEachTests(PostgreSQLV22TestCase):
                         )
                         actual = _each_chart_payload(brand, "sentiment", days, "en", **arguments)
                         self.assertEqual(actual, reference)
+
+    def test_prepared_each_chart_and_feed_embed_initial_chart_and_respect_guards(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from django.test import override_settings
+
+        from monitor import views
+        from monitor.prepared_reader_components import PreparedRecord
+
+        # Seed 22 posts on the default first brand so page 1 has 20 rows + cursor.
+        brands = views._build_brands_context("en", tracked_only=True)
+        first_brand = Brand.objects.get(pk=brands[0]["nickname"])
+        for idx in range(22):
+            post = Post.objects.create(
+                tweet_id=f"each-prep-{idx:02d}",
+                text=f"Each post {idx}",
+                created_at=NOW - timedelta(minutes=idx + 1),
+            )
+            PostBrand.objects.create(post=post, brand=first_brand)
+
+        with patch.object(views, "_dashboard_now", return_value=NOW):
+            chart_key, chart_data, _ = views.build_prepared_each("each-chart", "en", NOW)
+            feed_key, feed_data, _ = views.build_prepared_each("each-feed", "en", NOW)
+            assert chart_data["brand"] == first_brand.nickname
+            assert feed_data["brand"] == first_brand.nickname
+            assert len(feed_data["rows"]) == 20
+
+            records = {
+                chart_key: PreparedRecord(NOW, NOW + timedelta(minutes=30), NOW, chart_data),
+                feed_key: PreparedRecord(NOW, NOW + timedelta(minutes=30), NOW, feed_data),
+            }
+            store = SimpleNamespace(read_many=lambda keys, at: {k: records[k] for k in keys if k in records})
+
+            with (
+                override_settings(PREPARED_READER_EACH_ENABLED=True),
+                patch.object(views, "reader_store", return_value=store),
+            ):
+                # 1. Default 1d sentiment load embeds #each-initial-chart and serves 20 rows from Redis.
+                with patch.object(views, "_feed_page_wire", side_effect=AssertionError("prepared each-feed ran live")):
+                    res = self.client.get("/dashboard/each?locale=en", secure=True)
+                self.assertEqual(res.status_code, 200)
+                self.assertContains(res, 'id="each-initial-chart"')
+                self.assertEqual(len(res.context["feed"]["rows"]), 20)
+
+                # 2. Default /dashboard/each/chart/ JSON serves from Redis without calling _each_chart_payload.
+                with patch.object(views, "_each_chart_payload", side_effect=AssertionError("prepared each-chart ran live")):
+                    chart_res = self.client.get(
+                        "/dashboard/each/chart/",
+                        {"brand": first_brand.nickname, "tab": "sentiment", "window": "1", "locale": "en"},
+                        secure=True,
+                    )
+                self.assertEqual(chart_res.status_code, 200)
+                self.assertEqual(chart_res.json()["brand"], first_brand.nickname)
+
+                # 3. home_window=7 cookie bypasses the 1d prepared record.
+                self.client.cookies["home_window"] = "7"
+                res_7d = self.client.get("/dashboard/each?locale=en", secure=True)
+                self.assertEqual(res_7d.status_code, 200)
+                self.assertNotContains(res_7d, 'id="each-initial-chart"')
+                del self.client.cookies["home_window"]
+
+                # 4. Brand mismatch in cached data bypasses Redis cleanly.
+                mismatched = PreparedRecord(
+                    NOW, NOW + timedelta(minutes=30), NOW, {**chart_data, "brand": "other"},
+                )
+                records[chart_key] = mismatched
+                res_mismatch = self.client.get("/dashboard/each?locale=en", secure=True)
+                self.assertEqual(res_mismatch.status_code, 200)
+                self.assertNotContains(res_mismatch, 'id="each-initial-chart"')
+
+                # 5. Deleting a cached post triggers clean live fallback.
+                Post.objects.filter(pk="each-prep-00").delete()
+                res_del = self.client.get("/dashboard/each?locale=en", secure=True)
+                self.assertEqual(res_del.status_code, 200)
+                self.assertNotIn("each-prep-00", [r["tweet_id"] for r in res_del.context["feed"]["rows"]])
+
+        # 6. Empty brands edge case is a clean no-op.
+        with patch.object(views, "_build_brands_context", return_value=[]):
+            self.assertEqual(views.build_prepared_each_locales("each-chart", ("en",), NOW), [])
+            self.assertIsNone(views.build_prepared_each("each-feed", "en", NOW))

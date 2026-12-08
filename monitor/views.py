@@ -4304,6 +4304,79 @@ def build_prepared_home_locales(kind, locales, now):
     return entries
 
 
+def build_prepared_each_locales(kind, locales, now):
+    """Build default Each chart or feed (brand_keys[0], 1d, sentiment) across locales."""
+    base_brands = _build_brands_context("en", tracked_only=True)
+    brand_keys = [item["nickname"] for item in base_brands]
+    if not brand_keys:
+        return []
+    selected = brand_keys[0]
+    tab = "sentiment"
+    entries = []
+    for locale in locales:
+        key = ComponentKey(kind, locale, tuple(brand_keys))
+        if kind == "each-chart":
+            chart = _each_chart_payload(
+                selected, tab, HOME_WINDOW_DEFAULT, locale, bucket_timezone="UTC",
+            )
+            data = {"brand": selected, "tab": tab, "chart": chart}
+        elif kind == "each-feed":
+            filters = {
+                "brands": [selected],
+                "window": HOME_WINDOW_DEFAULT,
+                "unsanctioned": "any",
+            }
+            rows, _, has_more, _ = _feed_page_wire(
+                locale=locale,
+                window_days=HOME_WINDOW_DEFAULT,
+                filters=filters,
+                now=now,
+                brand_nickname=selected,
+                include_geography=True,
+            )
+            packed = _pack_prepared_feed_payload(
+                key, now, rows, has_more=has_more, promotion="any",
+            )
+            data = {**packed, "brand": selected}
+        else:
+            raise ValueError(f"Unsupported prepared Each component {kind}")
+        entries.append((locale, key, data, None))
+    return entries
+
+
+def build_prepared_each(kind, locale, now):
+    entries = build_prepared_each_locales(kind, (locale,), now)
+    if not entries:
+        return None
+    _, key, data, expiry = entries[0]
+    return key, data, expiry
+
+
+def _restore_prepared_each_chart(record, brand, tab, now):
+    from copy import deepcopy
+
+    if record is None or not record.cutoff <= now < record.valid_until:
+        return None
+    data = record.data
+    if (
+        not isinstance(data, dict)
+        or data.get("brand") != brand
+        or data.get("tab") != tab
+        or not isinstance(data.get("chart"), dict)
+    ):
+        return None
+    return deepcopy(data["chart"])
+
+
+def _restore_prepared_each_feed(record, brand, filters, locale, now):
+    if record is None or not isinstance(record.data, dict):
+        return None
+    if record.data.get("brand") != brand:
+        return None
+    normalized = _normalize_home_filters(filters)
+    return _restore_prepared_home_feed(record, normalized, locale, now, brand_scope=brand)
+
+
 def _restore_prepared_home_chart(
     record, brands, normalized, locale, now, generation=None, *, check_generation=True,
 ):
@@ -4790,24 +4863,64 @@ def dashboard_each(request: HttpRequest) -> HttpResponse:
     selected = request.GET.get("brand")
     if selected not in brand_keys:
         selected = brand_keys[0] if brand_keys else None
+    tabs = _each_tab_entries(locale)
+    selected_tab = request.GET.get("tab", "sentiment")
+    if selected_tab not in tabs:
+        selected_tab = next(iter(tabs), "sentiment")
     filters = {"brands": [selected] if selected else [], "window": window_days, "unsanctioned": "any"}
-    feed_rows, cursor, has_more, _ = _feed_page_wire(
-        locale=locale, window_days=window_days, filters=filters,
-        brand_nickname=selected, include_geography=True,
-    )
     summary_now = _dashboard_now()
-    pulse = _build_home_pulse_payload(
-        window_days, now=summary_now, brand_nicknames=tuple(brand_keys),
+    feed_rows = cursor = has_more = None
+    pulse = None
+    initial_each_chart = None
+
+    default_prepared_eligible = (
+        settings.PREPARED_READER_EACH_ENABLED
+        and selected is not None
+        and window_days == HOME_WINDOW_DEFAULT
+        and brand_keys
+        and selected == brand_keys[0]
+        and selected_tab == "sentiment"
     )
+    if default_prepared_eligible:
+        store = reader_store()
+        if store is not None:
+            open_keys = tuple(_open_home_brand_keys(brands))
+            home_chart_key = ComponentKey("home-chart", locale, open_keys)
+            each_chart_key = ComponentKey("each-chart", locale, tuple(brand_keys))
+            each_feed_key = ComponentKey("each-feed", locale, tuple(brand_keys))
+            records = store.read_many([home_chart_key, each_chart_key, each_feed_key], summary_now)
+            home_chart_rec = records.get(home_chart_key)
+            if (
+                home_chart_rec is not None
+                and isinstance(home_chart_rec.data, dict)
+                and isinstance(home_chart_rec.data.get("chart"), dict)
+                and isinstance(home_chart_rec.data["chart"].get("pulse"), dict)
+                and home_chart_rec.data.get("brands") == brands
+            ):
+                pulse = home_chart_rec.data["chart"]["pulse"]
+            initial_each_chart = _restore_prepared_each_chart(
+                records.get(each_chart_key), selected, selected_tab, summary_now,
+            )
+            restored_feed = _restore_prepared_each_feed(
+                records.get(each_feed_key), selected, filters, locale, summary_now,
+            )
+            if restored_feed is not None:
+                feed_rows, cursor, has_more, _ = restored_feed
+
+    if feed_rows is None:
+        feed_rows, cursor, has_more, _ = _feed_page_wire(
+            locale=locale, window_days=window_days, filters=filters,
+            brand_nickname=selected, include_geography=True,
+        )
+    if pulse is None:
+        pulse = _build_home_pulse_payload(
+            window_days, now=summary_now, brand_nicknames=tuple(brand_keys),
+        )
     from monitor.each_headline import headline_context
 
     headline = headline_context(
         brand=selected, window_days=window_days, locale=locale, now=summary_now,
     )
-    tabs = _each_tab_entries(locale)
-    selected_tab = request.GET.get("tab", "sentiment")
-    if selected_tab not in tabs:
-        selected_tab = next(iter(tabs), "sentiment")
     context = {
         "active_locale": locale, "is_zh_chrome": _is_zh_locale(locale),
         "is_ja_chrome": _is_ja_locale(locale), "app_name_zh": APP_DISPLAY_NAME_ZH,
@@ -4822,6 +4935,7 @@ def dashboard_each(request: HttpRequest) -> HttpResponse:
         "trend_narrative": headline["trend_narrative"],
         "selected_brand": selected, "selected_tab": selected_tab,
         "each_tabs": tabs,
+        "initial_each_chart": initial_each_chart,
     }
     return render(request, "monitor/dashboard_each.html", context)
 
@@ -4831,16 +4945,34 @@ def dashboard_each_chart_json(request: HttpRequest) -> JsonResponse:
     locale = _resolve_locale(request)
     brand = request.GET.get("brand", "")
     tab = request.GET.get("tab", "sentiment")
-    if brand not in {
-        item["nickname"] for item in _build_brands_context(locale, tracked_only=True)
-    }:
+    brands = _build_brands_context(locale, tracked_only=True)
+    brand_keys = [item["nickname"] for item in brands]
+    if brand not in set(brand_keys):
         return JsonResponse({"error": "invalid brand"}, status=400)
     if tab not in _each_tab_entries(locale):
         return JsonResponse({"error": "invalid tab"}, status=400)
     window_days = _resolve_home_window(request)
+    bucket_timezone = request.GET.get("tz", "UTC")
+    if (
+        settings.PREPARED_READER_EACH_ENABLED
+        and window_days == HOME_WINDOW_DEFAULT
+        and tab == "sentiment"
+        and bucket_timezone == "UTC"
+        and brand_keys
+        and brand == brand_keys[0]
+    ):
+        store = reader_store()
+        if store is not None:
+            now = _dashboard_now()
+            key = ComponentKey("each-chart", locale, tuple(brand_keys))
+            cached = _restore_prepared_each_chart(
+                store.read_many([key], now).get(key), brand, tab, now,
+            )
+            if cached is not None:
+                return JsonResponse(cached)
     return JsonResponse(_each_chart_payload(
         brand, tab, window_days, locale,
-        bucket_timezone=request.GET.get("tz", "UTC"),
+        bucket_timezone=bucket_timezone,
     ))
 
 
@@ -6057,8 +6189,6 @@ def _restore_prepared_home_feed(record, normalized, locale, now, *, brand_scope:
     if has_more:
         key, stamp = refs[-1]
         scope = _prepared_feed_cursor_scope(normalized, locale)
-        if brand_scope is not None:
-            scope = {**scope, "brand": brand_scope}
         next_cursor = _prepared_feed_cursor(cutoff, stamp, key, scope)
     return ordered, next_cursor, has_more, normalized
 
