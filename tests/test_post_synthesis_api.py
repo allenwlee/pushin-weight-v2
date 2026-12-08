@@ -211,3 +211,54 @@ def test_management_command_rejects_unknown_post_without_demand():
     with pytest.raises(CommandError, match="unknown post IDs"):
         call_command("request_post_synthesis", "missing")
     assert not PostSynthesisDemand.objects.exists()
+
+
+def test_mixed_reason_demands_dedupes_to_highest_priority_and_preserves_expiry(client):
+    from datetime import timedelta
+
+    p_vis = Post.objects.create(tweet_id="mix-vis", text="Visible post")
+    p_look = Post.objects.create(tweet_id="mix-look", text="Lookahead post")
+    p_dup = Post.objects.create(tweet_id="mix-dup", text="Duplicate post")
+
+    res = client.post(
+        "/api/v2/post-synthesis-demands/",
+        data=json.dumps({
+            "demands": [
+                {"post_id": p_look.pk, "reason": "lookahead"},
+                {"post_id": p_vis.pk, "reason": "visible"},
+                {"post_id": p_dup.pk, "reason": "lookahead"},
+                {"post_id": p_dup.pk, "reason": "expanded"},
+            ],
+            "poll_only": False,
+            "locale": "en",
+        }),
+        content_type="application/json",
+        secure=True,
+    )
+    assert res.status_code == 200
+    result_ids = [r["post_id"] for r in res.json()["results"]]
+    assert result_ids == [p_look.pk, p_vis.pk, p_dup.pk]
+
+    demands = {d.post_id: d for d in PostSynthesisDemand.objects.filter(post_id__in=result_ids)}
+    assert demands[p_look.pk].reason == "lookahead"
+    assert demands[p_vis.pk].reason == "visible"
+    assert demands[p_dup.pk].reason == "expanded"
+    # Visible/expanded keep longer expiry (~120m) than lookahead (~15m).
+    assert demands[p_vis.pk].expires_at > demands[p_look.pk].expires_at + timedelta(minutes=60)
+    assert demands[p_dup.pk].expires_at > demands[p_look.pk].expires_at + timedelta(minutes=60)
+
+
+def test_mixed_reason_demands_validation_rejects_bad_payloads(client):
+    for payload in (
+        {"demands": "not-a-list"},
+        {"demands": [{"post_id": "", "reason": "visible"}]},
+        {"demands": [{"post_id": "p1", "reason": "operator"}]},
+        {"demands": [{"post_id": f"p-{i}", "reason": "visible"} for i in range(21)]},
+    ):
+        res = client.post(
+            "/api/v2/post-synthesis-demands/",
+            data=json.dumps(payload),
+            content_type="application/json",
+            secure=True,
+        )
+        assert res.status_code == 400

@@ -6325,31 +6325,58 @@ def post_synthesis_demands(request: HttpRequest) -> JsonResponse:
         body = json.loads(request.body or b"{}")
     except (TypeError, ValueError):
         return JsonResponse({"error": "invalid JSON"}, status=400)
-    post_ids = body.get("post_ids") if isinstance(body, dict) else None
-    reason = body.get("reason", "visible") if isinstance(body, dict) else ""
-    poll_only = body.get("poll_only", False) if isinstance(body, dict) else False
-    requested_locale = body.get("locale") if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    poll_only = body.get("poll_only", False)
+    requested_locale = body.get("locale")
     locale = _normalize_locale(requested_locale if isinstance(requested_locale, str) else "en")
-    if (
-        not isinstance(post_ids, list)
-        or any(not isinstance(post_id, str) or not post_id for post_id in post_ids)
-    ):
-        return JsonResponse({"error": "post_ids must be a string array"}, status=400)
     if not isinstance(poll_only, bool):
         return JsonResponse({"error": "poll_only must be a boolean"}, status=400)
 
     from pathlib import Path
 
     from monitor.post_artifacts import read_post_content_many
-    from monitor.post_synthesis import request_post_synthesis
+    from monitor.post_synthesis import REASON_PRIORITY, request_post_synthesis
     from x_monitor.config import load_config
 
+    allowed_reasons = {"visible", "expanded", "lookahead"}
     config = load_config(Path("config.yaml")).synthesis
-    unique_ids = list(dict.fromkeys(post_ids))
+    reason_by_id: dict[str, str] = {}
+    unique_ids: list[str] = []
+
+    if "demands" in body:
+        demands = body.get("demands")
+        if not isinstance(demands, list):
+            return JsonResponse({"error": "demands must be an array"}, status=400)
+        for item in demands:
+            if not isinstance(item, dict):
+                return JsonResponse({"error": "each demand must be an object"}, status=400)
+            post_id = item.get("post_id")
+            item_reason = item.get("reason")
+            if not isinstance(post_id, str) or not post_id:
+                return JsonResponse({"error": "demand post_id must be a non-empty string"}, status=400)
+            if item_reason not in allowed_reasons:
+                return JsonResponse({"error": "unsupported reason"}, status=400)
+            if post_id not in reason_by_id:
+                unique_ids.append(post_id)
+                reason_by_id[post_id] = item_reason
+            elif REASON_PRIORITY[item_reason] > REASON_PRIORITY[reason_by_id[post_id]]:
+                reason_by_id[post_id] = item_reason
+    else:
+        post_ids = body.get("post_ids")
+        reason = body.get("reason", "visible")
+        if (
+            not isinstance(post_ids, list)
+            or any(not isinstance(post_id, str) or not post_id for post_id in post_ids)
+        ):
+            return JsonResponse({"error": "post_ids must be a string array"}, status=400)
+        if reason not in allowed_reasons:
+            return JsonResponse({"error": "unsupported reason"}, status=400)
+        unique_ids = list(dict.fromkeys(post_ids))
+        reason_by_id = {post_id: reason for post_id in unique_ids}
+
     if len(unique_ids) > config.demand_batch_limit:
         return JsonResponse({"error": "post_ids limit exceeded"}, status=400)
-    if reason not in {"visible", "expanded", "lookahead"}:
-        return JsonResponse({"error": "unsupported reason"}, status=400)
     # Charge the content-bearing request by row count. Status polls cost one
     # unit so the browser's bounded backoff can complete without exhausting
     # the same minute bucket merely by observing already-requested work.
@@ -6366,11 +6393,14 @@ def post_synthesis_demands(request: HttpRequest) -> JsonResponse:
     if allowed != set(unique_ids):
         return JsonResponse({"error": "post not visible"}, status=404)
     if not poll_only:
-        request_post_synthesis(
-            post_ids=unique_ids,
-            reason=reason,
-            config=config,
-        )
+        for group_reason in ("expanded", "visible", "lookahead"):
+            group_ids = [pid for pid in unique_ids if reason_by_id[pid] == group_reason]
+            if group_ids:
+                request_post_synthesis(
+                    post_ids=group_ids,
+                    reason=group_reason,
+                    config=config,
+                )
     projections = read_post_content_many(posts)
     inspected_at = django_timezone.now()
     enrichment_states = list(PostEnrichmentState.objects.filter(post_id__in=unique_ids).values(

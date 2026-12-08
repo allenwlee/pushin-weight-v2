@@ -65,6 +65,8 @@
   var synthesisFlushTimer = null;
   var synthesisPollTimers = [];
   var synthesisControllers = [];
+  var synthesisInFlightPriority = Object.create(null);
+  var SYNTHESIS_REASON_RANK = { lookahead: 1, visible: 2, expanded: 3 };
   var translationIntents = Object.create(null);
   var SYNTHESIS_POLL_DELAYS = [2000, 4000, 8000, 16000, 30000, 30000];
 
@@ -81,6 +83,7 @@
     synthesisLookaheadObserver = null;
     synthesisLookaheadCount = 0;
     synthesisQueues = { visible: {}, expanded: {}, lookahead: {} };
+    synthesisInFlightPriority = Object.create(null);
     if (synthesisFlushTimer != null) clearTimeout(synthesisFlushTimer);
     synthesisFlushTimer = null;
     synthesisPollTimers.forEach(clearTimeout);
@@ -130,10 +133,32 @@
     }
   }
 
-  function requestSynthesis(postIds, reason, generation, pollAttempt) {
-    if (!postIds.length || document.hidden || generation !== synthesisGeneration) return;
+  function requestSynthesis(postIds, reason, generation, pollAttempt, mixedDemands) {
+    var demands = Array.isArray(mixedDemands) ? mixedDemands : null;
+    if ((!demands || !demands.length) && (!postIds || !postIds.length)) return;
+    if (document.hidden || generation !== synthesisGeneration) return;
     var controller = typeof AbortController === 'undefined' ? null : new AbortController();
     if (controller) synthesisControllers.push(controller);
+    var tracked = [];
+    if (demands && demands.length && pollAttempt === 0) {
+      demands.forEach(function (item) {
+        var rank = SYNTHESIS_REASON_RANK[item.reason] || 0;
+        var prev = synthesisInFlightPriority[item.post_id] || 0;
+        if (rank > prev) synthesisInFlightPriority[item.post_id] = rank;
+        tracked.push({ post_id: item.post_id, rank: rank });
+      });
+    } else if (postIds && postIds.length && pollAttempt === 0) {
+      var singleRank = SYNTHESIS_REASON_RANK[reason] || 0;
+      postIds.forEach(function (pid) {
+        var prev = synthesisInFlightPriority[pid] || 0;
+        if (singleRank > prev) synthesisInFlightPriority[pid] = singleRank;
+        tracked.push({ post_id: pid, rank: singleRank });
+      });
+    }
+    var requestPayload = (demands && demands.length && pollAttempt === 0)
+      ? { demands: demands, poll_only: false, locale: currentLocale() }
+      : { post_ids: postIds, reason: reason, poll_only: pollAttempt > 0, locale: currentLocale() };
+    var pollReason = reason || (demands && demands.length ? demands[0].reason : 'visible');
     fetch('/api/v2/post-synthesis-demands/', {
       method: 'POST',
       credentials: 'same-origin',
@@ -142,12 +167,7 @@
         'Content-Type': 'application/json',
         'X-CSRFToken': csrfToken(),
       },
-      body: JSON.stringify({
-        post_ids: postIds,
-        reason: reason,
-        poll_only: pollAttempt > 0,
-        locale: currentLocale(),
-      }),
+      body: JSON.stringify(requestPayload),
     }).then(function (response) {
       if (!response.ok) throw new Error('synthesis request failed');
       return response.json();
@@ -162,13 +182,20 @@
           synthesisPollTimers = synthesisPollTimers.filter(function (item) {
             return item !== timer;
           });
-          requestSynthesis(pending, reason, generation, pollAttempt + 1);
+          requestSynthesis(pending, pollReason, generation, pollAttempt + 1);
         }, SYNTHESIS_POLL_DELAYS[pollAttempt]);
         synthesisPollTimers.push(timer);
       }
     }).catch(function () {
       // Feed content remains readable from source/literal text during outages.
     }).finally(function () {
+      if (generation === synthesisGeneration) {
+        tracked.forEach(function (entry) {
+          if ((synthesisInFlightPriority[entry.post_id] || 0) <= entry.rank) {
+            delete synthesisInFlightPriority[entry.post_id];
+          }
+        });
+      }
       if (!controller) return;
       synthesisControllers = synthesisControllers.filter(function (item) {
         return item !== controller;
@@ -180,12 +207,38 @@
     synthesisFlushTimer = null;
     if (document.hidden) return;
     var generation = synthesisGeneration;
+    var seen = Object.create(null);
+    var demands = [];
+    var lookaheadCount = 0;
+    var remaining = { expanded: {}, visible: {}, lookahead: {} };
     ['expanded', 'visible', 'lookahead'].forEach(function (reason) {
-      var cap = reason === 'lookahead' ? 10 : 20;
-      var ids = Object.keys(synthesisQueues[reason]).slice(0, cap);
-      synthesisQueues[reason] = {};
-      requestSynthesis(ids, reason, generation, 0);
+      var rank = SYNTHESIS_REASON_RANK[reason] || 0;
+      Object.keys(synthesisQueues[reason]).forEach(function (postId) {
+        if (seen[postId]) return;
+        if ((synthesisInFlightPriority[postId] || 0) >= rank) return;
+        if (reason === 'lookahead' && lookaheadCount >= 10) {
+          remaining[reason][postId] = true;
+          return;
+        }
+        if (demands.length >= 20) {
+          remaining[reason][postId] = true;
+          return;
+        }
+        seen[postId] = true;
+        if (reason === 'lookahead') lookaheadCount += 1;
+        demands.push({ post_id: postId, reason: reason });
+      });
     });
+    synthesisQueues = remaining;
+    if (demands.length) {
+      requestSynthesis(null, demands[0].reason, generation, 0, demands);
+    }
+    var hasOverflow = ['expanded', 'visible', 'lookahead'].some(function (r) {
+      return Object.keys(synthesisQueues[r]).length > 0;
+    });
+    if (hasOverflow && synthesisFlushTimer == null) {
+      synthesisFlushTimer = setTimeout(flushSynthesisQueues, 50);
+    }
   }
 
   function queueSynthesis(row, reason) {
@@ -195,6 +248,8 @@
         ) !== -1) return;
     var postId = row.getAttribute('data-tweet-id');
     if (!postId) return;
+    var rank = SYNTHESIS_REASON_RANK[reason] || 0;
+    if ((synthesisInFlightPriority[postId] || 0) >= rank) return;
     synthesisQueues[reason][postId] = true;
     if (synthesisFlushTimer == null) {
       synthesisFlushTimer = setTimeout(flushSynthesisQueues, 50);
