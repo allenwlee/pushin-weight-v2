@@ -24,7 +24,31 @@ Deploy compatible consumers before backfill/activation; keep legacy writers and
 tables during the seven-day rollback window. A shared-storage flag does not
 activate provider calls. Production controls remain independent of staging.
 
-Last verified against the Render account and Blueprint: 2026-08-27.
+Last verified against the Render account and Blueprint: 2026-12-08T12:35:00+09:00 (JST).
+
+## Render hub and pointers
+
+`docs/deploy/` is the front door for PushinWeight's Render topology, resource
+audits, and non-deploy Render actions. Existing runbooks, post-mortems, and
+Blueprints stay in their canonical homes and are linked here so references
+across tests, skills, and plans do not drift.
+
+| Subject | Authoritative path | Purpose |
+|---|---|---|
+| Production Blueprint | [`render.yaml`](../../render.yaml) | Declared production web, workers, crons, Key Value stores, and database (`pushinweight-benchmark` is currently configured via Render API rather than Blueprint) |
+| Staging Blueprint | [`render-staging.yaml`](../../render-staging.yaml) | Isolated `staging`-branch stack |
+| Shared build script | [`build.sh`](../../build.sh) | Production and staging build entry point |
+| Non-deploy Render action log | [`render-action-log.md`](render-action-log.md) | Append-only log of Render suspensions, resumes, deletions, ad-hoc services, and plan changes |
+| 2026-12-08 resource & cost audit | [`2026-12-08-123500-render-resource-audit.md`](2026-12-08-123500-render-resource-audit.md) | Full 38-resource inventory, published Render pricing notes, observed utilization, and open right-sizing options |
+| Harvest pause/resume & Render API notes | [`docs/operations/pause-and-resume-harvest-cron.md`](../operations/pause-and-resume-harvest-cron.md) | Live-operation continuity rule, harvest pause ledger, and Render REST API suspend/resume notes |
+| Staging snapshot refresh | [`docs/operations/staging-data-refresh.md`](../operations/staging-data-refresh.md) | Guarded production-to-staging database refresh procedure |
+| Staging harvester acceptance | [`docs/operations/2026-08-27-171845-staging-harvester-acceptance.md`](../operations/2026-08-27-171845-staging-harvester-acceptance.md) | Bounded staging harvest contract and production continuity ledger |
+| GDPx benchmark cron activation | [`docs/operations/2026-11-27-175954-gdpx-collection-activation.md`](../operations/2026-11-27-175954-gdpx-collection-activation.md) | Managing `--contract` arguments on `pushinweight-benchmark` |
+| Production dump log | [`docs/operations/prod-dump-log.md`](../operations/prod-dump-log.md) | Recorded production database dump operations |
+| Blueprint sync gotcha | [`docs/solutions/workflow-issues/2026-10-27-184738-render-blueprint-sync-overwrites-release-holds.md`](../solutions/workflow-issues/2026-10-27-184738-render-blueprint-sync-overwrites-release-holds.md) | How Render Blueprint sync overwrites manual release holds |
+| Shadow DB restore & cutover | [`docs/solutions/operations/render-shadow-restore-and-cutover.md`](../solutions/operations/render-shadow-restore-and-cutover.md) | PostgreSQL shadow restore and cutover procedure |
+| Large dump restore via S3 | [`docs/solutions/data-migration/restore-large-pg-dump-to-render-via-s3-multipart.md`](../solutions/data-migration/restore-large-pg-dump-to-render-via-s3-multipart.md) | Restoring large PostgreSQL dumps to Render |
+| Render topology tests | [`tests/test_render_headline_topology.py`](../../tests/test_render_headline_topology.py), [`tests/test_job_source_render_config.py`](../../tests/test_job_source_render_config.py), [`tests/ollija/test_render_staging_topology.py`](../../tests/ollija/test_render_staging_topology.py), [`tests/test_staging_harvest_runbook.py`](../../tests/test_staging_harvest_runbook.py) | Automated checks on `render.yaml`, `render-staging.yaml`, and this runbook |
 
 The isolated owner-review stack is defined separately in
 `render-staging.yaml`. It contains a web service, dormant/manual harvester,
@@ -163,22 +187,82 @@ runbook rather than duplicated here.
 
 ## Deployed reality
 
-Production harvesting is synchronous and has one scheduler:
+Verified live against the Render workspace (`tea-d5o7n0mr433s73fubbmg`) on
+`2026-12-08T12:35:00+09:00` (38 total resources across production, staging,
+orphans, and other projects). Production harvesting is synchronous and has one
+scheduler.
 
-| Resource | Current role |
-|---|---|
-| `pushinweight-web` | Django/Gunicorn dashboard |
-| `pushinweight-harvest` | Render cron, `*/15 * * * *`, `python manage.py run_cycle --scheduled` |
-| `pushinweight-db-shadow` | PostgreSQL used by the deployed web/cron services |
-| `pushinweight-headlines-broker` | Available owned Key Value broker for `trend-narratives` |
-| `pushinweight-headlines` | Active queue-only worker for `trend-narratives`, concurrency/prefetch one |
-| `pushinweight-synthesis` | PostgreSQL-only worker for demand-triggered trilingual post synthesis |
-| legacy `pushinweight-worker` | Suspended; old SHA; do not reactivate |
-| legacy `pushinweight-beat` | Suspended; old SHA; do not reactivate |
+### Active production resources (13)
+
+| Resource | ID | Type / Plan | Current role |
+|---|---|---|---|
+| `pushinweight-web` | `srv-d9go2breo5us73cg6vqg` | Web / Starter | Django/Gunicorn dashboard (`WEB_CONCURRENCY=2`) |
+| `pushinweight-db-shadow` | `dpg-d9koekqjobas73fvjqng-a` | Postgres 18 / `1c-2g` + 70 GB | Authoritative production PostgreSQL (`pushinweight_shadow`) |
+| `pushinweight-headlines-broker` | `red-d9u4mie417fc73fo5kk0` | Key Value / Starter | Owned persistent Key Value broker for Celery queues (`trend-narratives`, `graphics-creation`, `graphics-review`) |
+| `pushinweight-prepared-readers` | `red-dc8l2rdg1s2s73aanua0` | Key Value / Starter | Isolated Key Value store for prepared public reader caches |
+| `pushinweight-enrichment` | `srv-dbfvnouc6qcc73drsfdg` | Worker / Starter | Dedicated `run_enrichment_worker --json` worker |
+| `pushinweight-headlines` | `srv-d9ufj4e417fc73d93g20` | Worker / Starter | Queue-only Celery worker for `trend-narratives` (`--concurrency=1 --prefetch-multiplier=1`; also carries Chatter, product-release acquisition/recovery, and editorial tasks) |
+| `pushinweight-synthesis` | `srv-dao7hrjtqb8s73e7c3g0` | Worker / Starter | PostgreSQL-only worker for demand-triggered trilingual post synthesis |
+| `pushinweight-harvest` | `crn-d9gv94o4n6ts739tqaug` | Cron / Starter | `*/15 * * * *`, `python manage.py run_cycle --scheduled` |
+| `pushinweight-home-counts` | `crn-dbc33qhsrm7s739g28dg` | Cron / Starter | `7,22,37,52 * * * *`, `python manage.py refresh_home_counts` |
+| `pushinweight-provider-announcements` | `crn-dc1suinf3r2c73dm9e2g` | Cron / Starter | `*/15 * * * *`, `python manage.py poll_x_provider_announcements --interval-minutes 15` |
+| `pushinweight-finance-trend-summary` | `crn-dcb7itivcj2c73cbt7tg` | Cron / Starter | `10 * * * *`, `python manage.py enqueue_finance_trend_summary` |
+| `pushinweight-benchmark` | `crn-db3lm2ui0phs73amjs30` | Cron / Starter | `0 * * * *`, `collect_benchmark_due` (configured via Render API, not yet in `render.yaml`) |
+| `pushinweight-jobs` | `crn-dao7hrjtqb8s73e7c3gg` | Cron / Starter | `17 */6 * * *`, `python manage.py sync_job_sources` |
+
+### Temporarily suspended production workers (3)
+
+| Resource | ID | Type / Plan | Current state |
+|---|---|---|---|
+| `pushinweight-graphics-a` | `srv-dbonqbnf3r2c73bpf660` | Worker / Starter | Suspended `2026-12-08` pending graphics crash-loop fixes (see [`render-action-log.md`](render-action-log.md)) |
+| `pushinweight-graphics-b` | `srv-dbonqbnf3r2c73bpf670` | Worker / Starter | Suspended `2026-12-08` pending graphics crash-loop fixes |
+| `pushinweight-graphics-review` | `srv-dbonqbnf3r2c73bpf66g` | Worker / Starter | Suspended `2026-12-08` pending graphics crash-loop fixes |
+
+### Suspended shared staging, legacy, orphan, and other-project resources (22)
+
+- **Shared staging stack (11 — suspended at rest between rehearsals as of `2026-12-08`):** `pushinweight-staging-web` (`srv-d9vb8t49v7es738lf2ng`, 1 GB disk `g1-staff-media-staging`), `pushinweight-staging-headlines` (`srv-da7vrdqd0e5s739uvcsg`), `pushinweight-staging-enrichment` (`srv-dbftg9ec6qcc73dkgm1g`), `pushinweight-staging-graphics-a` (`srv-dbonbm7f3r2c73bo0lg0`), `pushinweight-staging-graphics-b` (`srv-dbonbm7f3r2c73bo0lh0`), `pushinweight-staging-graphics-review` (`srv-dbonbm7f3r2c73bo0lgg`), `pushinweight-staging-synthesis` (`srv-dai099u7bikc73e14chg`), `pushinweight-staging-harvest` (`crn-da7vrdqd0e5s739uvcs0`), `pushinweight-staging-jobs` (`crn-dain9moae00c73f7d73g`), `pushinweight-staging-db` (`dpg-d9vb8ds9v7es738lepsg-a`), and `pushinweight-staging-headlines-broker` (`red-da7vqpqd0e5s739uu4ug`).
+- **Retired legacy production services (2 — do not reactivate):** legacy `pushinweight-worker` (`srv-d9go2breo5us73cg6vr0`, suspended; old SHA; do not reactivate) and legacy `pushinweight-beat` (`srv-d9go2breo5us73cg6vrg`, suspended; old SHA; do not reactivate).
+- **Orphaned one-off resources (5 — 4 paid suspended `2026-12-08` awaiting deletion decision; 1 free DB active):** `pw-official-queue-resume-20261119` (`srv-dbv5d4psrm7s73bfmdvg`), `pw-official-ingest-stage-20261120` (`srv-dc05gtt9fdbs73cjtom0`), `pushinweight-save-person-job-staging-20261109` (`dpg-dbona93m8hqs73ef70mg-a`), `xbackfiller-db` (`dpg-dbfemu2vcj2c73fsafe0-a`), and free Postgres `pw-official-ingest-stage-20261120` (`dpg-dc05dj6c6qcc73b67rc0-a`).
+- **Other project in workspace (`scrolls`, 4):** `scrolls` (`srv-d5o82j24d50c73c4f7o0`, suspended), `scrolls-worker` (`srv-d5o82j24d50c73c4f7ng`, suspended), `scrolls-db` (`dpg-d5o829q4d50c73c4f230-a`, suspended, 15 GB disk), and `scrolls-redis` (`red-d5o829q4d50c73c4f21g`, free, available).
 
 `monitor/tasks.py` and old documentation previously implied that Celery beat
 scheduled harvesting. It does not. Render cron is authoritative; production
 must have exactly one active harvest scheduler and zero active beat services.
+
+## Suspend and resume commands
+
+Live-operation continuity applies to production harvesting and live collection:
+do not suspend `pushinweight-harvest` or other live collection/worker services
+without an explicit owner order, and record any non-deploy Render state change
+in [`render-action-log.md`](render-action-log.md) (plus
+[`docs/operations/pause-and-resume-harvest-cron.md`](../operations/pause-and-resume-harvest-cron.md)
+for any harvest outage or pause).
+
+- **Inspect all workspace resources (read-only):**
+  ```bash
+  render services -o json
+  ```
+- **Suspend or resume Postgres and Key Value (Render CLI, reversible; preserves Postgres data on disk):**
+  ```bash
+  render postgres suspend <dpg-id> --confirm
+  render postgres resume <dpg-id> --confirm
+  render keyvalues suspend <red-id> --confirm
+  render keyvalues resume <red-id> --confirm
+  ```
+- **Suspend web services, workers, and cron jobs (Render REST API — `render services` CLI has no `suspend` subcommand):**
+  ```bash
+  curl -X POST \
+    -H "Authorization: Bearer $RENDER_API_KEY" \
+    -H "Accept: application/json" \
+    -H "Content-Type: application/json" \
+    "https://api.render.com/v1/services/<srv-or-crn-id>/suspend" \
+    -d '{}'
+  ```
+  Verify `"suspended": "suspended"` via `render services -o json`. To resume a
+  suspended web service, worker, or cron job, use the Render Dashboard or
+  `POST /v1/services/<srv-or-crn-id>/resume` (do not send `{"suspend":"no"}` to
+  `/suspend`, which returns HTTP 200 without un-suspending). Never print or
+  commit Render API tokens.
 
 ## Hourly Finance Trend Summary
 
