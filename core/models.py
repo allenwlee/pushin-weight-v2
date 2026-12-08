@@ -2114,6 +2114,11 @@ class Post(models.Model):
             models.Index(
                 fields=["created_at_epoch"], name="idx_posts_created_at_epoch"
             ),
+            models.Index(
+                fields=["in_reply_to_id"],
+                name="idx_posts_in_reply_to_id",
+                condition=models.Q(in_reply_to_id__isnull=False),
+            ),
         ]
         ordering = ["-created_at"]
 
