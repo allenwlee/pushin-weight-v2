@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -12,7 +14,7 @@ from psycopg import sql
 from .collection_storage import OWNED_TABLES as COLLECTION_OWNED_TABLES
 from .policy import PostWindowPolicy, RefreshPolicy
 
-STREAM_STATEMENT_TIMEOUT_MS = 600_000
+STREAM_STATEMENT_TIMEOUT_MS = 1_800_000
 
 # All 25 post-windowed tables and how each relates to retained_posts(tweet_id).
 _DIRECT_POST_ID_TABLES = frozenset(
@@ -1234,6 +1236,8 @@ def stream_windowed_tables(
     source_tables = frozenset(columns_by_table)
 
     def _copy_one(table: str, select_sql: sql.Composable, columns: Sequence[str]) -> None:
+        t0 = time.monotonic()
+        total_bytes = 0
         copy_out = sql.SQL("COPY ({query}) TO STDOUT (FORMAT BINARY)").format(
             query=select_sql
         )
@@ -1245,7 +1249,13 @@ def stream_windowed_tables(
         )
         with source_cursor.copy(copy_out) as src_copy, target_cursor.copy(copy_in) as dst_copy:
             for chunk in src_copy:
+                total_bytes += len(chunk)
                 dst_copy.write(chunk)
+        print(
+            f"[staging_refresh] copy_done table={table} bytes={total_bytes} elapsed_s={time.monotonic() - t0:.1f}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if policy.post_window is not None and cutoff is not None:
         pinned_obs = compute_pinned_observation_post_ids(

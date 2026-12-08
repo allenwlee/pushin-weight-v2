@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol, Self
@@ -47,6 +48,10 @@ def admin_connection_parameters(database_url: str) -> dict[str, str]:
     if not parameters.get("host") or not parameters.get("user"):
         raise DatabaseLockError("database_url_invalid")
     parameters["dbname"] = "postgres"
+    parameters.setdefault("keepalives", "1")
+    parameters.setdefault("keepalives_idle", "30")
+    parameters.setdefault("keepalives_interval", "10")
+    parameters.setdefault("keepalives_count", "5")
     return parameters
 
 
@@ -70,21 +75,36 @@ def acquire_enrichment_coordination_lock(
     """Workers share this gate; database refresh must acquire it exclusively."""
     keys = _coordination_lock_keys("enrichment", environment)
     suffix = "_shared" if shared else ""
+    parameters: dict[str, Any] = admin_connection_parameters(database_url)
     try:
-        with connect(**admin_connection_parameters(database_url), autocommit=True) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(f"SELECT pg_try_advisory_lock{suffix}(%s, %s)", list(keys))
-                if not cursor.fetchone()[0]:
-                    raise DatabaseLockError("enrichment_refresh_lock_unavailable")
-            try:
-                yield connection
-            finally:
-                with connection.cursor() as cursor:
-                    cursor.execute(f"SELECT pg_advisory_unlock{suffix}(%s, %s)", list(keys))
-    except DatabaseLockError:
-        raise
+        connection = connect(**parameters, autocommit=True)
     except Exception as exc:
         raise DatabaseLockError("enrichment_refresh_lock_failed") from exc
+
+    acquired = False
+    with connection:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(f"SELECT pg_try_advisory_lock{suffix}(%s, %s)", list(keys))
+                row = cursor.fetchone()
+                acquired = bool(row and row[0])
+                if not acquired:
+                    raise DatabaseLockError("enrichment_refresh_lock_unavailable")
+        except DatabaseLockError:
+            raise
+        except Exception as exc:
+            raise DatabaseLockError("enrichment_refresh_lock_failed") from exc
+
+        try:
+            yield connection
+        finally:
+            if acquired:
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute(f"SELECT pg_advisory_unlock{suffix}(%s, %s)", list(keys))
+                except Exception as exc:
+                    if sys.exc_info()[1] is None:
+                        raise DatabaseLockError("enrichment_refresh_lock_failed") from exc
 
 
 def _coordination_lock_keys(kind: str, environment: str) -> tuple[int, int]:
@@ -145,7 +165,8 @@ def acquire_harvest_coordination_lock(
                     with connection.cursor() as cursor:
                         cursor.execute("SELECT pg_advisory_unlock(%s, %s)", list(keys))
                 except Exception as exc:
-                    raise DatabaseLockError("harvest_lock_release_failed") from exc
+                    if sys.exc_info()[1] is None:
+                        raise DatabaseLockError("harvest_lock_release_failed") from exc
 
 
 @contextmanager
@@ -186,7 +207,8 @@ def acquire_synthesis_coordination_lock(
                     with connection.cursor() as cursor:
                         cursor.execute("SELECT pg_advisory_unlock(%s, %s)", list(keys))
                 except Exception as exc:
-                    raise DatabaseLockError("synthesis_lock_release_failed") from exc
+                    if sys.exc_info()[1] is None:
+                        raise DatabaseLockError("synthesis_lock_release_failed") from exc
 
 
 @contextmanager
@@ -243,4 +265,5 @@ def acquire_cluster_lock(
                     with connection.cursor() as cursor:
                         cursor.execute("SELECT pg_advisory_unlock(%s)", [lock_id])
                 except Exception as exc:
-                    raise DatabaseLockError("cluster_lock_release_failed") from exc
+                    if sys.exc_info()[1] is None:
+                        raise DatabaseLockError("cluster_lock_release_failed") from exc

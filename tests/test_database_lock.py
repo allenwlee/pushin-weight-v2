@@ -11,6 +11,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from scripts.database_lock import (
     DatabaseLockError,
     acquire_cluster_lock,
+    acquire_enrichment_coordination_lock,
     acquire_harvest_coordination_lock,
     acquire_synthesis_coordination_lock,
     admin_connection_parameters,
@@ -304,3 +305,23 @@ def test_invalid_connection_never_exposes_the_url() -> None:
         admin_connection_parameters(secret_url)
 
     assert secret_url not in str(exc_info.value)
+
+
+def test_enrichment_coordination_lock_propagates_inner_exception() -> None:
+    operations: list[Operation] = []
+    connect = FakeConnect(operations)
+
+    with (
+        pytest.raises(RuntimeError, match="^inner_refresh_failure$"),
+        acquire_enrichment_coordination_lock(
+            "postgresql://reader:secret@cluster.example/application",
+            environment="staging",
+            connect=connect,
+        ),
+    ):
+        operations.append("critical")
+        raise RuntimeError("inner_refresh_failure")
+
+    assert operations[0] == "connect"
+    assert "critical" in operations
+    assert operations[-1] == "close"

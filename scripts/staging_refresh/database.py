@@ -834,8 +834,13 @@ class PsycopgSnapshotAdapter:
 
     @contextmanager
     def exported_snapshot(self, database_url: str) -> Iterator[SourceCensus]:
+        connect_kwargs: dict[str, Any] = {"autocommit": True}
+        if self.connect is psycopg.connect:
+            connect_kwargs.update(
+                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5
+            )
         with (
-            self.connect(database_url, autocommit=True) as connection,
+            self.connect(database_url, **connect_kwargs) as connection,
             connection.cursor() as cursor,
         ):
             cursor.execute(
@@ -1536,8 +1541,17 @@ class PsycopgSnapshotAdapter:
         census: SourceCensus,
     ) -> dict[str, tuple[int, bool]]:
         target_params = self._candidate_parameters(target_url, shadow_name)
+        source_kwargs: dict[str, Any] = {"autocommit": True}
+        if self.connect is psycopg.connect:
+            source_kwargs.update(
+                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5
+            )
+            target_params.setdefault("keepalives", "1")
+            target_params.setdefault("keepalives_idle", "30")
+            target_params.setdefault("keepalives_interval", "10")
+            target_params.setdefault("keepalives_count", "5")
         with (
-            self.connect(source_url, autocommit=True) as source_conn,
+            self.connect(source_url, **source_kwargs) as source_conn,
             source_conn.cursor() as source_cursor,
         ):
             source_cursor.execute(
@@ -1847,6 +1861,11 @@ class SnapshotRestoreEngine:
                 dump_result = self._run(dump_command, environment=source_env)
                 if dump_result.returncode != 0:
                     raise RefreshError("pg_dump_failed")
+                print(
+                    f"[staging_refresh] stage=pg_dump_done bytes={artifact_path.stat().st_size}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 mode = stat.S_IMODE(artifact_path.stat().st_mode)
                 if mode != 0o600:
                     raise RefreshError("dump_permissions_invalid")
@@ -1887,7 +1906,8 @@ class SnapshotRestoreEngine:
                     pre_data_cmd, environment=target_env, timeout_seconds=60 * 30
                 )
                 if pre_result.returncode != 0:
-                    raise RefreshError("pg_restore_failed")
+                    raise RefreshError("pg_restore_pre_data_failed")
+                print("[staging_refresh] stage=pre_data_done", file=sys.stderr, flush=True)
 
                 sequence_states = self.adapter.stream_windowed_tables(
                     self.source_url,
@@ -1895,6 +1915,7 @@ class SnapshotRestoreEngine:
                     name,
                     census,
                 )
+                print("[staging_refresh] stage=stream_done", file=sys.stderr, flush=True)
 
             # Production snapshot and cluster_lock are now released before slow
             # full-table data restore, FK cleanup, and post-data index/FK builds.
@@ -1918,7 +1939,8 @@ class SnapshotRestoreEngine:
                 data_cmd, environment=target_env, timeout_seconds=60 * 30
             )
             if data_result.returncode != 0:
-                raise RefreshError("pg_restore_failed")
+                raise RefreshError("pg_restore_data_failed")
+            print("[staging_refresh] stage=data_done", file=sys.stderr, flush=True)
 
             self.adapter.apply_sequence_states(self.target_url, name, sequence_states)
             self.adapter.cleanup_shadow_pre_post_data(
@@ -1926,6 +1948,7 @@ class SnapshotRestoreEngine:
                 name,
                 census.copied_to_excluded_nullable_fks,
             )
+            print("[staging_refresh] stage=cleanup_done", file=sys.stderr, flush=True)
 
             post_data_cmd = [
                 self._executables["pg_restore"],
@@ -1942,7 +1965,8 @@ class SnapshotRestoreEngine:
                 post_data_cmd, environment=target_env, timeout_seconds=60 * 60
             )
             if post_result.returncode != 0:
-                raise RefreshError("pg_restore_failed")
+                raise RefreshError("pg_restore_post_data_failed")
+            print("[staging_refresh] stage=post_data_done", file=sys.stderr, flush=True)
             return ShadowCandidate(name=name, marker=marker, artifact=artifact)
         except BaseException:
             if created and name is not None and marker is not None:
