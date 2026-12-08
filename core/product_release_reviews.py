@@ -19,12 +19,60 @@ REASON = "Ordinary intake conclusion"
 _INACTIVE = {"non_release", "scam", "superseded"}
 
 
+_SENTENCE_PUNCT = ("。", "，", "！", "？", "；", "\n", "\r", "→")
+_NUMBERED_LIST_LINE = re.compile(r"(?m)^\s*(?:\d+[.)、]|[1-9]\ufe0f?\u20e3)\s+")
+_CASUAL_USAGE_REPLY = re.compile(
+    r"\b(?:i\s+used|i\s+use|i've\s+been\s+using|if\s+this\s+helps)\b",
+    re.IGNORECASE,
+)
+_RELEASE_VERB = re.compile(
+    r"\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|ship(?:ped|ping)?|open[- ]?sourc(?:e|ed|ing)|"
+    r"announc(?:e|ed|ing)|introduc(?:e|ed|ing)|unveil(?:ed|ing)?)\b|发布|开源|推出|公開|リリース",
+    re.IGNORECASE,
+)
+
+
+def _is_sentence_like_name(name):
+    """True when text looks like a prose sentence/clause rather than an offering name."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return True
+    if any(ch in cleaned for ch in _SENTENCE_PUNCT):
+        return True
+    if len(cleaned) > 64 or len(cleaned.split()) > 10:
+        return True
+    return False
+
+
+def _is_non_release_listicle_or_casual_reply(anchor, finding, product):
+    """Guard provisional intake cards against listicle roundups and casual usage replies."""
+    if product is not None or anchor is None:
+        return False
+    source = getattr(anchor, "event_dossier_source", None)
+    post = getattr(source, "post", None) if source is not None else None
+    post_text = (getattr(post, "text", None) or "").strip()
+    if not post_text:
+        return False
+    assertion = (anchor.assertion_text or "").strip()
+    if (
+        len(_NUMBERED_LIST_LINE.findall(post_text)) >= 3
+        and _NUMBERED_LIST_LINE.match(assertion)
+        and finding.get("novelty") == "availability_update"
+    ):
+        return True
+    is_reply = bool(getattr(post, "in_reply_to_id", None)) or post_text.startswith("@")
+    if is_reply and _CASUAL_USAGE_REPLY.search(post_text) and not _RELEASE_VERB.search(post_text):
+        return True
+    return False
+
+
 def qualified_product_name(finding, anchor, product=None):
     """Best offering name for a review or edge: prefer a resolved Product's display name
-    when the finding's literal name is descriptive/unqualified or a bare suffix of it."""
+    when the finding's literal name is descriptive/unqualified or a bare suffix of it.
+
+    Never falls back to ``anchor.assertion_text`` (which holds the full change statement).
+    """
     name = (finding.get("observed_name") or "").strip()
-    if not name:
-        name = (anchor.assertion_text or "").strip()
     if product is not None:
         display = (product.display_name or "").strip()
         if display:
@@ -38,7 +86,7 @@ def qualified_product_name(finding, anchor, product=None):
                 and re.search(rf"(?<![0-9a-z]){re.escape(name)}$", display, re.IGNORECASE)
             ):
                 return display
-    return name or anchor.assertion_text
+    return name
 
 
 def offering_name_and_variant(finding, anchor, *, product=None):
@@ -58,21 +106,34 @@ def offering_name_and_variant(finding, anchor, *, product=None):
     return name, variant
 
 
-def issuer_company(product, finding):
+def issuer_company(product, finding, *, anchor=None):
     """The issuing company along the stored ownership chain, or None.
 
     Smart-Connector maintains brand ownership (``brands_companies``); this reads it. The
     brand comes from the resolved Product, else from the finding's verified brand
-    attribution. Exactly one owning company is required; the provisional state never
-    claims confirmed ownership (``review_release`` demands proof only for ``confirmed``).
+    attribution, else from the anchor's host-guarded source brand. Collapses duplicate
+    underscore/hyphen company nickname aliases (e.g. ``inclusion_ai`` vs ``inclusionai``)
+    when they denote the same owning company.
     """
     from core.models import BrandCompany
 
-    brand_id = (product.brand_id if product else None) or finding.get("brand_id") or None
+    brand_id = (
+        (product.brand_id if product else None)
+        or finding.get("brand_id")
+        or (anchor.reported_brand_id if anchor is not None else None)
+        or None
+    )
     if not brand_id:
         return None
-    owners = list(BrandCompany.objects.filter(brand_id=brand_id).values_list("company_id", flat=True)[:2])
-    return owners[0] if len(owners) == 1 else None
+    owners = list(BrandCompany.objects.filter(brand_id=brand_id).values_list("company_id", flat=True)[:5])
+    if not owners:
+        return None
+    if len(owners) == 1:
+        return owners[0]
+    normalized = {re.sub(r"[^0-9a-z]+", "", o.lower()): o for o in owners}
+    if len(normalized) == 1:
+        return brand_id if brand_id in owners else sorted(owners)[0]
+    return None
 
 
 def canonical_claim(claim, dossier):
@@ -204,6 +265,10 @@ def record_intake_conclusion(*, dossier, anchor, finding, product, identity_clai
     if previous and previous.evidence_cutoff_at > cutoff:
         cutoff = previous.evidence_cutoff_at
     name, variant = offering_name_and_variant(finding, anchor, product=product)
+    if not name or (product is None and _is_sentence_like_name(name)):
+        return None
+    if _is_non_release_listicle_or_casual_reply(anchor, finding, product):
+        return None
     release = ProductReleaseInput(
         observed_name=name,
         product_key=product.product_key if product else None,
@@ -211,7 +276,7 @@ def record_intake_conclusion(*, dossier, anchor, finding, product, identity_clai
         variant=variant,
         native_identifier=(product.repo_id or None) if product else None,
         availability_state="available" if available else "unknown",
-        release_issuer_company_id=issuer_company(product, finding),
+        release_issuer_company_id=issuer_company(product, finding, anchor=anchor),
     )
     try:
         return review_release(

@@ -347,13 +347,21 @@ def link_sibling_descriptions(product, anchor, finding):
 # --- gap triage and the delayed re-check -----------------------------------------------
 
 
-def expected_open_weights(dossier, finding):
-    """Evidence that this model's weights are expected publicly: a stated date or brand history.
+_OPEN_WEIGHTS_HINT = re.compile(
+    r"\b(?:open[- ]?weights?|open[- ]?models?|hugging\s*face|apache[- ]?2\.0|mit\s+licen[sc]e|under\s+mit)\b"
+    r"|オープンモデル|重み(?:とコード|・|が公開|を公開)|开源权重|权重.*(?:放|公开|停)",
+    re.IGNORECASE,
+)
+
+
+def expected_open_weights(dossier, finding, *, product=None, anchor=None):
+    """Evidence that this model's weights are expected publicly: a stated date, brand/company
+    HF catalog history, or an explicit open-weights / HF / permissive-license statement.
 
     Returns ``(reason, stated_date)``; ``stated_date`` is the first day of a source-stated
     month or the stated day, else None. Returns ``(None, None)`` when nothing supports it.
     """
-    from core.models import EventDossierClaim, Product
+    from core.models import BrandCompany, EventDossierClaim, Product
 
     stated = (
         EventDossierClaim.objects.filter(
@@ -371,11 +379,30 @@ def expected_open_weights(dossier, finding):
             return "source states a weights month", date(row["effective_year"], row["effective_month"], 1)
         if row["effective_year"]:
             return "source states a weights year", date(row["effective_year"], 1, 1)
-    brand_id = finding.get("brand_id")
+    brand_id = (
+        finding.get("brand_id")
+        or (product.brand_id if product is not None else None)
+        or (anchor.reported_brand_id if anchor is not None else None)
+    )
     if brand_id:
-        history = Product.objects.filter(brand_id=brand_id, repo_id__isnull=False).exclude(repo_id="").count()
+        brand_ids = {brand_id}
+        company_ids = list(BrandCompany.objects.filter(brand_id=brand_id).values_list("company_id", flat=True))
+        if company_ids:
+            brand_ids.update(
+                BrandCompany.objects.filter(company_id__in=company_ids).values_list("brand_id", flat=True)
+            )
+        history = Product.objects.filter(brand_id__in=brand_ids, repo_id__isnull=False).exclude(repo_id="").count()
         if history:
             return f"brand {brand_id} has {history} public Hugging Face repositories in the catalog", None
+    texts = [
+        a.get("assertion_text") or a.get("source_excerpt") or ""
+        for a in (finding.get("assertions") or ())
+        if isinstance(a, dict)
+    ]
+    if anchor is not None and anchor.assertion_text:
+        texts.append(anchor.assertion_text)
+    if any(_OPEN_WEIGHTS_HINT.search(t) for t in texts if t):
+        return "source explicitly describes open weights, Hugging Face release, or permissive model license", None
     return None, None
 
 
@@ -429,7 +456,7 @@ def triage(dossier, anchor, finding, product):
         # a name search would duplicate or contradict it.
         gaps["repository"] = ("blocked", "the source names a repository; the exact acquisition path owns it")
     else:
-        reason, stated = expected_open_weights(dossier, finding)
+        reason, stated = expected_open_weights(dossier, finding, product=product, anchor=anchor)
         brand_id = (
             finding.get("brand_id")
             or (product.brand_id if product is not None else None)
@@ -449,13 +476,14 @@ def triage(dossier, anchor, finding, product):
     return gaps
 
 
-def search_term(finding, product):
+def search_term(finding, product, *, anchor=None):
     """The name a bounded search may use: a confirmed or corroborated name, never a bare token."""
     name = " ".join((finding.get("observed_name") or "").split())
     if product is not None and product.display_name:
         return product.display_name
+    brand_id = finding.get("brand_id") or (anchor.reported_brand_id if anchor is not None else None)
     if is_bare_token(name):
-        label = brand_label(finding.get("brand_id")) if finding.get("brand_id") else None
+        label = brand_label(brand_id) if brand_id else None
         if not label:
             return None
         name = f"{label} {name}"
@@ -492,10 +520,10 @@ def schedule_recheck(dossier, anchor, finding, product, *, now=None):
     from core.product_release_acquisition import link_claim_to_job
 
     now = now or timezone.now()
-    term = search_term(finding, product)
+    term = search_term(finding, product, anchor=anchor)
     if not term:
         return None, None
-    _, stated = expected_open_weights(dossier, finding)
+    _, stated = expected_open_weights(dossier, finding, product=product, anchor=anchor)
     due = recheck_due_at(anchor, stated, now=now)
     key = digest(["release-hf-name-search-v1", term])
     with transaction.atomic():

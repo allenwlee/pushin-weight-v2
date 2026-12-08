@@ -9,8 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 
 from django.db import connection, transaction
 from django.utils import timezone
@@ -334,7 +335,7 @@ def _reported_relationships(finding, passages):
 
 
 def _pulse_assertion(value):
-    from datetime import datetime
+    from datetime import date, datetime
 
     if not isinstance(value, dict) or set(value) != _PULSE_ASSERTION_FIELDS:
         raise ValueError("Invalid finding assertion")
@@ -481,28 +482,182 @@ def _prior_post_findings(source, revision, findings):
     return existing, prior
 
 
+_HOST_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:is\s+|are\s+)?(?:now\s+)?(?:live|available|hosted|running|deployed|accessible)\s+(?:on|in|via)\s+"
+    r"|上线(?:到[了]?|了)?\s*"
+    r"|登陆\s*"
+    r"|在\s*"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_host_only_mention(text, term):
+    """True when every mention of ``term`` in ``text`` is a third-party hosting phrase
+    (e.g. 'live on VivaReel', '上线 Renoise 了') rather than a publisher attribution."""
+    if not text or not term:
+        return False
+    matches = list(re.finditer(rf"(?<![0-9a-z]){re.escape(term)}(?![0-9a-z])", text, re.IGNORECASE))
+    if not matches:
+        return False
+    for m in matches:
+        before = text[max(0, m.start() - 40):m.start()]
+        if not _HOST_PREFIX_RE.search(before):
+            return False
+    return True
+
+
+_MULTILINGUAL_BRAND_HINTS = (
+    (re.compile(r"英伟达|エヌビディア|\bnvidia\b", re.IGNORECASE), ("nvidia", "nemo_megatron")),
+    (re.compile(r"蚂蚁百灵|inclusionai", re.IGNORECASE), ("inclusionai",)),
+    (re.compile(r"(?:阿里巴巴|阿里|\balibaba\b)", re.IGNORECASE), ("wan", "qwen")),
+    (re.compile(r"\bcohere\b", re.IGNORECASE), ("cohere",)),
+    (re.compile(r"\bminimax\b", re.IGNORECASE), ("minimax",)),
+    (re.compile(r"\bmeta\b", re.IGNORECASE), ("llama",)),
+    (re.compile(r"华为|\bhuawei\b", re.IGNORECASE), ("huawei",)),
+    (re.compile(r"\bmicrosoft\b|微软", re.IGNORECASE), ("microsoft",)),
+)
+_HF_OWNER_URL_RE = re.compile(r"https?://huggingface\.co/([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+", re.IGNORECASE)
+
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
+    "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_FULL_DATE_RE = re.compile(
+    r"(?:(?P<y1>20\d{2})\s*[-/年]\s*(?P<m1>1[0-2]|0?[1-9])\s*[-/月]\s*(?P<d1>3[01]|[12]\d|0?[1-9])(?:\s*[日号])?"
+    r"|(?P<mon2>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?P<d2>3[01]|[12]\d|0?[1-9]),?\s+(?P<y2>20\d{2}))",
+    re.IGNORECASE,
+)
+_MONTH_DAY_RE = re.compile(
+    r"(?:(?<![0-9年/.\-])(?P<m1>1[0-2]|0?[1-9])\s*月\s*(?P<d1>3[01]|[12]\d|0?[1-9])\s*[日号]"
+    r"|\b(?P<mon2>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?P<d2>3[01]|[12]\d|0?[1-9])\b(?!\s*,?\s*20\d{2}))",
+    re.IGNORECASE,
+)
+_TODAY_RELEASE_RE = re.compile(
+    r"本日(?:リリース|公開|発表|発売)|今天(?:正式|发布|上线|开源)|今日(?:正式|发布|上线|开源)"
+    r"|\b(?:released|launched|shipped|out|announced|open[- ]?sourced)\s+today\b|\bshipped\s+today\b",
+    re.IGNORECASE,
+)
+_YESTERDAY_RELEASE_RE = re.compile(
+    r"\bdepuis\s+hier\b|昨天(?:正式|发布|上线|推出|杀进)|昨日(?:公開|リリース|発表)"
+    r"|\b(?:released|launched|shipped|announced|open[- ]?sourced)\s+yesterday\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_source_effective_date(post, first, assertions):
+    """Conservative deterministic date recovery when the extractor left effective_precision='unknown'.
+
+    Only accepts a single unambiguous day in the assertion/excerpt that is anchored within
+    [anchor_day - 30d, anchor_day + 1d] (rejecting multi-date recaps and future targets).
+    """
+    anchor_dt = None
+    if post is not None:
+        anchor_dt = post.created_at or post.fetched_at
+    anchor_day = anchor_dt.date() if anchor_dt is not None else None
+    texts = [first.get("assertion_text") or "", first.get("source_excerpt") or ""]
+    for a in assertions[1:]:
+        if isinstance(a, dict):
+            texts.append(a.get("assertion_text") or "")
+            texts.append(a.get("source_excerpt") or "")
+    combined = "\n".join(t for t in texts if t)
+    if not combined:
+        return None
+
+    found_dates = set()
+    for m in _FULL_DATE_RE.finditer(combined):
+        try:
+            if m.group("y1"):
+                d = date(int(m.group("y1")), int(m.group("m1")), int(m.group("d1")))
+            else:
+                d = date(int(m.group("y2")), _MONTH_MAP[m.group("mon2").lower()], int(m.group("d2")))
+            found_dates.add(d)
+        except ValueError:
+            continue
+    if anchor_day is not None:
+        for m in _MONTH_DAY_RE.finditer(combined):
+            try:
+                month = int(m.group("m1")) if m.group("m1") else _MONTH_MAP[m.group("mon2").lower()]
+                day = int(m.group("d1")) if m.group("d1") else int(m.group("d2"))
+                d = date(anchor_day.year, month, day)
+                # Handle year boundary (e.g., Jan 1 post referencing Dec 31)
+                if (d - anchor_day).days > 180:
+                    d = date(anchor_day.year - 1, month, day)
+                elif (anchor_day - d).days > 180:
+                    d = date(anchor_day.year + 1, month, day)
+                found_dates.add(d)
+            except ValueError:
+                continue
+    if len(found_dates) == 1:
+        candidate = next(iter(found_dates))
+        if anchor_day is None or (anchor_day - timedelta(days=30) <= candidate <= anchor_day + timedelta(days=1)):
+            return candidate
+        return None
+    if len(found_dates) > 1 or anchor_day is None:
+        return None
+    if _YESTERDAY_RELEASE_RE.search(combined):
+        return anchor_day - timedelta(days=1)
+    if _TODAY_RELEASE_RE.search(combined):
+        return anchor_day
+    return None
+
+
 def _source_brand_id(post, finding, first):
     """Resolve a source-backed Brand nickname when the classifier left brand_id empty.
 
     Requires direct textual corroboration in the post/excerpt or an explicit issuer/offering
-    brand prefix backed by the Brand catalog; never invents a brand from harvest attribution
-    alone (e.g. a third-party post attributed to ``llama`` that never mentions Llama stays None).
+    brand prefix or HF repo owner backed by the Brand catalog; never invents a brand from
+    harvest attribution alone (e.g. a third-party post attributed to ``llama`` that never
+    mentions Llama stays None) and never promotes a third-party hosting platform
+    ('live on X', '上线 X') as issuer.
     """
     if finding.get("brand_id"):
         return finding["brand_id"]
     if post is None:
         return None
-    import re
     from django.db.models import Q
     from core.models import Brand, BrandAccount, BrandCompany, PostBrand
 
+    excerpt_text = " ".join(filter(None, [first.get("source_excerpt"), first.get("assertion_text")]))
+    text = " ".join(filter(None, [excerpt_text, post.text or ""]))
     issuer = finding.get("issuer_evidence") or {}
     issuer_name = (issuer.get("observed_name") or "").strip() if isinstance(issuer, dict) else ""
-    if issuer_name:
+    if issuer_name and not _is_host_only_mention(text, issuer_name):
         hits = list(Brand.objects.filter(is_sentinel=False, display_name__iexact=issuer_name).values_list("nickname", flat=True)[:2])
         if len(hits) == 1:
             return hits[0]
 
+    # 1. Explicit HF repository owner (candidate_repo_id or expanded HF URL in post).
+    hf_owners = set()
+    cand_repo = (finding.get("candidate_repo_id") or "").strip()
+    if "/" in cand_repo:
+        hf_owners.add(cand_repo.split("/", 1)[0])
+    urls = [u.get("expanded_url", "") for u in ((post.entities or {}).get("urls") or []) if isinstance(u, dict)]
+    for blob in [post.text or "", *urls]:
+        for m in _HF_OWNER_URL_RE.finditer(blob):
+            owner_slug = m.group(1)
+            if owner_slug.lower() not in {"blog", "spaces", "datasets", "docs", "papers", "collections"}:
+                hf_owners.add(owner_slug)
+    if len(hf_owners) == 1:
+        owner_slug = next(iter(hf_owners))
+        hf_brand = (
+            BrandAccount.objects.filter(
+                account__data_source_id="hf",
+                account__normalized_handle__iexact=owner_slug,
+                brand__is_sentinel=False,
+            ).values_list("brand_id", flat=True).distinct()[:2]
+        )
+        if len(hf_brand) == 1:
+            return hf_brand[0]
+        direct = list(Brand.objects.filter(is_sentinel=False, nickname__iexact=owner_slug).values_list("nickname", flat=True)[:2])
+        if len(direct) == 1:
+            return direct[0]
+
+    # 2. Offering name prefix backed by a Company-owned Brand.
     obs = (finding.get("observed_name") or "").strip()
     if obs:
         first_tok = re.split(r"[\s\-/:]+", obs, maxsplit=1)[0].strip()
@@ -518,12 +673,12 @@ def _source_brand_id(post, finding, first):
             if len(hits) == 1:
                 return hits[0]
 
+    # 3. Single non-host Brand from post_brands corroborated in excerpt/post text.
     post_brands = list(
-        PostBrand.objects.filter(post=post, brand__is_sentinel=False).select_related("brand")[:2]
+        PostBrand.objects.filter(post=post, brand__is_sentinel=False).select_related("brand")[:6]
     )
     if len(post_brands) == 1:
         brand = post_brands[0].brand
-        text = " ".join(filter(None, [first.get("source_excerpt"), post.text or ""]))
         primary = (brand.display_name or "").split("/", 1)[0].strip()
         terms = [t for t in {brand.nickname, primary} if len(t) >= 3]
         handles = list(
@@ -533,10 +688,44 @@ def _source_brand_id(post, finding, first):
         )
         for handle in handles:
             if handle and re.search(rf"@{re.escape(handle)}\b", text, re.IGNORECASE):
-                return brand.nickname
+                if not _is_host_only_mention(text, f"@{handle}"):
+                    return brand.nickname
         for term in terms:
             if re.search(rf"(?<![0-9a-z]){re.escape(term)}(?![0-9a-z])", text, re.IGNORECASE):
-                return brand.nickname
+                if not _is_host_only_mention(text, term):
+                    return brand.nickname
+    elif len(post_brands) > 1 and excerpt_text:
+        matched_in_excerpt = []
+        for pb in post_brands:
+            brand = pb.brand
+            primary = (brand.display_name or "").split("/", 1)[0].strip()
+            terms = [t for t in {brand.nickname, primary} if len(t) >= 3]
+            if any(
+                re.search(rf"(?<![0-9a-z]){re.escape(term)}(?![0-9a-z])", excerpt_text, re.IGNORECASE)
+                and not _is_host_only_mention(excerpt_text, term)
+                for term in terms
+            ):
+                matched_in_excerpt.append(brand.nickname)
+        if len(matched_in_excerpt) == 1:
+            return matched_in_excerpt[0]
+
+    # 4. Multilingual Company/Brand actor explicitly named in the finding's own excerpt.
+    if excerpt_text:
+        hint_hits = []
+        for pattern, candidate_brands in _MULTILINGUAL_BRAND_HINTS:
+            m = pattern.search(excerpt_text)
+            if not m or _is_host_only_mention(excerpt_text, m.group(0)):
+                continue
+            existing = list(
+                Brand.objects.filter(is_sentinel=False, nickname__in=candidate_brands)
+                .values_list("nickname", flat=True)
+            )
+            if existing:
+                # Pick first preferred brand in catalog order (e.g., 'nvidia' before 'nemo_megatron')
+                chosen = next(b for b in candidate_brands if b in existing)
+                hint_hits.append(chosen)
+        if len(set(hint_hits)) == 1:
+            return hint_hits[0]
     return None
 
 
@@ -802,20 +991,31 @@ def persist_classified_release_findings(
         if existing is not None and existing.source_archive_id != archive.pk:
             raise ValueError("Finding key reused with changed evidence")
         anchor_timing = {}
-        if first.get("effective_precision") and first["effective_precision"] != "unknown":
+        timed_source = next(
+            (a for a in assertions if a.get("effective_precision") and a["effective_precision"] != "unknown"),
+            None,
+        )
+        if timed_source is not None:
             for timing_field in (
                 "effective_precision", "effective_at", "effective_date",
                 "effective_year", "effective_month", "event_timezone_id",
                 "not_before", "not_after",
             ):
-                if first.get(timing_field) is not None:
-                    anchor_timing[timing_field] = first[timing_field]
+                if timed_source.get(timing_field) is not None:
+                    anchor_timing[timing_field] = timed_source[timing_field]
         elif interval is not None:
             anchor_timing = {
                 "effective_precision": "range",
                 "not_before": interval[0],
                 "not_after": interval[1],
             }
+        else:
+            parsed_day = _extract_source_effective_date(post, first, assertions)
+            if parsed_day is not None:
+                anchor_timing = {
+                    "effective_precision": "day",
+                    "effective_date": parsed_day,
+                }
         resolved_brand_id = _source_brand_id(post, finding, first)
         anchor = add_claim(
             linked.pk,
