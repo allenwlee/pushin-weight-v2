@@ -130,6 +130,99 @@ def compute_pinned_observation_post_ids(
     return tuple(sorted(found))
 
 
+def compute_extra_retained_post_ids(
+    cursor: Any,
+    policy: RefreshPolicy,
+    *,
+    cutoff: datetime,
+    kept_run_ids: Sequence[str],
+    source_tables: frozenset[str],
+    columns_by_table: Mapping[str, Sequence[str]],
+    pinned_obs_post_ids: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Compute the small set of retained tweet_ids outside the cutoff window (pinned + quoted parents)."""
+    if policy.post_window is None or "posts" not in source_tables:
+        return ()
+    post_window = policy.post_window
+    ts_col = sql.Identifier(post_window.timestamp_column)
+    cutoff_lit = sql.SQL("{}::timestamptz").format(sql.Literal(cutoff.isoformat()))
+    collection_subset_active = policy.collection_subset is not None
+
+    pinned_raw: set[str] = set()
+    obs_added = False
+    for table, columns in sorted(post_window.pinned_post_fk_sources.items()):
+        if table not in source_tables:
+            continue
+        table_cols = set(columns_by_table.get(table, ()))
+        for col in columns:
+            if col not in table_cols:
+                continue
+            if table == "collection_observations" and collection_subset_active:
+                if pinned_obs_post_ids is not None:
+                    if not obs_added:
+                        pinned_raw.update(pinned_obs_post_ids)
+                        obs_added = True
+                elif kept_run_ids:
+                    cursor.execute(
+                        sql.SQL(
+                            "SELECT DISTINCT {col}::text FROM collection_observations "
+                            "WHERE run_id = ANY(%s::uuid[]) AND {col} IS NOT NULL"
+                        ).format(col=sql.Identifier(col)),
+                        [list(kept_run_ids)],
+                    )
+                    pinned_raw.update(str(row[0]) for row in cursor.fetchall())
+            else:
+                cursor.execute(
+                    sql.SQL(
+                        "SELECT DISTINCT {col}::text FROM {tbl} WHERE {col} IS NOT NULL"
+                    ).format(col=sql.Identifier(col), tbl=sql.Identifier(table))
+                )
+                pinned_raw.update(str(row[0]) for row in cursor.fetchall())
+
+    candidate_extra: set[str] = set()
+    if pinned_raw:
+        cursor.execute(
+            sql.SQL(
+                "SELECT tweet_id::text FROM posts "
+                "WHERE tweet_id = ANY(%s::text[]) "
+                "AND ({ts} IS NULL OR {ts} < {cutoff})"
+            ).format(ts=ts_col, cutoff=cutoff_lit),
+            [sorted(pinned_raw)],
+        )
+        candidate_extra.update(str(row[0]) for row in cursor.fetchall())
+
+    if post_window.include_quoted_parents:
+        # Quoted parents of in-window posts whose parent lies outside the cutoff window.
+        cursor.execute(
+            sql.SQL(
+                "WITH w_quoted AS ("
+                "SELECT DISTINCT quoted_status_id AS tweet_id FROM posts "
+                "WHERE {ts} >= {cutoff} AND quoted_status_id IS NOT NULL"
+                ") "
+                "SELECT p.tweet_id::text FROM posts p "
+                "JOIN w_quoted wq ON wq.tweet_id = p.tweet_id "
+                "WHERE p.{ts} IS NULL OR p.{ts} < {cutoff}"
+            ).format(ts=ts_col, cutoff=cutoff_lit)
+        )
+        candidate_extra.update(str(row[0]) for row in cursor.fetchall())
+
+        if pinned_raw:
+            cursor.execute(
+                sql.SQL(
+                    "SELECT DISTINCT q.tweet_id::text "
+                    "FROM posts p "
+                    "JOIN posts q ON q.tweet_id = p.quoted_status_id "
+                    "WHERE p.tweet_id = ANY(%s::text[]) "
+                    "AND p.quoted_status_id IS NOT NULL "
+                    "AND (q.{ts} IS NULL OR q.{ts} < {cutoff})"
+                ).format(ts=ts_col, cutoff=cutoff_lit),
+                [sorted(pinned_raw)],
+            )
+            candidate_extra.update(str(row[0]) for row in cursor.fetchall())
+
+    return tuple(sorted(candidate_extra))
+
+
 def build_retained_posts_cte(
     post_window: PostWindowPolicy,
     *,
@@ -139,10 +232,26 @@ def build_retained_posts_cte(
     columns_by_table: Mapping[str, Sequence[str]],
     collection_subset_active: bool = True,
     pinned_obs_post_ids: Sequence[str] | None = None,
+    extra_post_ids: Sequence[str] | None = None,
 ) -> sql.Composable:
     """Build a WITH CTE defining retained_posts(tweet_id) using safe SQL literals."""
     ts_col = sql.Identifier(post_window.timestamp_column)
     cutoff_lit = sql.SQL("{}::timestamptz").format(sql.Literal(cutoff.isoformat()))
+    if extra_post_ids is not None:
+        if extra_post_ids:
+            return sql.SQL(
+                "WITH retained_posts AS MATERIALIZED ("
+                "SELECT tweet_id FROM posts WHERE {ts} >= {cutoff} "
+                "UNION "
+                "SELECT unnest({extra}) AS tweet_id"
+                ")"
+            ).format(ts=ts_col, cutoff=cutoff_lit, extra=_text_array_sql(extra_post_ids))
+        return sql.SQL(
+            "WITH retained_posts AS MATERIALIZED ("
+            "SELECT tweet_id FROM posts WHERE {ts} >= {cutoff}"
+            ")"
+        ).format(ts=ts_col, cutoff=cutoff_lit)
+
     base_parts: list[sql.Composable] = [
         sql.SQL("SELECT tweet_id FROM posts WHERE {} >= {}").format(ts_col, cutoff_lit)
     ]
@@ -825,9 +934,29 @@ def windowed_table_count(
     source_tables: frozenset[str],
     columns_by_table: Mapping[str, Sequence[str]],
     pinned_obs_post_ids: Sequence[str] | None = None,
+    extra_post_ids: Sequence[str] | None = None,
 ) -> int:
     """Count exact rows that will be streamed for one post-windowed table."""
     assert policy.post_window is not None
+    if table == "posts" and extra_post_ids is not None:
+        ts_col = sql.Identifier(policy.post_window.timestamp_column)
+        cutoff_lit = sql.SQL("{}::timestamptz").format(sql.Literal(cutoff.isoformat()))
+        if extra_post_ids:
+            cursor.execute(
+                sql.SQL(
+                    "SELECT count(*) FROM posts "
+                    "WHERE {ts} >= {cutoff} OR tweet_id = ANY(%s::text[])"
+                ).format(ts=ts_col, cutoff=cutoff_lit),
+                [list(extra_post_ids)],
+            )
+        else:
+            cursor.execute(
+                sql.SQL("SELECT count(*) FROM posts WHERE {ts} >= {cutoff}").format(
+                    ts=ts_col, cutoff=cutoff_lit
+                )
+            )
+        return int(cursor.fetchone()[0])
+
     cte = build_retained_posts_cte(
         policy.post_window,
         cutoff=cutoff,
@@ -836,6 +965,7 @@ def windowed_table_count(
         columns_by_table=columns_by_table,
         collection_subset_active=policy.collection_subset is not None,
         pinned_obs_post_ids=pinned_obs_post_ids,
+        extra_post_ids=extra_post_ids,
     )
     if table == "posts":
         query = sql.SQL(
@@ -897,9 +1027,31 @@ def windowed_nonblank_count(
     source_tables: frozenset[str],
     columns_by_table: Mapping[str, Sequence[str]],
     pinned_obs_post_ids: Sequence[str] | None = None,
+    extra_post_ids: Sequence[str] | None = None,
 ) -> int:
     """Count nonblank values in a column on a post-windowed table."""
     assert policy.post_window is not None
+    if table == "posts" and extra_post_ids is not None:
+        ts_col = sql.Identifier(policy.post_window.timestamp_column)
+        cutoff_lit = sql.SQL("{}::timestamptz").format(sql.Literal(cutoff.isoformat()))
+        if extra_post_ids:
+            cursor.execute(
+                sql.SQL(
+                    "SELECT count(*) FROM posts t "
+                    "WHERE (t.{ts} >= {cutoff} OR t.tweet_id = ANY(%s::text[])) "
+                    "AND NULLIF(BTRIM(t.{col}), '') IS NOT NULL"
+                ).format(ts=ts_col, cutoff=cutoff_lit, col=sql.Identifier(column)),
+                [list(extra_post_ids)],
+            )
+        else:
+            cursor.execute(
+                sql.SQL(
+                    "SELECT count(*) FROM posts t "
+                    "WHERE t.{ts} >= {cutoff} AND NULLIF(BTRIM(t.{col}), '') IS NOT NULL"
+                ).format(ts=ts_col, cutoff=cutoff_lit, col=sql.Identifier(column))
+            )
+        return int(cursor.fetchone()[0])
+
     cte = build_retained_posts_cte(
         policy.post_window,
         cutoff=cutoff,
@@ -908,6 +1060,7 @@ def windowed_nonblank_count(
         columns_by_table=columns_by_table,
         collection_subset_active=policy.collection_subset is not None,
         pinned_obs_post_ids=pinned_obs_post_ids,
+        extra_post_ids=extra_post_ids,
     )
     if table == "posts":
         query = sql.SQL(
@@ -1102,6 +1255,15 @@ def stream_windowed_tables(
             source_tables=source_tables,
             columns_by_table=columns_by_table,
         )
+        extra_post_ids = compute_extra_retained_post_ids(
+            source_cursor,
+            policy,
+            cutoff=cutoff,
+            kept_run_ids=kept_run_ids,
+            source_tables=source_tables,
+            columns_by_table=columns_by_table,
+            pinned_obs_post_ids=pinned_obs,
+        )
         cte = build_retained_posts_cte(
             policy.post_window,
             cutoff=cutoff,
@@ -1110,6 +1272,7 @@ def stream_windowed_tables(
             columns_by_table=columns_by_table,
             collection_subset_active=policy.collection_subset is not None,
             pinned_obs_post_ids=pinned_obs,
+            extra_post_ids=extra_post_ids,
         )
         for table in sorted(policy.post_window.windowed_tables):
             if table not in source_tables:
