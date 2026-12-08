@@ -210,7 +210,7 @@ def _inspect_database(database, policy: RefreshPolicy) -> tuple[str, str]:
         raise StagingAcceptanceError("database_is_production")
     if database_name != target.database:
         raise StagingAcceptanceError("database_name_mismatch")
-    if role != target.role:
+    if role not in target.allowed_roles:
         raise StagingAcceptanceError("database_role_mismatch")
     if target.resource_id in policy.production_deny.resource_ids:
         raise StagingAcceptanceError("database_is_production")

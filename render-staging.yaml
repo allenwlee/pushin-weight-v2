@@ -769,7 +769,8 @@ databases:
     databaseName: pushinweight_staging
     user: pushinweight_staging
     region: oregon
-    plan: basic-256mb
+    plan: 1c-2g
+    diskSizeGB: 50
     postgresMajorVersion: "18"
     ipAllowList:
       - source: 0.0.0.0/0

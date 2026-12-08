@@ -162,6 +162,32 @@ class FakeAdapter:
         self.events.append(f"candidate:validated:{name}")
         return marker.replace('"state":"building"', '"state":"validated"')
 
+    def stream_windowed_tables(
+        self,
+        _source_url: str,
+        _target_url: str,
+        shadow_name: str,
+        _census: SourceCensus,
+    ) -> dict[str, tuple[int, bool]]:
+        self.events.append(f"windowed:stream:{shadow_name}")
+        return {"posts_brands_id_seq": (42, True)}
+
+    def apply_sequence_states(
+        self,
+        _target_url: str,
+        shadow_name: str,
+        sequence_states: Mapping[str, tuple[int, bool]],
+    ) -> None:
+        self.events.append(f"windowed:sequences:{shadow_name}:{len(sequence_states)}")
+
+    def cleanup_shadow_pre_post_data(
+        self,
+        _target_url: str,
+        shadow_name: str,
+        _excluded_ref_columns: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        self.events.append(f"windowed:cleanup:{shadow_name}")
+
 
 class FakeRunner:
     def __init__(self, events: list[str]) -> None:
@@ -2159,3 +2185,109 @@ def test_database_scrub_failure_rolls_back_every_destructive_statement() -> None
                 "DROP TRIGGER IF EXISTS staging_refresh_test_reject_site ON django_site"
             )
             cursor.execute("DROP FUNCTION IF EXISTS staging_refresh_test_reject_site()")
+
+
+def test_export_and_restore_shadow_releases_prod_snapshot_before_data_and_post_data(
+    tmp_path: Path,
+) -> None:
+    engine, _adapter, runner, events = _engine(tmp_path)
+
+    with engine.target_lock():
+        candidate = engine.export_and_restore_shadow()
+
+    assert candidate.name.startswith(engine.policy.lifecycle.shadow_prefix)
+
+    dump_cmds = [
+        cmd
+        for cmd, _env in runner.commands
+        if Path(cmd[0]).name == "pg_dump" and cmd[1:] != ["--version"]
+    ]
+    assert len(dump_cmds) == 1
+    excluded_flags = {
+        arg.removeprefix("--exclude-table-data=public.")
+        for arg in dump_cmds[0]
+        if arg.startswith("--exclude-table-data=public.")
+    }
+    assert engine.policy.streamed_tables <= excluded_flags
+    assert engine.policy.relations.source_excluded_tables <= excluded_flags
+
+    restore_cmds = [
+        cmd
+        for cmd, _env in runner.commands
+        if Path(cmd[0]).name == "pg_restore" and cmd[1:] != ["--version"]
+    ]
+    assert len(restore_cmds) == 3
+    pre_cmd, data_cmd, post_cmd = restore_cmds
+    assert "--section=pre-data" in pre_cmd
+    assert "--clean" in pre_cmd and "--if-exists" in pre_cmd
+    assert "--section=data" in data_cmd
+    assert "--clean" not in data_cmd and "--if-exists" not in data_cmd
+    assert "--section=post-data" in post_cmd
+    assert "--clean" not in post_cmd and "--if-exists" not in post_cmd
+
+    # Production snapshot and source lock MUST close before data/sequences/cleanup/post-data.
+    snap_close_idx = events.index("snapshot:close")
+    source_unlock_idx = events.index("lock:source:release")
+    stream_idx = next(i for i, e in enumerate(events) if e.startswith("windowed:stream:"))
+    seq_idx = next(i for i, e in enumerate(events) if e.startswith("windowed:sequences:"))
+    cleanup_idx = next(i for i, e in enumerate(events) if e.startswith("windowed:cleanup:"))
+    restore_indices = [i for i, e in enumerate(events) if e == "command:pg_restore"]
+    # Skip the initial pg_restore --version probe.
+    pre_idx, data_idx, post_idx = restore_indices[1:]
+
+    assert pre_idx < stream_idx < snap_close_idx < source_unlock_idx
+    assert source_unlock_idx < data_idx < seq_idx < cleanup_idx < post_idx
+
+
+def test_preflight_uses_estimated_copied_and_dump_bytes(tmp_path: Path) -> None:
+    engine, adapter, _runner, _events = _engine(tmp_path)
+    engine.disk_usage = lambda _path: SimpleNamespace(free=2_000_000_000)
+    adapter.target_bytes = 5_000_000_000
+    adapter.census = replace(
+        adapter.census,
+        database_bytes=60_000_000_000,
+        estimated_dump_bytes=500_000_000,
+        estimated_copied_bytes=12_000_000_000,
+    )
+
+    census = engine.preflight()
+    assert census.estimated_copied_bytes == 12_000_000_000
+
+    adapter.census = replace(adapter.census, estimated_copied_bytes=40_000_000_000)
+    with pytest.raises(RefreshError, match="^target_capacity_insufficient$"):
+        engine.preflight()
+
+
+def test_candidate_processor_configures_serving_access_when_role_present(
+    tmp_path: Path,
+) -> None:
+    engine, adapter, runner, _events = _engine(tmp_path)
+    with engine.target_lock():
+        candidate = engine.export_and_restore_shadow()
+
+    processor = CandidateProcessor(
+        policy=engine.policy,
+        target_url=engine.target_url,
+        adapter=adapter,
+        runner=runner,
+        serving_role="pushinweight_web_serving",
+    )
+    processor.process(candidate)
+
+    django_cmds = [
+        cmd[2:] for cmd, _env in runner.commands if Path(cmd[0]).name.startswith("python")
+    ]
+    assert [
+        "configure_geolocation_serving_access",
+        "--role",
+        "pushinweight_web_serving",
+    ] in django_cmds
+    assert django_cmds.index(
+        ["normalize_collection_run_jobs", "--purpose=metric"]
+    ) < django_cmds.index(
+        [
+            "configure_geolocation_serving_access",
+            "--role",
+            "pushinweight_web_serving",
+        ]
+    )

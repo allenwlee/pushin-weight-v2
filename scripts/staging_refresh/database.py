@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -42,6 +42,18 @@ from .receipt import (
     ReceiptError,
     decode_database_comment,
     encode_database_comment,
+)
+from .windowed_copy import (
+    STREAM_STATEMENT_TIMEOUT_MS,
+    apply_sequence_states,
+    build_retained_posts_cte,
+    cleanup_shadow_pre_post_data,
+    compute_kept_run_ids,
+    discover_copied_to_excluded_nullable_fks,
+    estimate_copied_bytes,
+    stream_windowed_tables,
+    windowed_nonblank_count,
+    windowed_table_count,
 )
 
 
@@ -116,6 +128,12 @@ class SourceCensus:
     current_narrative_count: int
     pending_migration_count_deltas: Mapping[str, int]
     pending_migration_translation_count_deltas: Mapping[str, int]
+    window_days: int | None = None
+    window_cutoff: datetime | None = None
+    estimated_dump_bytes: int | None = None
+    estimated_copied_bytes: int | None = None
+    kept_run_ids: tuple[str, ...] = ()
+    copied_to_excluded_nullable_fks: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +325,28 @@ class SnapshotAdapter(Protocol):
 
     def drop_recovery(self, database_url: str, name: str) -> None: ...
 
+    def stream_windowed_tables(
+        self,
+        source_url: str,
+        target_url: str,
+        shadow_name: str,
+        census: SourceCensus,
+    ) -> dict[str, tuple[int, bool]]: ...
+
+    def apply_sequence_states(
+        self,
+        target_url: str,
+        shadow_name: str,
+        sequence_states: Mapping[str, tuple[int, bool]],
+    ) -> None: ...
+
+    def cleanup_shadow_pre_post_data(
+        self,
+        target_url: str,
+        shadow_name: str,
+        excluded_ref_columns: tuple[tuple[str, str], ...] = (),
+    ) -> None: ...
+
 
 class CommandResult(Protocol):
     returncode: int
@@ -440,7 +480,11 @@ def _catalog_counts(cursor: Any) -> dict[str, int]:
 
 
 def _translation_counts(
-    cursor: Any, policy: RefreshPolicy, *, source_tables: frozenset[str] | None = None
+    cursor: Any,
+    policy: RefreshPolicy,
+    *,
+    source_tables: frozenset[str] | None = None,
+    skip_tables: frozenset[str] = frozenset(),
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     # Pre-0129 snapshots store these exact translations on their owner. Compare
@@ -451,6 +495,8 @@ def _translation_counts(
         ("company_labels", "label"): ("companies", ("display_name", "display_name_en", "display_name_zh_cn")),
     }
     for table, columns in policy.validation.translation_columns.items():
+        if table in skip_tables:
+            continue
         for column in columns:
             owner, source_columns = table, (column,)
             if source_tables is not None and table not in source_tables:
@@ -625,12 +671,108 @@ def scrub_candidate_data(cursor: Any, policy: RefreshPolicy) -> ScrubReport:
         for table in sorted(policy.scrub.truncate_tables)
     }
     cleared.update(purge_collection_runtime(cursor))
-    targets = [sql.Identifier(table) for table in sorted(policy.scrub.truncate_tables)]
+    truncate_list = sorted(policy.scrub.truncate_tables)
+    truncate_set = set(truncate_list)
     cursor.execute(
-        sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY CASCADE").format(
-            sql.SQL(", ").join(targets)
-        )
+        """
+        SELECT t.relname, a.attname, d.relname
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_class d ON d.oid = c.confrelid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.conkey[1]
+        WHERE c.contype = 'f' AND n.nspname = 'public' AND cardinality(c.conkey) = 1
+          AND d.relname = ANY(%s)
+          AND NOT (t.relname = ANY(%s))
+        ORDER BY d.relname, t.relname, a.attname
+        """,
+        [truncate_list, truncate_list],
     )
+    external_refs = [(str(t), str(col), str(d)) for t, col, d in cursor.fetchall()]
+    for child_table, child_col, _parent_table in external_refs:
+        cursor.execute(
+            sql.SQL("UPDATE {} SET {} = NULL WHERE {} IS NOT NULL").format(
+                sql.Identifier(child_table),
+                sql.Identifier(child_col),
+                sql.Identifier(child_col),
+            )
+        )
+
+    # Tables referenced by non-truncated copied tables cannot be TRUNCATE ... CASCADE'd
+    # because PostgreSQL TRUNCATE CASCADE would wipe the referencing copied tables too.
+    # Clear those (and any truncated tables they reference) with DELETE instead.
+    delete_targets = {parent for _, _, parent in external_refs}
+    internal_edges: list[tuple[str, str]] = []
+    if delete_targets:
+        cursor.execute(
+            """
+            SELECT DISTINCT t.relname, d.relname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_class d ON d.oid = c.confrelid
+            WHERE c.contype = 'f' AND n.nspname = 'public'
+              AND t.relname = ANY(%s)
+              AND d.relname = ANY(%s)
+              AND t.relname <> d.relname
+            """,
+            [truncate_list, truncate_list],
+        )
+        internal_edges = [(str(t), str(d)) for t, d in cursor.fetchall()]
+        changed = True
+        while changed:
+            changed = False
+            for child_t, parent_t in internal_edges:
+                if child_t in delete_targets and parent_t not in delete_targets:
+                    delete_targets.add(parent_t)
+                    changed = True
+
+    safe_truncate = sorted(truncate_set - delete_targets)
+    if safe_truncate:
+        targets = [sql.Identifier(table) for table in safe_truncate]
+        cursor.execute(
+            sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY").format(
+                sql.SQL(", ").join(targets)
+            )
+        )
+
+    if delete_targets:
+        remaining = set(delete_targets)
+        delete_order: list[str] = []
+        while remaining:
+            leaves = sorted(
+                tbl
+                for tbl in remaining
+                if not any(
+                    child in remaining and parent == tbl
+                    for child, parent in internal_edges
+                )
+            )
+            if not leaves:
+                leaves = sorted(remaining)
+            delete_order.extend(leaves)
+            remaining.difference_update(leaves)
+        for tbl in delete_order:
+            cursor.execute(sql.SQL("DELETE FROM {}").format(sql.Identifier(tbl)))
+        cursor.execute(
+            """
+            SELECT DISTINCT s.relname
+            FROM pg_class s
+            JOIN pg_namespace ns ON ns.oid = s.relnamespace
+            JOIN pg_depend d ON d.objid = s.oid AND d.deptype IN ('a', 'i')
+            JOIN pg_class t ON t.oid = d.refobjid
+            WHERE ns.nspname = 'public'
+              AND s.relkind = 'S'
+              AND t.relname = ANY(%s)
+            ORDER BY s.relname
+            """,
+            [sorted(delete_targets)],
+        )
+        for (seq_name,) in cursor.fetchall():
+            cursor.execute(
+                "SELECT pg_catalog.setval(format('%%I.%%I', 'public', %s::text)::regclass, 1, false)",
+                [seq_name],
+            )
     # These label rows are immutable snapshots, so row-wise DELETE is forbidden.
     # Preserve labels for published narratives across the staging-only scrub, then
     # truncate and restore those rows before removing transient subjects.
@@ -697,8 +839,13 @@ class PsycopgSnapshotAdapter:
             cursor.execute(
                 "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
             )
+            cursor.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                [str(STREAM_STATEMENT_TIMEOUT_MS)],
+            )
             cursor.execute("SELECT pg_export_snapshot()")
             snapshot_id = str(cursor.fetchone()[0])
+            captured_at = self.now().astimezone(UTC)
             cursor.execute("SELECT pg_database_size(current_database())")
             database_bytes = int(cursor.fetchone()[0])
             cursor.execute(
@@ -709,6 +856,25 @@ class PsycopgSnapshotAdapter:
             schema_rows = list(cursor.fetchall())
             schema_checksum = _hash_rows(schema_rows)
             source_tables = frozenset(str(row[0]) for row in schema_rows)
+            columns_by_table: dict[str, list[str]] = {}
+            for row in schema_rows:
+                columns_by_table.setdefault(str(row[0]), []).append(str(row[1]))
+
+            window_days: int | None = None
+            window_cutoff: datetime | None = None
+            kept_run_ids: tuple[str, ...] = ()
+            if self.policy.post_window is not None:
+                window_days = self.policy.post_window.days
+                window_cutoff = captured_at - timedelta(days=window_days)
+            if self.policy.streamed_tables:
+                kept_run_ids = compute_kept_run_ids(
+                    cursor,
+                    self.policy,
+                    cutoff=window_cutoff,
+                    source_tables=source_tables,
+                    columns_by_table=columns_by_table,
+                )
+
             cursor.execute(
                 "SELECT app, name, applied FROM django_migrations ORDER BY app, name"
             )
@@ -737,26 +903,142 @@ class PsycopgSnapshotAdapter:
                     pending_migration_count_deltas.get("collection_jobs", 0)
                     + archive_jobs
                 )
-            row_counts = _source_exact_row_counts(cursor, self.policy, source_tables)
+
+            windowed_tables = (
+                self.policy.post_window.windowed_tables
+                if self.policy.post_window is not None and window_cutoff is not None
+                else frozenset()
+            )
+            row_counts: dict[str, int] = {}
+            for table in self.policy.validation.exact_count_tables:
+                source_table = (
+                    table
+                    if table in source_tables
+                    else LEGACY_COLLECTION_TABLES.get(table)
+                )
+                if source_table not in source_tables:
+                    continue
+                if source_table in windowed_tables and window_cutoff is not None:
+                    row_counts[table] = windowed_table_count(
+                        cursor,
+                        source_table,
+                        self.policy,
+                        cutoff=window_cutoff,
+                        kept_run_ids=kept_run_ids,
+                        source_tables=source_tables,
+                        columns_by_table=columns_by_table,
+                    )
+                else:
+                    row_counts[table] = _table_count(cursor, source_table)
             if archive_jobs and "collection_jobs" not in source_tables:
                 row_counts["collection_jobs"] = 0
+
             latest: dict[str, str | None] = {}
             table = self.policy.validation.latest_timestamp_table
             column = self.policy.validation.latest_timestamp_column
-            cursor.execute(
-                sql.SQL("SELECT max({}) FROM {}").format(
-                    sql.Identifier(column),
-                    sql.Identifier(table),
+            if (
+                table in windowed_tables
+                and self.policy.post_window is not None
+                and window_cutoff is not None
+            ):
+                cte = build_retained_posts_cte(
+                    self.policy.post_window,
+                    cutoff=window_cutoff,
+                    kept_run_ids=kept_run_ids,
+                    source_tables=source_tables,
+                    columns_by_table=columns_by_table,
                 )
-            )
+                cursor.execute(
+                    sql.SQL(
+                        "{cte} SELECT max(t.{col}) FROM {tbl} t "
+                        "JOIN retained_posts rp ON rp.tweet_id = t.tweet_id"
+                    ).format(
+                        cte=cte,
+                        col=sql.Identifier(column),
+                        tbl=sql.Identifier(table),
+                    )
+                )
+            else:
+                cursor.execute(
+                    sql.SQL("SELECT max({}) FROM {}").format(
+                        sql.Identifier(column),
+                        sql.Identifier(table),
+                    )
+                )
             value = cursor.fetchone()[0]
             latest[f"{table}.{column}"] = value.isoformat() if value else None
-            translation_counts = _translation_counts(cursor, self.policy, source_tables=source_tables)
-            classification_counts = {
-                table: _table_count(cursor, table)
-                for table in self.policy.validation.classification_tables
-                if table in source_tables
-            }
+
+            translation_counts = _translation_counts(
+                cursor,
+                self.policy,
+                source_tables=source_tables,
+                skip_tables=windowed_tables if window_cutoff is not None else frozenset(),
+            )
+            if windowed_tables and window_cutoff is not None:
+                for t_table, t_columns in self.policy.validation.translation_columns.items():
+                    if t_table in windowed_tables and t_table in source_tables:
+                        for t_column in t_columns:
+                            translation_counts[f"{t_table}.{t_column}"] = (
+                                windowed_nonblank_count(
+                                    cursor,
+                                    t_table,
+                                    t_column,
+                                    self.policy,
+                                    cutoff=window_cutoff,
+                                    kept_run_ids=kept_run_ids,
+                                    source_tables=source_tables,
+                                    columns_by_table=columns_by_table,
+                                )
+                            )
+
+            classification_counts: dict[str, int] = {}
+            for cls_table in self.policy.validation.classification_tables:
+                if cls_table not in source_tables:
+                    continue
+                if cls_table in windowed_tables and window_cutoff is not None:
+                    classification_counts[cls_table] = windowed_table_count(
+                        cursor,
+                        cls_table,
+                        self.policy,
+                        cutoff=window_cutoff,
+                        kept_run_ids=kept_run_ids,
+                        source_tables=source_tables,
+                        columns_by_table=columns_by_table,
+                    )
+                else:
+                    classification_counts[cls_table] = _table_count(cursor, cls_table)
+
+            estimated_dump_bytes: int | None = None
+            estimated_copied_bytes: int | None = None
+            if self.policy.streamed_tables:
+                retained_posts_count = row_counts.get("posts", 0)
+                if (
+                    "posts" not in row_counts
+                    and "posts" in windowed_tables
+                    and window_cutoff is not None
+                ):
+                    retained_posts_count = windowed_table_count(
+                        cursor,
+                        "posts",
+                        self.policy,
+                        cutoff=window_cutoff,
+                        kept_run_ids=kept_run_ids,
+                        source_tables=source_tables,
+                        columns_by_table=columns_by_table,
+                    )
+                estimated_dump_bytes, estimated_copied_bytes = estimate_copied_bytes(
+                    cursor,
+                    self.policy,
+                    retained_posts_count=retained_posts_count,
+                    kept_run_ids=kept_run_ids,
+                    source_tables=source_tables,
+                )
+
+            copied_to_excluded_nullable_fks = (
+                discover_copied_to_excluded_nullable_fks(cursor, self.policy)
+                if self.policy.streamed_tables
+                else ()
+            )
             cursor.execute(
                 "SELECT count(*) FROM trend_narratives WHERE status = ANY(%s)",
                 [list(self.policy.scrub.retained_narrative_statuses)],
@@ -769,7 +1051,7 @@ class PsycopgSnapshotAdapter:
             current_narrative_count = int(cursor.fetchone()[0])
             census = SourceCensus(
                 snapshot_id=snapshot_id,
-                captured_at=self.now().astimezone(UTC),
+                captured_at=captured_at,
                 database_bytes=database_bytes,
                 schema_checksum=schema_checksum,
                 migration_checksum=migration_checksum,
@@ -783,11 +1065,18 @@ class PsycopgSnapshotAdapter:
                 pending_migration_translation_count_deltas=(
                     pending_migration_translation_count_deltas
                 ),
+                window_days=window_days,
+                window_cutoff=window_cutoff,
+                estimated_dump_bytes=estimated_dump_bytes,
+                estimated_copied_bytes=estimated_copied_bytes,
+                kept_run_ids=kept_run_ids,
+                copied_to_excluded_nullable_fks=copied_to_excluded_nullable_fks,
             )
             try:
                 yield census
             finally:
-                cursor.execute("ROLLBACK")
+                with suppress(Exception):
+                    cursor.execute("ROLLBACK")
 
     def target_database_bytes(self, database_url: str) -> int:
         parameters = admin_connection_parameters(database_url)
@@ -1077,11 +1366,17 @@ class PsycopgSnapshotAdapter:
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, false)", [timeout]
             )
+            serving_role = os.environ.get("PW_SERVING_DATABASE_ROLE", "").strip()
+            app_roles = sorted(
+                self.policy.target.allowed_roles
+                | {"pushinweight_web_serving"}
+                | ({serving_role} if serving_role else set())
+            )
             cursor.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                 "WHERE datname = %s AND pid <> pg_backend_pid() "
-                "AND usename = current_user",
-                [name],
+                "AND (usename = current_user OR usename = ANY(%s))",
+                [name, app_roles],
             )
             deadline = (
                 time.monotonic()
@@ -1154,6 +1449,79 @@ class PsycopgSnapshotAdapter:
 
     def drop_recovery(self, database_url: str, name: str) -> None:
         self.drop_shadow(database_url, name)
+
+    def stream_windowed_tables(
+        self,
+        source_url: str,
+        target_url: str,
+        shadow_name: str,
+        census: SourceCensus,
+    ) -> dict[str, tuple[int, bool]]:
+        target_params = self._candidate_parameters(target_url, shadow_name)
+        with (
+            self.connect(source_url, autocommit=True) as source_conn,
+            source_conn.cursor() as source_cursor,
+        ):
+            source_cursor.execute(
+                "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            )
+            try:
+                source_cursor.execute(
+                    sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
+                        sql.Literal(census.snapshot_id)
+                    )
+                )
+                source_cursor.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    [str(STREAM_STATEMENT_TIMEOUT_MS)],
+                )
+                with (
+                    self.connect(**target_params) as target_conn,
+                    target_conn.cursor() as target_cursor,
+                ):
+                    sequence_states = stream_windowed_tables(
+                        source_cursor,
+                        target_cursor,
+                        self.policy,
+                        cutoff=census.window_cutoff,
+                        kept_run_ids=census.kept_run_ids,
+                    )
+                return sequence_states
+            finally:
+                with suppress(Exception):
+                    source_cursor.execute("ROLLBACK")
+
+    def apply_sequence_states(
+        self,
+        target_url: str,
+        shadow_name: str,
+        sequence_states: Mapping[str, tuple[int, bool]],
+    ) -> None:
+        if not sequence_states:
+            return
+        target_params = self._candidate_parameters(target_url, shadow_name)
+        with (
+            self.connect(**target_params) as target_conn,
+            target_conn.cursor() as target_cursor,
+        ):
+            apply_sequence_states(target_cursor, sequence_states)
+
+    def cleanup_shadow_pre_post_data(
+        self,
+        target_url: str,
+        shadow_name: str,
+        excluded_ref_columns: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        target_params = self._candidate_parameters(target_url, shadow_name)
+        with (
+            self.connect(**target_params) as target_conn,
+            target_conn.cursor() as target_cursor,
+        ):
+            cleanup_shadow_pre_post_data(
+                target_cursor,
+                self.policy,
+                excluded_ref_columns=excluded_ref_columns,
+            )
 
 
 class SnapshotRestoreEngine:
@@ -1344,10 +1712,166 @@ class SnapshotRestoreEngine:
             ),
             self.adapter.exported_snapshot(self.source_url) as census,
         ):
-            self._guard_local_space(census.database_bytes)
+            self._guard_local_space(
+                census.estimated_dump_bytes or census.database_bytes
+            )
         with self.target_lock():
-            self._guard_target_capacity(census.database_bytes)
+            self._guard_target_capacity(
+                census.estimated_copied_bytes or census.database_bytes
+            )
         return census
+
+    def export_and_restore_shadow(self) -> ShadowCandidate:
+        if self._target_lock_depth <= 0:
+            raise RefreshError("target_lock_required")
+        self.cleanup_stale_artifacts()
+        self._verify_clients()
+        source_env = _libpq_environment(self.source_url, require_tls=True)
+        artifact_path: Path | None = None
+        name: str | None = None
+        marker: str | None = None
+        created = False
+        try:
+            excluded_for_dump = (
+                self.policy.relations.source_excluded_tables
+                | self.policy.streamed_tables
+            )
+            with (
+                self.lock_factory(
+                    self.source_url,
+                    wait_seconds=0,
+                    lock_id=self.policy.lifecycle.cluster_lock_id,
+                ),
+                self.adapter.exported_snapshot(self.source_url) as census,
+            ):
+                self._guard_local_space(
+                    census.estimated_dump_bytes or census.database_bytes
+                )
+                self._guard_target_capacity(
+                    census.estimated_copied_bytes or census.database_bytes
+                )
+                artifact_path = self._new_artifact_path()
+                dump_command = [
+                    self._executables["pg_dump"],
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-privileges",
+                    "--schema=public",
+                    "--extension=pg_trgm",
+                    f"--snapshot={census.snapshot_id}",
+                    *(
+                        f"--exclude-table-data=public.{table}"
+                        for table in sorted(excluded_for_dump)
+                    ),
+                    "--file",
+                    str(artifact_path),
+                ]
+                dump_result = self._run(dump_command, environment=source_env)
+                if dump_result.returncode != 0:
+                    raise RefreshError("pg_dump_failed")
+                mode = stat.S_IMODE(artifact_path.stat().st_mode)
+                if mode != 0o600:
+                    raise RefreshError("dump_permissions_invalid")
+                checksum = _file_sha256(artifact_path)
+                byte_size = artifact_path.stat().st_size
+                if byte_size <= 0:
+                    raise RefreshError("dump_empty")
+                artifact = DumpArtifact(
+                    path=artifact_path,
+                    checksum=checksum,
+                    byte_size=byte_size,
+                    source=census,
+                )
+
+                name = self._shadow_name()
+                marker = self._shadow_marker(name, artifact)
+                self.adapter.create_shadow(self.target_url, name, marker)
+                created = True
+                target_env = _libpq_environment(
+                    self.target_url,
+                    database=name,
+                    require_tls=False,
+                )
+                pre_data_cmd = [
+                    self._executables["pg_restore"],
+                    "--section=pre-data",
+                    "--clean",
+                    "--if-exists",
+                    "--exit-on-error",
+                    "--no-owner",
+                    "--no-privileges",
+                    "--jobs=1",
+                    "--dbname",
+                    name,
+                    str(artifact.path),
+                ]
+                pre_result = self._run(
+                    pre_data_cmd, environment=target_env, timeout_seconds=60 * 30
+                )
+                if pre_result.returncode != 0:
+                    raise RefreshError("pg_restore_failed")
+
+                sequence_states = self.adapter.stream_windowed_tables(
+                    self.source_url,
+                    self.target_url,
+                    name,
+                    census,
+                )
+
+            # Production snapshot and cluster_lock are now released before slow
+            # full-table data restore, FK cleanup, and post-data index/FK builds.
+            if (
+                not self._owned_artifact(artifact.path)
+                or _file_sha256(artifact.path) != artifact.checksum
+            ):
+                raise RefreshError("dump_checksum_mismatch")
+            data_cmd = [
+                self._executables["pg_restore"],
+                "--section=data",
+                "--exit-on-error",
+                "--no-owner",
+                "--no-privileges",
+                "--jobs=1",
+                "--dbname",
+                name,
+                str(artifact.path),
+            ]
+            data_result = self._run(
+                data_cmd, environment=target_env, timeout_seconds=60 * 30
+            )
+            if data_result.returncode != 0:
+                raise RefreshError("pg_restore_failed")
+
+            self.adapter.apply_sequence_states(self.target_url, name, sequence_states)
+            self.adapter.cleanup_shadow_pre_post_data(
+                self.target_url,
+                name,
+                census.copied_to_excluded_nullable_fks,
+            )
+
+            post_data_cmd = [
+                self._executables["pg_restore"],
+                "--section=post-data",
+                "--exit-on-error",
+                "--no-owner",
+                "--no-privileges",
+                "--jobs=1",
+                "--dbname",
+                name,
+                str(artifact.path),
+            ]
+            post_result = self._run(
+                post_data_cmd, environment=target_env, timeout_seconds=60 * 60
+            )
+            if post_result.returncode != 0:
+                raise RefreshError("pg_restore_failed")
+            return ShadowCandidate(name=name, marker=marker, artifact=artifact)
+        except BaseException:
+            if created and name is not None and marker is not None:
+                self.cleanup_shadow(name, marker)
+            if artifact_path is not None and artifact_path.exists():
+                artifact_path.unlink()
+            raise
 
     @contextmanager
     def target_lock(self) -> Iterator[None]:
@@ -1492,12 +2016,19 @@ class CandidateProcessor:
         adapter: SnapshotAdapter,
         runner: Callable[..., CommandResult] = subprocess.run,
         python: str = sys.executable,
+        serving_role: str | None = None,
     ) -> None:
         self.policy = policy
         self.target_url = target_url
         self.adapter = adapter
         self.runner = runner
         self.python = python
+        raw_role = (
+            os.environ.get("PW_SERVING_DATABASE_ROLE")
+            if serving_role is None
+            else serving_role
+        )
+        self.serving_role = (raw_role or "").strip() or None
 
     @property
     def project_root(self) -> Path:
@@ -1547,6 +2078,8 @@ class CandidateProcessor:
                 raise RefreshError("candidate_migration_failed")
             if arguments and arguments[0] == "normalize_collection_run_jobs":
                 raise RefreshError("candidate_run_normalization_failed")
+            if arguments and arguments[0] == "configure_geolocation_serving_access":
+                raise RefreshError("candidate_serving_grants_failed")
             raise RefreshError("candidate_django_check_failed")
 
     def validate(self, candidate: ShadowCandidate, census: CandidateCensus) -> None:
@@ -1626,6 +2159,13 @@ class CandidateProcessor:
         self._run_django(
             candidate.name, "normalize_collection_run_jobs", "--purpose=metric"
         )
+        if self.serving_role:
+            self._run_django(
+                candidate.name,
+                "configure_geolocation_serving_access",
+                "--role",
+                self.serving_role,
+            )
         census = self.adapter.inspect_candidate(self.target_url, candidate.name)
         self.validate(candidate, census)
         evidence: dict[str, object] = {
@@ -1715,6 +2255,11 @@ class LifecycleManager:
                     self.policy, "rollback", recovery=recovery
                 ),
             }
+            if source.window_days is not None and source.window_cutoff is not None:
+                payload["window_days"] = source.window_days
+                payload["window_cutoff"] = source.window_cutoff.astimezone(
+                    UTC
+                ).isoformat()
         elif prior is not None:
             payload = prior.to_payload()
             payload.update(
@@ -2189,9 +2734,12 @@ class PostgresRuntime:
             )
             rows: list[tuple[Any, ...]] = cursor.fetchall()
             cursor.execute(
-                "SELECT has_schema_privilege(current_user, 'public', 'CREATE')"
+                "SELECT has_schema_privilege(current_user, 'public', 'CREATE'), "
+                "has_database_privilege(current_user, current_database(), 'TEMP')"
             )
-            schema_write = bool(cursor.fetchone()[0])
+            schema_write, has_temp_privilege = cursor.fetchone()
+            schema_write = bool(schema_write)
+            has_temp_privilege = bool(has_temp_privilege)
 
         base_tables = frozenset(str(row[0]) for row in rows if row[1] in {"r", "p"})
         views = frozenset(str(row[0]) for row in rows if row[1] == "v")
@@ -2222,6 +2770,7 @@ class PostgresRuntime:
             base_tables=base_tables,
             views=views,
             sequences=sequences,
+            has_temp_privilege=has_temp_privilege,
         )
 
     def inspect_source(self, url: str) -> DatabaseInspection:
@@ -2285,6 +2834,31 @@ class PostgresRuntime:
             self._require_quiescence()
             if self.engine is None:
                 raise RefreshError("refresh_urls_missing")
+            if self.policy.streamed_tables:
+                with self.engine.target_lock():
+                    candidate = self.engine.export_and_restore_shadow()
+                    try:
+                        try:
+                            result = CandidateProcessor(
+                                policy=self.policy,
+                                target_url=self.engine.target_url,
+                                adapter=self.engine.adapter,
+                                runner=self.runner,
+                            ).process(candidate)
+                        except BaseException:
+                            self.engine.cleanup_shadow(
+                                candidate.name, candidate.marker
+                            )
+                            raise
+                        self._require_quiescence()
+                        return LifecycleManager(
+                            policy=self.policy,
+                            target_url=self.engine.target_url,
+                            adapter=self.engine.adapter,
+                            now=self.now,
+                        ).activate(result)
+                    finally:
+                        self.engine.cleanup_artifact(candidate.artifact)
             artifact = self.engine.export_dump()
             try:
                 with self.engine.target_lock():

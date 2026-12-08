@@ -11,6 +11,7 @@ from typing import Protocol, TextIO
 from scripts.database_lock import DatabaseLockError
 
 from .database import PostgresRuntime, RefreshError
+from .grants import render_source_reader_grants_sql
 from .policy import (
     DatabaseInspection,
     PolicyError,
@@ -52,6 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
         command = subcommands.add_parser(action)
         command.add_argument("--recovery", required=True)
         command.add_argument("--confirm", required=True)
+    subcommands.add_parser(
+        "render-grants",
+        help="emit idempotent PostgreSQL 18 grants for the source reader role",
+    )
     return parser
 
 
@@ -73,6 +78,9 @@ def run(
     output = stdout or sys.stdout
     try:
         policy = load_policy(args.policy)
+        if args.action == "render-grants":
+            output.write(render_source_reader_grants_sql(policy))
+            return 0
         confirmation = getattr(args, "confirm", None)
         recovery = getattr(args, "recovery", None)
         environment_guard = guard_environment(

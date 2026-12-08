@@ -33,11 +33,13 @@ _RECEIPT_FIELDS = {
     "current_narrative_count",
     "rollback_confirmation",
 }
+_OPTIONAL_RECEIPT_FIELDS = {"window_days", "window_cutoff"}
 _COMMENT_FIELDS = {"kind", "state", "database", "receipt"}
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]{0,62}\Z")
 _RESOURCE_ID = re.compile(r"[a-z0-9][a-z0-9-]{2,127}\Z")
 _CHECKSUM = re.compile(r"[0-9a-f]{64}\Z")
 _TIMESTAMP_KEY = re.compile(r"[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}\Z")
+_SCRUB_KEY = re.compile(r"[a-z_][a-z0-9_]{0,62}(:[a-z_][a-z0-9_]{0,62})?\Z")
 
 
 def _timestamp(value: object, *, field: str) -> str:
@@ -70,6 +72,19 @@ def _counts(value: object, *, field: str) -> dict[str, int]:
     result: dict[str, int] = {}
     for key, count in value.items():
         if not isinstance(key, str) or not _IDENTIFIER.fullmatch(key):
+            raise ReceiptError(f"receipt_field_invalid:{field}")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ReceiptError(f"receipt_field_invalid:{field}")
+        result[key] = count
+    return result
+
+
+def _scrubbed_counts(value: object, *, field: str) -> dict[str, int]:
+    if not isinstance(value, Mapping):
+        raise ReceiptError(f"receipt_field_invalid:{field}")
+    result: dict[str, int] = {}
+    for key, count in value.items():
+        if not isinstance(key, str) or not _SCRUB_KEY.fullmatch(key):
             raise ReceiptError(f"receipt_field_invalid:{field}")
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ReceiptError(f"receipt_field_invalid:{field}")
@@ -120,11 +135,13 @@ class Receipt:
     terminal_narrative_count: int
     current_narrative_count: int
     rollback_confirmation: str
+    window_days: int | None = None
+    window_cutoff: str | None = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> Receipt:
         missing = sorted(_RECEIPT_FIELDS - set(payload))
-        unknown = sorted(set(payload) - _RECEIPT_FIELDS)
+        unknown = sorted(set(payload) - (_RECEIPT_FIELDS | _OPTIONAL_RECEIPT_FIELDS))
         if missing:
             raise ReceiptError("receipt_missing_fields:" + ",".join(missing))
         if unknown:
@@ -172,6 +189,19 @@ class Receipt:
             f"ROLLBACK staging/{recovery_database} -> staging/{canonical_database}"
         ):
             raise ReceiptError("receipt_field_invalid:rollback_confirmation")
+        raw_window_days = payload.get("window_days")
+        raw_window_cutoff = payload.get("window_cutoff")
+        window_days: int | None = None
+        window_cutoff: str | None = None
+        if raw_window_days is not None or raw_window_cutoff is not None:
+            if (
+                not isinstance(raw_window_days, int)
+                or isinstance(raw_window_days, bool)
+                or raw_window_days <= 0
+            ):
+                raise ReceiptError("receipt_field_invalid:window_days")
+            window_days = raw_window_days
+            window_cutoff = _timestamp(raw_window_cutoff, field="window_cutoff")
         return cls(
             version=1,
             action=str(action),
@@ -200,7 +230,9 @@ class Receipt:
             classification_counts=_metric_counts(
                 payload["classification_counts"], field="classification_counts"
             ),
-            scrubbed_rows=_counts(payload["scrubbed_rows"], field="scrubbed_rows"),
+            scrubbed_rows=_scrubbed_counts(
+                payload["scrubbed_rows"], field="scrubbed_rows"
+            ),
             latest_timestamps=checked_latest,
             terminal_narrative_count=_nonnegative_integer(
                 payload["terminal_narrative_count"],
@@ -211,10 +243,12 @@ class Receipt:
                 field="current_narrative_count",
             ),
             rollback_confirmation=confirmation,
+            window_days=window_days,
+            window_cutoff=window_cutoff,
         )
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "version": self.version,
             "action": self.action,
             "completed_at": self.completed_at,
@@ -236,6 +270,10 @@ class Receipt:
             "current_narrative_count": self.current_narrative_count,
             "rollback_confirmation": self.rollback_confirmation,
         }
+        if self.window_days is not None and self.window_cutoff is not None:
+            payload["window_days"] = self.window_days
+            payload["window_cutoff"] = self.window_cutoff
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_payload(), sort_keys=True, separators=(",", ":"))

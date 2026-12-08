@@ -810,3 +810,37 @@ native X author_id columns remain available for compatibility.
 Collection activation remains disabled by default. A refresh is not authorization
 to enable benchmark schedules or serving. These candidate policy/grant instructions
 have not been applied to a live database by the benchmark implementation task.
+
+## Rolling 30-day window & deterministic grants (policy v5)
+
+To keep `pushinweight_staging` flat at ~10–12 GB on a `1c-2g` / `50 GB` Postgres
+instance (suspended at rest between rehearsals) while mirroring 100% of production's
+catalogs, brands, accounts, people, companies, products, benchmarks, events,
+dossiers, and job listings:
+
+- **Deterministic source grants:** generate idempotent PostgreSQL 18 SQL directly
+  from `config/staging_refresh.yaml` (no credentials or DB URLs required):
+  ```bash
+  python -m scripts.staging_refresh render-grants
+  ```
+  Apply the emitted SQL as the owner role on `pushinweight-db-shadow`. It revokes
+  `TEMPORARY` and `CREATE`, sets `default_transaction_read_only = on`, and grants
+  only `SELECT` on `copied_tables` / `sequences` and `MAINTAIN` on `excluded_tables`.
+- **Short-lived production snapshot & binary streaming:** `refresh` opens a single
+  `REPEATABLE READ READ ONLY` exported snapshot on `pushinweight-db-shadow` only
+  for `pg_dump` (schema + full catalogs), `pg_restore --section=pre-data`, chunked
+  `COPY BINARY` streaming of the last 30 days of `posts` (plus 1-hop quoted parents
+  and curated `CHECK`-constrained post links) + 24 post-owned child tables + metric
+  collection closure + referenced `collection_evidence_archives`, and sequence
+  state capture — then immediately rolls back the production snapshot and releases
+  production `cluster_lock` (`8675309`) before `--section=data`, `setval()`,
+  nullable-FK cleanup, and `--section=post-data`.
+- **Rotated staging target roles:** `config/staging_refresh.yaml` authorizes
+  Render-managed rotated staging login roles via `target.login_roles` (currently
+  `pushinweight_staging` and `pushinweight_staging_20261026`).
+- **Post-verify materialized views:** `materialization_state` remains scrubbed
+  through `validate()` and `verify()`. After `verify` succeeds, populate the active
+  staging materialized projections:
+  ```bash
+  python manage.py refresh_materializations
+  ```

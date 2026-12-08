@@ -110,6 +110,29 @@ def purge_relational_collection_runtime(cursor, purpose):
                     JOIN collection_observations o ON o.id=s.observation_id
                     JOIN pw_refresh_kept_runs k ON k.id=o.run_id
                     JOIN collection_observations prior ON prior.id=s.prior_snapshot_id
+                UNION SELECT s.result_run_id FROM collection_scope_runs s
+                    JOIN pw_refresh_kept_runs k ON k.id=s.run_id
+                UNION SELECT s.run_id FROM collection_observations o
+                    JOIN pw_refresh_kept_runs k ON k.id=o.run_id
+                    JOIN collection_scope_runs s ON s.id=o.scope_run_id
+                UNION SELECT a.run_id FROM collection_observations o
+                    JOIN pw_refresh_kept_runs k ON k.id=o.run_id
+                    JOIN collection_requests request ON request.id=o.request_id
+                    JOIN collection_attempts a ON a.id=request.attempt_id
+                UNION SELECT a.run_id FROM collection_observation_inputs i
+                    JOIN collection_observations o ON o.id=i.observation_id
+                    JOIN pw_refresh_kept_runs k ON k.id=o.run_id
+                    JOIN collection_requests request ON request.id=i.input_request_id
+                    JOIN collection_attempts a ON a.id=request.attempt_id
+                UNION SELECT a.run_id FROM collection_metric_gaps g
+                    JOIN collection_observations o ON o.id=g.observation_id
+                    JOIN pw_refresh_kept_runs k ON k.id=o.run_id
+                    JOIN collection_requests request ON request.id=g.evidence_request_id
+                    JOIN collection_attempts a ON a.id=request.attempt_id
+                UNION SELECT s.run_id FROM collection_requests request
+                    JOIN collection_attempts a ON a.id=request.attempt_id
+                    JOIN pw_refresh_kept_runs k ON k.id=a.run_id
+                    JOIN collection_scope_runs s ON s.id=request.scope_run_id
                 {request_use_lineage}
             ) refs WHERE referenced IS NOT NULL ON CONFLICT DO NOTHING
         """)

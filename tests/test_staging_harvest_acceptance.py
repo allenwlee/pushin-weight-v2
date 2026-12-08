@@ -579,6 +579,21 @@ def test_preflight_fails_closed_for_identity_database_and_credentials(
         )
 
 
+def test_preflight_accepts_rotated_target_login_role() -> None:
+    from monitor.staging_acceptance import prepare_staging_acceptance
+
+    prepared = prepare_staging_acceptance(
+        "A",
+        options=_options(),
+        cfg=_config(),
+        environ=_environment(),
+        database=_Connection(role="pushinweight_staging_20261026"),
+        policy=load_policy(POLICY_PATH),
+    )
+    assert prepared.profile.selected_call == "A"
+    assert prepared.profile.role == "pushinweight_staging_20261026"
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

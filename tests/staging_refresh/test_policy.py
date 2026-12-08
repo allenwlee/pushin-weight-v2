@@ -874,3 +874,147 @@ def test_dossier_history_is_copied_and_pre_dossier_sources_remain_supported():
     assert tables.isdisjoint(policy.scrub.truncate_tables)
     assert sequences <= policy.relations.sequences
     assert sequences <= policy.relations.optional_source_sequences
+
+
+def test_post_window_and_collection_subset_policy_contract() -> None:
+    policy = load_policy(POLICY_PATH)
+
+    assert policy.post_window is not None
+    assert policy.post_window.days == 30
+    assert policy.post_window.timestamp_column == "created_at"
+    assert policy.post_window.include_quoted_parents is True
+    assert "posts" in policy.post_window.windowed_tables
+    assert len(policy.post_window.windowed_tables) == 25
+    assert len(policy.post_window.pinned_post_fk_sources) == 7
+    assert dict(policy.post_window.nullable_post_fks) == {
+        "account_profile_snapshots": ("first_source_post_id",),
+        "brand_discovery_candidates": ("source_post_id",),
+    }
+
+    assert policy.collection_subset is not None
+    assert len(policy.collection_subset.metric_only_tables) == 11
+    assert (
+        policy.collection_subset.referenced_archive_table
+        == "collection_evidence_archives"
+    )
+    assert "collection_evidence_archives" in policy.relations.copied_tables
+    assert "collection_evidence_archives" not in policy.relations.excluded_tables
+    assert "collection_evidence_archives" not in policy.scrub.truncate_tables
+    assert policy.storage.target_disk_bytes == 53_687_091_200
+    assert policy.target.role == "pushinweight_staging"
+    assert policy.target.login_roles == (
+        "pushinweight_staging",
+        "pushinweight_staging_20261026",
+    )
+    assert policy.target.allowed_roles == frozenset(
+        {"pushinweight_staging", "pushinweight_staging_20261026"}
+    )
+
+
+def test_rotated_target_login_role_is_authorized_and_misconfiguration_rejected(
+    tmp_path: Path,
+) -> None:
+    policy = load_policy(POLICY_PATH)
+    rotated_role = "pushinweight_staging_20261026"
+    env = _environment(policy)
+    env[policy.target.environment] = (
+        f"postgresql://{rotated_role}:secret@{policy.target.host}:5432/"
+        f"{policy.target.database}"
+    )
+
+    result = authorize(
+        policy,
+        action="preflight",
+        environ=env,
+        source=_inspection(policy, source=True),
+        target=_inspection(policy, source=False, role=rotated_role),
+    )
+    assert result.target.role == rotated_role
+
+    with pytest.raises(PolicyError, match="target_role_mismatch"):
+        authorize(
+            policy,
+            action="preflight",
+            environ=env,
+            source=_inspection(policy, source=True),
+            target=_inspection(policy, source=False, role="unexpected_role"),
+        )
+
+    raw = yaml.safe_load(POLICY_PATH.read_text(encoding="utf-8"))
+    raw["source"]["login_roles"] = ["staging_refresh_reader"]
+    bad_source = tmp_path / "bad_source.yaml"
+    bad_source.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(PolicyError, match="policy_unknown_fields:source:login_roles"):
+        load_policy(bad_source)
+
+    raw = yaml.safe_load(POLICY_PATH.read_text(encoding="utf-8"))
+    raw["target"]["login_roles"] = ["pushinweight_staging", "staging_refresh_reader"]
+    bad_target_source_role = tmp_path / "bad_target_source_role.yaml"
+    bad_target_source_role.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(PolicyError, match="policy_field_invalid:target.login_roles"):
+        load_policy(bad_target_source_role)
+
+    raw = yaml.safe_load(POLICY_PATH.read_text(encoding="utf-8"))
+    raw["target"]["login_roles"] = ["pushinweight_staging_20261026"]
+    missing_primary = tmp_path / "missing_primary.yaml"
+    missing_primary.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(PolicyError, match="policy_field_invalid:target.login_roles"):
+        load_policy(missing_primary)
+
+
+def test_source_temp_privilege_is_rejected() -> None:
+    policy = load_policy(POLICY_PATH)
+    source = replace(_inspection(policy, source=True), has_temp_privilege=True)
+
+    with pytest.raises(PolicyError, match="source_temp_privilege_unexpected"):
+        authorize(
+            policy,
+            action="preflight",
+            environ=_environment(policy),
+            source=source,
+            target=_inspection(policy, source=False),
+        )
+
+
+def test_every_post_foreign_key_is_classified_for_windowed_refresh() -> None:
+    from django.apps import apps
+
+    policy = load_policy(POLICY_PATH)
+    assert policy.post_window is not None
+    windowed = policy.post_window.windowed_tables
+    pinned = {
+        (table, col)
+        for table, cols in policy.post_window.pinned_post_fk_sources.items()
+        for col in cols
+    }
+    nullable = {
+        (table, col)
+        for table, cols in policy.post_window.nullable_post_fks.items()
+        for col in cols
+    }
+
+    unclassified: list[str] = []
+    non_nullable_in_nullable_map: list[str] = []
+    for model in apps.get_models(include_auto_created=True):
+        if not model._meta.managed or model._meta.proxy:
+            continue
+        table = model._meta.db_table
+        for field in model._meta.concrete_fields:
+            remote = getattr(field, "remote_field", None)
+            if remote is None or remote.model is None:
+                continue
+            if remote.model._meta.db_table != "posts":
+                continue
+            column = field.column
+            if table in policy.relations.excluded_tables or table in windowed:
+                continue
+            if (table, column) in pinned:
+                continue
+            if (table, column) in nullable:
+                if not field.null:
+                    non_nullable_in_nullable_map.append(f"{table}.{column}")
+                continue
+            unclassified.append(f"{table}.{column}")
+
+    assert unclassified == []
+    assert non_nullable_in_nullable_map == []

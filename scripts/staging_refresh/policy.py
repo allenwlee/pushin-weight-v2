@@ -47,6 +47,27 @@ class EndpointPolicy:
     database: str
     role: str
     minimum_server_version: int
+    login_roles: tuple[str, ...] = ()
+
+    @property
+    def allowed_roles(self) -> frozenset[str]:
+        return frozenset(self.login_roles) | {self.role}
+
+
+@dataclass(frozen=True, slots=True)
+class PostWindowPolicy:
+    days: int
+    timestamp_column: str
+    include_quoted_parents: bool
+    pinned_post_fk_sources: Mapping[str, tuple[str, ...]]
+    windowed_tables: frozenset[str]
+    nullable_post_fks: Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionSubsetPolicy:
+    metric_only_tables: frozenset[str]
+    referenced_archive_table: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +173,19 @@ class RefreshPolicy:
     storage: StoragePolicy
     quiescence: QuiescencePolicy
     lifecycle: LifecyclePolicy
+    post_window: PostWindowPolicy | None = None
+    collection_subset: CollectionSubsetPolicy | None = None
+
+    @property
+    def streamed_tables(self) -> frozenset[str]:
+        tables: set[str] = set()
+        if self.post_window is not None:
+            tables.update(self.post_window.windowed_tables)
+        if self.collection_subset is not None:
+            tables.update(self.collection_subset.metric_only_tables)
+            if self.collection_subset.referenced_archive_table:
+                tables.add(self.collection_subset.referenced_archive_table)
+        return frozenset(tables)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +211,7 @@ class DatabaseInspection:
     base_tables: frozenset[str]
     views: frozenset[str]
     sequences: frozenset[str]
+    has_temp_privilege: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +235,7 @@ _TOP_LEVEL = {
     "quiescence",
     "database_lifecycle",
 }
+_OPTIONAL_TOP_LEVEL = {"post_window", "collection_subset"}
 _DATABASE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}\Z")
 _MIGRATION_NAME = re.compile(r"[a-z0-9_]{1,255}\Z")
 _MUTATING_ACTIONS = frozenset({"refresh", "rollback", "prune"})
@@ -281,7 +317,7 @@ def _strings(
     return result
 
 
-def _endpoint(raw: Mapping[str, Any], field: str) -> EndpointPolicy:
+def _endpoint(raw: Mapping[str, Any], field: str, *, allow_login_roles: bool = False) -> EndpointPolicy:
     expected = {
         "environment",
         "resource_id",
@@ -291,17 +327,26 @@ def _endpoint(raw: Mapping[str, Any], field: str) -> EndpointPolicy:
         "role",
         "minimum_server_version",
     }
+    if allow_login_roles and "login_roles" in raw:
+        expected = expected | {"login_roles"}
     _strict(raw, expected, field=field)
+    role = _line(raw, "role", field=field)
+    login_roles: tuple[str, ...] = (role,)
+    if allow_login_roles and "login_roles" in raw:
+        login_roles = _strings(raw, "login_roles", field=field)
+        if role not in login_roles:
+            raise PolicyError(f"policy_field_invalid:{field}.login_roles")
     endpoint = EndpointPolicy(
         environment=_line(raw, "environment", field=field),
         resource_id=_line(raw, "resource_id", field=field),
         host=_line(raw, "host", field=field).lower().rstrip("."),
         port=_integer(raw, "port", field=field, minimum=1),
         database=_line(raw, "database", field=field),
-        role=_line(raw, "role", field=field),
+        role=role,
         minimum_server_version=_integer(
             raw, "minimum_server_version", field=field, minimum=1
         ),
+        login_roles=login_roles,
     )
     if not _DATABASE_NAME.fullmatch(endpoint.database):
         raise PolicyError(f"policy_field_invalid:{field}.database")
@@ -376,14 +421,14 @@ def load_policy(path: str | Path) -> RefreshPolicy:
         raise PolicyError("policy_unreadable") from exc
     if not isinstance(raw, Mapping):
         raise PolicyError("policy_root_invalid")
-    _strict(raw, _TOP_LEVEL, field="root")
-    if raw.get("schema_version") != POLICY_SCHEMA_VERSION:
+    _strict(raw, _TOP_LEVEL | (set(raw) & _OPTIONAL_TOP_LEVEL), field="root")
+    if raw.get("schema_version") not in {POLICY_SCHEMA_VERSION, POLICY_SCHEMA_VERSION - 1}:
         raise PolicyError("policy_schema_version_unsupported")
 
     service_raw = _mapping(raw, "service")
     _strict(service_raw, {"id", "name", "enable_environment"}, field="service")
-    source = _endpoint(_mapping(raw, "source"), "source")
-    target = _endpoint(_mapping(raw, "target"), "target")
+    source = _endpoint(_mapping(raw, "source"), "source", allow_login_roles=False)
+    target = _endpoint(_mapping(raw, "target"), "target", allow_login_roles=True)
 
     deny_raw = _mapping(raw, "production_deny")
     _strict(deny_raw, {"resource_ids", "hosts", "databases"}, field="production_deny")
@@ -655,6 +700,73 @@ def load_policy(path: str | Path) -> RefreshPolicy:
     if not lifecycle.shadow_prefix.startswith(f"{target.database}_shadow_"):
         raise PolicyError("policy_shadow_prefix_invalid")
 
+    if source.role in target.allowed_roles:
+        raise PolicyError("policy_field_invalid:target.login_roles")
+    if target.allowed_roles & deny.databases:
+        raise PolicyError("policy_field_invalid:target.login_roles")
+
+    post_window: PostWindowPolicy | None = None
+    if "post_window" in raw:
+        pw_raw = _mapping(raw, "post_window")
+        _strict(
+            pw_raw,
+            {
+                "days",
+                "timestamp_column",
+                "include_quoted_parents",
+                "pinned_post_fk_sources",
+                "windowed_tables",
+                "nullable_post_fks",
+            },
+            field="post_window",
+        )
+        include_quoted = pw_raw.get("include_quoted_parents")
+        if not isinstance(include_quoted, bool):
+            raise PolicyError("policy_field_invalid:post_window.include_quoted_parents")
+        pinned_raw = _identifier_mapping(pw_raw, "pinned_post_fk_sources", field="post_window")
+        nullable_raw = _identifier_mapping(pw_raw, "nullable_post_fks", field="post_window")
+        windowed_tables = frozenset(_strings(pw_raw, "windowed_tables", field="post_window"))
+        if "posts" not in windowed_tables:
+            raise PolicyError("policy_field_invalid:post_window.windowed_tables")
+        if not windowed_tables <= relations.copied_tables:
+            raise PolicyError("policy_windowed_table_not_copied")
+        if not set(pinned_raw) <= relations.copied_tables:
+            raise PolicyError("policy_pinned_post_source_not_copied")
+        if not set(nullable_raw) <= (relations.copied_tables - windowed_tables):
+            raise PolicyError("policy_nullable_post_fk_invalid")
+        post_window = PostWindowPolicy(
+            days=_integer(pw_raw, "days", field="post_window", minimum=1),
+            timestamp_column=_line(pw_raw, "timestamp_column", field="post_window"),
+            include_quoted_parents=include_quoted,
+            pinned_post_fk_sources={k: tuple(sorted(v)) for k, v in pinned_raw.items()},
+            windowed_tables=windowed_tables,
+            nullable_post_fks={k: tuple(sorted(v)) for k, v in nullable_raw.items()},
+        )
+
+    collection_subset: CollectionSubsetPolicy | None = None
+    if "collection_subset" in raw:
+        cs_raw = _mapping(raw, "collection_subset")
+        cs_expected = {"metric_only_tables"}
+        if "referenced_archive_table" in cs_raw:
+            cs_expected = cs_expected | {"referenced_archive_table"}
+        _strict(cs_raw, cs_expected, field="collection_subset")
+        metric_only = frozenset(_strings(cs_raw, "metric_only_tables", field="collection_subset"))
+        if not metric_only <= relations.copied_tables:
+            raise PolicyError("policy_metric_only_table_not_copied")
+        if post_window is not None and (metric_only & post_window.windowed_tables):
+            raise PolicyError("policy_collection_subset_overlap")
+        ref_archive: str | None = None
+        if "referenced_archive_table" in cs_raw:
+            ref_archive = _line(cs_raw, "referenced_archive_table", field="collection_subset")
+            if not _DATABASE_NAME.fullmatch(ref_archive) or ref_archive not in relations.copied_tables:
+                raise PolicyError("policy_field_invalid:collection_subset.referenced_archive_table")
+            if ref_archive in metric_only or (post_window is not None and ref_archive in post_window.windowed_tables):
+                raise PolicyError("policy_collection_subset_overlap")
+        collection_subset = CollectionSubsetPolicy(
+            metric_only_tables=metric_only,
+            referenced_archive_table=ref_archive,
+        )
+
     return RefreshPolicy(
         path=resolved,
         service=ServicePolicy(
@@ -671,6 +783,8 @@ def load_policy(path: str | Path) -> RefreshPolicy:
         storage=storage,
         quiescence=quiescence,
         lifecycle=lifecycle,
+        post_window=post_window,
+        collection_subset=collection_subset,
     )
 
 
@@ -709,9 +823,11 @@ def _guard_endpoint(
     *,
     label: str,
 ) -> None:
-    for field in ("host", "port", "database", "role"):
+    for field in ("host", "port", "database"):
         if getattr(actual, field) != getattr(expected, field):
             raise PolicyError(f"{label}_{field}_mismatch")
+    if actual.role not in expected.allowed_roles:
+        raise PolicyError(f"{label}_role_mismatch")
 
 
 def _validate_recovery(policy: RefreshPolicy, recovery: str | None) -> str:
@@ -804,6 +920,8 @@ def _guard_source_inspection(policy: RefreshPolicy, source: DatabaseInspection) 
         raise PolicyError("source_tls_required")
     if not source.default_transaction_read_only or source.has_write_privileges:
         raise PolicyError("source_not_read_only")
+    if source.has_temp_privilege:
+        raise PolicyError("source_temp_privilege_unexpected")
 
     if "collection_runs" in source.base_tables and source.base_tables & (
         LEGACY_CATALOG_TABLES | frozenset(LEGACY_COLLECTION_TABLES.values())
@@ -872,7 +990,7 @@ def _guard_source_inspection(policy: RefreshPolicy, source: DatabaseInspection) 
 def _guard_target_inspection(policy: RefreshPolicy, target: DatabaseInspection) -> None:
     if target.database != policy.target.database:
         raise PolicyError("target_database_mismatch")
-    if target.role != policy.target.role:
+    if target.role not in policy.target.allowed_roles:
         raise PolicyError("target_role_mismatch")
     if target.server_version < policy.target.minimum_server_version:
         raise PolicyError("target_server_version_unsupported")

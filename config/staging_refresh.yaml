@@ -1,4 +1,4 @@
-schema_version: 4
+schema_version: 5
 
 service:
   id: crn-dain9moae00c73f7d73g
@@ -21,6 +21,9 @@ target:
   port: 5432
   database: pushinweight_staging
   role: pushinweight_staging
+  login_roles:
+    - pushinweight_staging
+    - pushinweight_staging_20261026
   minimum_server_version: 180000
 
 production_deny:
@@ -1061,9 +1064,75 @@ validation:
     - posts_unsanctioned_flags
 
 storage:
-  target_disk_bytes: 16106127360
+  target_disk_bytes: 53687091200
   required_reserve_ratio: 0.20
   local_free_space_multiplier: 2.0
+
+post_window:
+  days: 30
+  timestamp_column: created_at
+  include_quoted_parents: true
+  pinned_post_fk_sources:
+    event_dossier_sources:
+      - post_id
+    events:
+      - source_post_id
+    event_evidence:
+      - source_post_id
+    opportunities:
+      - source_post_id
+    job_listing_evidence:
+      - source_post_id
+    people_brand_affiliation_evidence:
+      - source_post_id
+    collection_observations:
+      - post_id
+  windowed_tables:
+    - posts
+    - account_post_appearances
+    - account_query_memberships
+    - post_subject_attributions
+    - post_synthesis_artifacts
+    - post_synthesis_texts
+    - post_translation_artifacts
+    - post_translation_texts
+    - posts_brands
+    - posts_brands_audience_topics
+    - posts_brands_classification_judgments
+    - posts_brands_classification_states
+    - posts_brands_discourse
+    - posts_brands_geopolitical_modes
+    - posts_brands_mentions
+    - posts_brands_product_labels
+    - posts_brands_products
+    - posts_brands_signals
+    - posts_unsanctioned_flags
+    - post_unsanctioned_flag_assignments
+    - posts_untracked_brand_promotions
+    - rare_type_category_assignments
+    - targeted_extraction_states
+    - targeted_extraction_attempts
+    - untracked_brand_promotion_evidence
+  nullable_post_fks:
+    account_profile_snapshots:
+      - first_source_post_id
+    brand_discovery_candidates:
+      - source_post_id
+
+collection_subset:
+  metric_only_tables:
+    - collection_runs
+    - collection_scope_runs
+    - collection_attempts
+    - collection_requests
+    - collection_observations
+    - collection_observation_inputs
+    - collection_resource_snapshots
+    - collection_metric_gaps
+    - collection_scope_cursor_receipts
+    - collection_scope_request_uses
+    - collection_observation_metric_selections
+  referenced_archive_table: collection_evidence_archives
 
 quiescence:
   harvest_environment: staging
