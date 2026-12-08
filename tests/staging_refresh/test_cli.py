@@ -218,14 +218,8 @@ def test_render_grants_emits_idempotent_sql_without_environment_or_runtime(
         f'REVOKE CREATE, TEMPORARY ON DATABASE "{policy.source.database}" '
         f'FROM "{policy.source.role}";'
     ) in sql_text
-    assert (
-        f'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "{policy.source.role}";'
-        in sql_text
-    )
-    assert (
-        f'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "{policy.source.role}";'
-        in sql_text
-    )
+    assert "REVOKE ALL ON TABLE public.%I FROM %I" in sql_text
+    assert "REVOKE ALL ON SEQUENCE public.%I FROM %I" in sql_text
     for relation in sorted(
         policy.relations.classified_tables | policy.relations.sequences
     ):
