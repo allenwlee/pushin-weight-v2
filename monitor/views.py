@@ -4251,10 +4251,9 @@ def build_prepared_home(kind, locale, now):
     filters = {"brands": open_keys, "window": HOME_WINDOW_DEFAULT}
     key = ComponentKey(kind, locale, tuple(open_keys))
     if kind == "home-chart":
-        generation = _home_chart_generation()
-        data = _build_home_chart_data(filters, locale, brands, now, generation)
-        if _home_chart_generation() != generation:
-            raise EachChartUnavailable("Homepage chart sources changed during preparation")
+        data = _live_home_chart_data(filters, locale, brands, now)
+        if data is None:
+            raise EachChartUnavailable("Homepage chart source generation is unavailable")
     elif kind == "home-feed":
         rows, _, has_more, _ = _feed_page_wire(
             locale=locale, window_days=HOME_WINDOW_DEFAULT, filters=filters,
@@ -4270,7 +4269,9 @@ def build_prepared_home(kind, locale, now):
     return key, data, None
 
 
-def _restore_prepared_home_chart(record, brands, normalized, locale, now, generation):
+def _restore_prepared_home_chart(
+    record, brands, normalized, locale, now, generation=None, *, check_generation=True,
+):
     if record is None or not record.cutoff <= now < record.valid_until:
         return None
     data = record.data
@@ -4279,8 +4280,10 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now, genera
         not isinstance(chart, dict)
         or data.get("brands") != brands
         or data.get("promotion") != normalized[_HOME_PROMOTION_FILTER]
-        or data.get("generation") is None
-        or data["generation"] != generation
+        or (
+            check_generation
+            and (data.get("generation") is None or data["generation"] != generation)
+        )
     ):
         return None
     days, series, totals = chart.get("days"), chart.get("series"), chart.get("totals")
@@ -4290,7 +4293,7 @@ def _restore_prepared_home_chart(record, brands, normalized, locale, now, genera
         chart.get("window_days") != HOME_WINDOW_DEFAULT
         or chart.get("granularity") != "minute"
         or computed_at != record.cutoff.isoformat()
-        or not isinstance(days, list) or not days
+        or not isinstance(days, list) or len(days) < 2
         or not isinstance(series, dict) or not isinstance(totals, dict)
         or series.keys() != totals.keys()
         or any(not isinstance(values, list) or len(values) != len(days) for values in series.values())
@@ -4347,15 +4350,20 @@ def _home_chart_component(window_days, filters, locale, *, scope=None, record=No
     fallback_key = f"home:prepared-fallback:{cache_locale}"
     cooldown_key = f"{fallback_key}:cooldown"
     with EachRequestBudget(seconds=fallback_seconds) as budget, budget.query_scope():
-        with transaction.atomic():
-            generation = _home_chart_generation()
-            cached = _restore_prepared_home_chart(record, brands, normalized, locale, now, generation)
-            if cached is not None:
-                return cached
-            local_record = cache.get(fallback_key)
-            cached = _restore_prepared_home_chart(local_record, brands, normalized, locale, now, generation)
-            if cached is not None:
-                return cached
+        cached = _restore_prepared_home_chart(
+            record, brands, normalized, locale, now, check_generation=False,
+        )
+        if cached is not None:
+            return cached
+        local_record = cache.get(fallback_key)
+        if local_record is not None:
+            with transaction.atomic():
+                generation = _home_chart_generation()
+                cached = _restore_prepared_home_chart(
+                    local_record, brands, normalized, locale, now, generation,
+                )
+                if cached is not None:
+                    return cached
         if cache.get(cooldown_key) or not _HOME_CHART_MISS_SLOT.acquire(blocking=False):
             raise EachChartUnavailable("Homepage chart live reader is busy")
         try:

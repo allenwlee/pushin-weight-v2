@@ -584,8 +584,17 @@ def test_online_barrier_releases_source_locks_when_state_row_is_busy(monkeypatch
             assert cursor.fetchone()[0] == 0
         attempts.append(delay)
 
+    from dataclasses import replace
+
+    from monitor import home_count_summary
+
     monkeypatch.setattr(materializations.time, "sleep", check_no_source_locks)
     monkeypatch.setattr(materializations, "_ONLINE_BARRIER_ATTEMPTS", 10)
+    monkeypatch.setattr(
+        home_count_summary,
+        "HOME_COUNTS",
+        replace(home_count_summary.HOME_COUNTS, online_barrier_attempts=10),
+    )
     with ThreadPoolExecutor(max_workers=1) as pool:
         writer = pool.submit(hold_state)
         try:
@@ -1017,9 +1026,10 @@ def test_materialization_optional_settings_validate_and_homepage_defaults_hold()
 
     from monitor.home_count_summary import HOME_COUNTS
 
-    assert HOME_COUNTS.refresh_timeout == "120s"
-    assert HOME_COUNTS.bootstrap_timeout is None
-    assert HOME_COUNTS.refresh_work_mem is None
+    assert HOME_COUNTS.refresh_timeout == "300s"
+    assert HOME_COUNTS.bootstrap_timeout == "300s"
+    assert HOME_COUNTS.refresh_work_mem == "16MB"
+    assert HOME_COUNTS.online_barrier_attempts == 61
     assert HOME_COUNTS.advance_barrier is False
     for field, invalid in (
         ("refresh_timeout", "0s"), ("refresh_timeout", "90s; SELECT 1"),

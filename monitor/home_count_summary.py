@@ -36,6 +36,10 @@ HOME_COUNTS = MaterializationDefinition(
     lock_id=REFRESH_LOCK,
     cutoff_sql="date_trunc('day', transaction_timestamp(), 'UTC')",
     online_refresh=True,
+    refresh_timeout="300s",
+    bootstrap_timeout="300s",
+    refresh_work_mem="16MB",
+    online_barrier_attempts=61,
 )
 
 

@@ -76,15 +76,75 @@ def test_chart_and_feed_parity_and_poll_cutoff(chart_context, prepared, monkeypa
 def test_source_correction_invalidates_chart_and_missing_feed_does_not_remove_chart(
     chart_context, prepared,
 ):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
     client, brand = chart_context
     post = _post(brand, "prepare-delete", NOW - timedelta(minutes=15))
-    prepared("home-chart")
+    record = prepared("home-chart")
     with override_settings(PREPARED_READER_HOME_ENABLED=True):
         response = client.get("/", {"locale": "en"}, secure=True)
         assert _payload(response)["totals"][brand.pk] == 1
         assert response.context["feed"]["rows"][0]["row_key"] == f"p:{post.pk}"
+        assert b"data-pw-chart-retry" not in response.content
+
         post.delete()
-        assert _payload(client.get("/chart/", _query(brand), secure=True))["totals"][brand.pk] == 0
+        with CaptureQueriesContext(connection) as queries:
+            warm = client.get("/chart/", _query(brand), secure=True)
+        assert _payload(warm)["totals"][brand.pk] == 1
+        assert not any("materialization_state" in q["sql"] for q in queries)
+
+        with patch.object(views, "_dashboard_now", return_value=record.valid_until):
+            expired = client.get("/chart/", _query(brand), secure=True)
+        assert _payload(expired)["totals"][brand.pk] == 0
+
+
+def test_prepared_chart_rejects_single_bucket_payload(chart_context, prepared):
+    client, brand = chart_context
+    _post(brand, "single-bucket", NOW - timedelta(minutes=15))
+    record = prepared("home-chart")
+    record.data["chart"]["days"] = record.data["chart"]["days"][:1]
+    record.data["chart"]["series"] = {k: v[:1] for k, v in record.data["chart"]["series"].items()}
+    with override_settings(PREPARED_READER_HOME_ENABLED=True):
+        payload = _payload(client.get("/chart/", _query(brand), secure=True))
+    assert len(payload["days"]) >= 2
+    assert payload["totals"][brand.pk] == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_build_prepared_home_chart_succeeds_during_concurrent_source_tick(chart_context):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    _, brand = chart_context
+    _post(brand, "prep-concurrent-first", NOW - timedelta(minutes=15))
+    original = views._build_home_pulse_payload
+    ticked = False
+
+    def write_from_another_connection():
+        try:
+            _post(brand, "prep-concurrent-second", NOW - timedelta(minutes=11))
+        finally:
+            connections.close_all()
+
+    def pulse(*args, **options):
+        nonlocal ticked
+        result = original(*args, **options)
+        if not ticked:
+            ticked = True
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                writer.submit(write_from_another_connection).result(timeout=3)
+        return result
+
+    with patch.object(views, "_build_home_pulse_payload", side_effect=pulse):
+        _, data, _ = views.build_prepared_home("home-chart", "en", NOW)
+
+    chart = data["chart"]
+    pulse_count = next(
+        row["current_count"] for row in chart["pulse"]["entries"] if row["nickname"] == brand.pk
+    )
+    assert chart["totals"][brand.pk] == pulse_count == 1
 
 
 
@@ -222,7 +282,8 @@ def test_one_home_component_timeout_leaves_other_visible(chart_context, prepared
             assert client.get("/feed/", _query(brand), secure=True).status_code == 503
 
 
-def test_prepared_chart_demand_is_visible_only_and_coalesced(chart_context, prepared, monkeypatch):
+def test_prepared_chart_does_not_record_legacy_trend_demand(chart_context, prepared, monkeypatch):
+    """Hourly Finance narratives replaced visitor demand shaping; neither prepare nor /chart/ writes demand."""
     from django.core.cache import cache
     from monitor import trend_narrative_demand
     from x_monitor import config
@@ -243,7 +304,8 @@ def test_prepared_chart_demand_is_visible_only_and_coalesced(chart_context, prep
         for _ in range(3):
             payload = _payload(client.get("/chart/", _query(brand), secure=True))
             assert payload["totals"][brand.pk] == 1
-        demand.assert_called_once()
+            assert "trend_narrative" in payload
+        demand.assert_not_called()
 
 
 def test_job_closure_stays_live_without_rebuilding_chart(chart_context, prepared, monkeypatch):
