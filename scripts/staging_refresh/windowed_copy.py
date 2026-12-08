@@ -162,7 +162,8 @@ def _expand_kept_run_ids(
 ) -> set[str]:
     """Iteratively close kept collection_runs UUIDs over all collection FK edges."""
     kept = set(seed_ids)
-    if not kept or "collection_runs" not in source_tables:
+    frontier = set(seed_ids)
+    if not frontier or "collection_runs" not in source_tables:
         return kept
 
     run_cols = set(columns_by_table.get("collection_runs", ()))
@@ -172,13 +173,49 @@ def _expand_kept_run_ids(
     gap_cols = set(columns_by_table.get("collection_metric_gaps", ()))
     snap_cols = set(columns_by_table.get("collection_resource_snapshots", ()))
     req_cols = set(columns_by_table.get("collection_requests", ()))
+    has_scopes = "collection_scope_runs" in source_tables
+    has_obs = "collection_observations" in source_tables
     has_attempts = "collection_attempts" in source_tables
     has_requests = "collection_requests" in source_tables and has_attempts
 
-    while True:
-        run_list = sorted(kept)
+    while frontier:
+        frontier_list = sorted(frontier)
+        kept_list = sorted(kept)
+        ctes: list[str] = []
+        cte_params: list[Any] = []
         parts: list[str] = []
-        params: list[Any] = []
+        part_params: list[Any] = []
+
+        if has_scopes:
+            s_cols = ["id"]
+            for c in ("result_run_id", "parent_scope_id", "prerequisite_scope_id", "resource_observation_id"):
+                if c in scope_cols:
+                    s_cols.append(c)
+            ctes.append(
+                f"kept_scopes AS MATERIALIZED ("
+                f"SELECT {', '.join(s_cols)} FROM collection_scope_runs "
+                f"WHERE run_id = ANY(%s::uuid[]))"
+            )
+            cte_params.append(frontier_list)
+
+        if has_obs:
+            o_cols = ["id"]
+            for c in ("supersedes_observation_id", "scope_run_id", "request_id"):
+                if c in obs_cols:
+                    o_cols.append(c)
+            ctes.append(
+                f"kept_obs AS MATERIALIZED ("
+                f"SELECT {', '.join(o_cols)} FROM collection_observations "
+                f"WHERE run_id = ANY(%s::uuid[]))"
+            )
+            cte_params.append(frontier_list)
+
+        if has_requests and "scope_run_id" in req_cols and has_scopes:
+            ctes.append(
+                "kept_attempts AS MATERIALIZED ("
+                "SELECT id FROM collection_attempts WHERE run_id = ANY(%s::uuid[]))"
+            )
+            cte_params.append(frontier_list)
 
         if "continuation_of_id" in run_cols:
             parts.append(
@@ -186,164 +223,139 @@ def _expand_kept_run_ids(
                 "FROM collection_runs r "
                 "WHERE r.id = ANY(%s::uuid[]) AND r.continuation_of_id IS NOT NULL"
             )
-            params.append(run_list)
+            part_params.append(frontier_list)
 
-        if "collection_scope_runs" in source_tables:
+        if has_scopes:
             if "result_run_id" in scope_cols:
                 parts.append(
                     "SELECT s.result_run_id AS referenced "
-                    "FROM collection_scope_runs s "
-                    "WHERE s.run_id = ANY(%s::uuid[]) AND s.result_run_id IS NOT NULL"
+                    "FROM kept_scopes s WHERE s.result_run_id IS NOT NULL"
                 )
-                params.append(run_list)
-            parent_cols = [
-                c for c in ("parent_scope_id", "prerequisite_scope_id") if c in scope_cols
-            ]
-            if parent_cols:
-                pred = " OR ".join(f"prior.id = s.{c}" for c in parent_cols)
+            for c in ("parent_scope_id", "prerequisite_scope_id"):
+                if c in scope_cols:
+                    parts.append(
+                        f"SELECT prior.run_id AS referenced "
+                        f"FROM kept_scopes s "
+                        f"JOIN collection_scope_runs prior ON prior.id = s.{c} "
+                        f"WHERE s.{c} IS NOT NULL"
+                    )
+            if "resource_observation_id" in scope_cols and has_obs:
                 parts.append(
                     "SELECT prior.run_id AS referenced "
-                    "FROM collection_scope_runs s "
-                    f"JOIN collection_scope_runs prior ON ({pred}) "
-                    "WHERE s.run_id = ANY(%s::uuid[])"
-                )
-                params.append(run_list)
-            if (
-                "resource_observation_id" in scope_cols
-                and "collection_observations" in source_tables
-            ):
-                parts.append(
-                    "SELECT prior.run_id AS referenced "
-                    "FROM collection_scope_runs s "
+                    "FROM kept_scopes s "
                     "JOIN collection_observations prior ON prior.id = s.resource_observation_id "
-                    "WHERE s.run_id = ANY(%s::uuid[])"
+                    "WHERE s.resource_observation_id IS NOT NULL"
                 )
-                params.append(run_list)
 
-        if "collection_observations" in source_tables:
+        if has_obs:
             if "supersedes_observation_id" in obs_cols:
                 parts.append(
                     "SELECT prior.run_id AS referenced "
-                    "FROM collection_observations o "
+                    "FROM kept_obs o "
                     "JOIN collection_observations prior ON prior.id = o.supersedes_observation_id "
-                    "WHERE o.run_id = ANY(%s::uuid[])"
+                    "WHERE o.supersedes_observation_id IS NOT NULL"
                 )
-                params.append(run_list)
-            if "scope_run_id" in obs_cols and "collection_scope_runs" in source_tables:
+            if "scope_run_id" in obs_cols and has_scopes:
                 parts.append(
                     "SELECT s.run_id AS referenced "
-                    "FROM collection_observations o "
+                    "FROM kept_obs o "
                     "JOIN collection_scope_runs s ON s.id = o.scope_run_id "
-                    "WHERE o.run_id = ANY(%s::uuid[])"
+                    "WHERE o.scope_run_id IS NOT NULL"
                 )
-                params.append(run_list)
             if "request_id" in obs_cols and has_requests:
                 parts.append(
                     "SELECT a.run_id AS referenced "
-                    "FROM collection_observations o "
+                    "FROM kept_obs o "
                     "JOIN collection_requests req ON req.id = o.request_id "
                     "JOIN collection_attempts a ON a.id = req.attempt_id "
-                    "WHERE o.run_id = ANY(%s::uuid[])"
+                    "WHERE o.request_id IS NOT NULL"
                 )
-                params.append(run_list)
 
-        if (
-            "collection_observation_inputs" in source_tables
-            and "collection_observations" in source_tables
-        ):
+        if "collection_observation_inputs" in source_tables and has_obs:
             if "input_observation_id" in inp_cols:
                 parts.append(
                     "SELECT prior.run_id AS referenced "
                     "FROM collection_observation_inputs i "
-                    "JOIN collection_observations o ON o.id = i.observation_id "
+                    "JOIN kept_obs o ON o.id = i.observation_id "
                     "JOIN collection_observations prior ON prior.id = i.input_observation_id "
-                    "WHERE o.run_id = ANY(%s::uuid[])"
+                    "WHERE i.input_observation_id IS NOT NULL"
                 )
-                params.append(run_list)
             if "input_request_id" in inp_cols and has_requests:
                 parts.append(
                     "SELECT a.run_id AS referenced "
                     "FROM collection_observation_inputs i "
-                    "JOIN collection_observations o ON o.id = i.observation_id "
+                    "JOIN kept_obs o ON o.id = i.observation_id "
                     "JOIN collection_requests req ON req.id = i.input_request_id "
                     "JOIN collection_attempts a ON a.id = req.attempt_id "
-                    "WHERE o.run_id = ANY(%s::uuid[])"
+                    "WHERE i.input_request_id IS NOT NULL"
                 )
-                params.append(run_list)
 
         if (
             "collection_metric_gaps" in source_tables
-            and "collection_observations" in source_tables
+            and has_obs
             and "evidence_request_id" in gap_cols
             and has_requests
         ):
             parts.append(
                 "SELECT a.run_id AS referenced "
                 "FROM collection_metric_gaps g "
-                "JOIN collection_observations o ON o.id = g.observation_id "
+                "JOIN kept_obs o ON o.id = g.observation_id "
                 "JOIN collection_requests req ON req.id = g.evidence_request_id "
                 "JOIN collection_attempts a ON a.id = req.attempt_id "
-                "WHERE o.run_id = ANY(%s::uuid[])"
+                "WHERE g.evidence_request_id IS NOT NULL"
             )
-            params.append(run_list)
 
         if (
             "collection_resource_snapshots" in source_tables
-            and "collection_observations" in source_tables
+            and has_obs
             and "prior_snapshot_id" in snap_cols
         ):
             parts.append(
                 "SELECT prior.run_id AS referenced "
                 "FROM collection_resource_snapshots rs "
-                "JOIN collection_observations o ON o.id = rs.observation_id "
+                "JOIN kept_obs o ON o.id = rs.observation_id "
                 "JOIN collection_observations prior ON prior.id = rs.prior_snapshot_id "
-                "WHERE o.run_id = ANY(%s::uuid[])"
+                "WHERE rs.prior_snapshot_id IS NOT NULL"
             )
-            params.append(run_list)
 
         if (
             "collection_scope_request_uses" in source_tables
-            and "collection_scope_runs" in source_tables
+            and has_scopes
             and has_requests
         ):
             parts.append(
                 "SELECT a.run_id AS referenced "
                 "FROM collection_scope_request_uses u "
-                "JOIN collection_scope_runs s ON s.id = u.scope_run_id "
+                "JOIN kept_scopes s ON s.id = u.scope_run_id "
                 "JOIN collection_requests req ON req.id = u.request_id "
-                "JOIN collection_attempts a ON a.id = req.attempt_id "
-                "WHERE s.run_id = ANY(%s::uuid[])"
+                "JOIN collection_attempts a ON a.id = req.attempt_id"
             )
-            params.append(run_list)
 
-        if (
-            has_requests
-            and "scope_run_id" in req_cols
-            and "collection_scope_runs" in source_tables
-        ):
+        if has_requests and "scope_run_id" in req_cols and has_scopes:
             parts.append(
                 "SELECT s.run_id AS referenced "
                 "FROM collection_requests req "
-                "JOIN collection_attempts a ON a.id = req.attempt_id "
+                "JOIN kept_attempts a ON a.id = req.attempt_id "
                 "JOIN collection_scope_runs s ON s.id = req.scope_run_id "
-                "WHERE a.run_id = ANY(%s::uuid[])"
+                "WHERE req.scope_run_id IS NOT NULL"
             )
-            params.append(run_list)
 
         if not parts:
             break
 
+        with_clause = f"WITH {', '.join(ctes)} " if ctes else ""
         query = (
-            "SELECT DISTINCT referenced::text FROM ("
+            with_clause
+            + "SELECT DISTINCT referenced::text FROM ("
             + " UNION ".join(parts)
             + ") refs WHERE referenced IS NOT NULL AND NOT (referenced = ANY(%s::uuid[]))"
         )
-        params.append(run_list)
-        cursor.execute(query, params)
+        cursor.execute(query, [*cte_params, *part_params, kept_list])
         discovered = {str(row[0]) for row in cursor.fetchall()}
         if not discovered:
             break
         kept.update(discovered)
+        frontier = discovered
 
     return kept
 
