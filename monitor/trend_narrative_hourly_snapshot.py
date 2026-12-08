@@ -250,9 +250,10 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
             long_window_bps=thresholds.long_window_allowance_bps,
         )
         observations = {}
+        batch_size = 21 if window_days == 1 else 4
         for state in ("sufficient", "partial"):
             eligible = iter(key for key in keys if coverages[key]["state"] == state)
-            while group := list(islice(eligible, 4)):
+            while group := list(islice(eligible, batch_size)):
                 coverage_options = {}
                 if state == "partial":
                     coverage_options["verified_intervals"] = {
@@ -260,7 +261,8 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
                     }
                 observations.update(fetch_finance_observations(
                     group, window_days=window_days, as_of=as_of, observed_at=observed_at,
-                    include_fine=True, **coverage_options,
+                    include_fine=True, include_history=False, timeout_ms=25_000,
+                    **coverage_options,
                 ))
         partial_series = {}
         for brand in roster:

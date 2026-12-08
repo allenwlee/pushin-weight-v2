@@ -314,3 +314,45 @@ def test_scoped_counts_keep_half_open_buckets_and_brand_coverage(window_days):
     assert [row["post_count"] for row in observed[first.pk]["fine"][:2]] == [2, 1]
     assert [row["post_count"] for row in observed[second.pk]["fine"][:2]] == [1, 0]
     assert all(not item["participation"] for item in observed.values())
+
+    coarse_only = facts.fetch_finance_observations(
+        [first.pk, second.pk], window_days=window_days, as_of=AS_OF, include_fine=False,
+        verified_intervals={
+            first.pk: ((start, start + coarse),),
+            second.pk: ((start + coarse, start + 2 * coarse),),
+        },
+    )
+    assert [row["post_count"] for row in coarse_only[first.pk]["series"]] == [3]
+    assert [row["post_count"] for row in coarse_only[second.pk]["series"]] == [1]
+    assert "fine" not in coarse_only[first.pk]
+    assert "fine" not in coarse_only[second.pk]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_fetch_finance_observations_supports_no_history_and_validates_timeout():
+    from core.models import Account, Brand, Post, PostBrand
+
+    brand = Brand.objects.create(nickname="finance_nohist")
+    author = Account.objects.create(author_id="finance_nohist_author")
+    post = Post.objects.create(
+        tweet_id="finance-nohist-1", author=author, text="signal post",
+        created_at=AS_OF - timedelta(hours=1),
+    )
+    PostBrand.objects.create(post=post, brand=brand)
+    Post.objects.filter(pk=post.pk).update(fetched_at=AS_OF - timedelta(minutes=30))
+
+    observed = facts.fetch_finance_observations(
+        [brand.pk], window_days=1, as_of=AS_OF, include_fine=True,
+        include_history=False, timeout_ms=25_000,
+    )[brand.pk]
+    assert observed["status"] == "available"
+    assert observed["history"] == []
+    assert sum(row["post_count"] for row in observed["series"]) == 1
+    assert sum(row["post_count"] for row in observed["fine"]) == 1
+    assert observed["participation"]["post_count"] == 1
+
+    with pytest.raises(ValueError, match="invalid_statement_timeout"):
+        facts.fetch_finance_observations([brand.pk], window_days=1, as_of=AS_OF, timeout_ms=500)
+    with pytest.raises(ValueError, match="invalid_statement_timeout"):
+        facts.fetch_finance_observations([brand.pk], window_days=1, as_of=AS_OF, timeout_ms=True)
