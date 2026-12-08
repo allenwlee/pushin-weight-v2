@@ -11,9 +11,16 @@ from tests.test_compressed_classifier import answers, case, extraction
 
 @pytest.mark.parametrize(("options", "expected_max_tokens"), [({}, 65_536), ({"max_tokens": 6000}, 6000)])
 def test_selected_batch_entry_uses_two_accounted_calls_and_versioned_trace(options, expected_max_tokens):
+    from core.classification_contract import COMPRESSED_CLASSIFIER_REVISIONS
     from monitor.cycle import _BoundedClassifierClient
-    from x_monitor.attribution import BrandRow, classify_batch_pragmatics_full
+    from x_monitor.attribution import (
+        BrandRow,
+        _tracked_brand_catalog,
+        _two_role_fingerprint,
+        classify_batch_pragmatics_full,
+    )
     from x_monitor.compressed_classifier import make_extraction_request
+    from x_monitor.compressed_classifier_prompts import RELEASE_PROMPT_REVISION
 
     class Client:
         request_profile = "compressed8_pulse_v1"
@@ -31,15 +38,70 @@ def test_selected_batch_entry_uses_two_accounted_calls_and_versioned_trace(optio
     sample = case()
     tweet = {"tweet_id": sample["case_id"], "text": sample["state"]["source_text"],
              "brand_ids": ["qwen"], "tracked_brand_catalog": sample["state"]["tracked_brands"]}
-    result = classify_batch_pragmatics_full([tweet], [BrandRow("qwen", "Qwen", "#000", False)], client, max_workers=1, **options)[0]
+    brands = [BrandRow("qwen", "Qwen", "#000", False)]
+    result = classify_batch_pragmatics_full([tweet], brands, client, max_workers=1, **options)[0]
     assert result["valid"]
     assert client.calls == len(dispatches) == 2
     assert [row["model"] for row in dispatches] == [Client.model, "jev-1.14.0"]
     assert dispatches[0]["max_tokens"] == expected_max_tokens
     assert make_extraction_request(sample, release_channels=Client.release_channels, **options)["max_tokens"] == expected_max_tokens
     assert all(row["_batch_context"]["post_ids"] == [sample["case_id"]] for row in dispatches)
-    assert result["classification_trace"]["final"]["prompt_version"] == "compressed8-pulse-merge-v4"
+    assert result["classification_trace"]["final"]["prompt_version"] == COMPRESSED_CLASSIFIER_REVISIONS[2]
     assert result["release_findings"][0]["observed_name"] == "Qwen4"
+    assert tweet["_classification_release_prompt_revision"] == RELEASE_PROMPT_REVISION
+    fingerprint = result["classification_trace"]["final"]["input_context_fingerprint"]
+    catalog = _tracked_brand_catalog(brands, [tweet])
+    assert fingerprint == _two_role_fingerprint(tweet, tracked_catalog=catalog)
+    legacy_input = {key: value for key, value in tweet.items() if key != "_classification_release_prompt_revision"}
+    assert fingerprint != _two_role_fingerprint(legacy_input, tracked_catalog=catalog)
+    links = {"https://t.co/doc": "https://docs.example/1/manual.pdf"}
+    assert _two_role_fingerprint({**tweet, "release_reference_links": links}, tracked_catalog=catalog) != fingerprint
+    assert _two_role_fingerprint({**legacy_input, "release_reference_links": links}, tracked_catalog=catalog) == (
+        _two_role_fingerprint(legacy_input, tracked_catalog=catalog)
+    )
+
+
+@pytest.mark.parametrize("cap, correction, names", [
+    (6, "Pro Pack", {"Echo"}),
+    (7, "Pro Pack", {"Pro Pack", "Echo"}),
+    (7, "Outside the source", {"Echo"}),
+])
+def test_optional_label_binding_respects_spare_physical_capacity_and_source(cap, correction, names):
+    from monitor.cycle import _BoundedClassifierClient
+    from x_monitor.attribution import BrandRow, classify_batch_pragmatics_full
+
+    source = "1 Orion changed its Pro Pack price.\n2 Echo launched a new feature."
+    def row(index, name, action):
+        return {"source_item": f"post#{index}", "subjects": [{"name": name, "scope": None}], "change_kind": action,
+                "category": "other", "assertion_text": source.splitlines()[index], "counterpart": None}
+
+    class Client:
+        request_profile = "compressed8_pulse_v1"
+        request_identity = "bounded-label-binding"
+        model = "deepseek-ai/DeepSeek-V4-Flash-0731"
+        release_channels = ("api", "weights")
+
+        def messages_create(self, **kwargs):
+            if kwargs["model"].startswith("deepseek"):
+                if kwargs.get("system", "").startswith("Resolve only"):
+                    assert kwargs["max_tokens"] <= 1024
+                    return {"labels": {"0": correction}}
+                return {"entities": [], "release_findings": {
+                    "schema": "pulse-release-findings-v1",
+                    "findings": [row(0, "Orion Pro Pack", "terms"), row(1, "Echo", "capability")],
+                }}
+            return answers(json.loads(kwargs["messages"][0]["content"]))
+
+    dispatches = []
+    client = _BoundedClassifierClient(Client(), maximum_calls=cap, pause_seconds=0,
+                                     before_dispatch=lambda request: dispatches.append(request["_batch_context"]["role"]))
+    tweet = {"tweet_id": "label-binding", "text": source, "brand_ids": ["qwen"],
+             "tracked_brand_catalog": case()["state"]["tracked_brands"]}
+    result, = classify_batch_pragmatics_full([tweet], [BrandRow("qwen", "Qwen", "#000", False)], client, max_workers=1)
+    assert result["valid"]
+    assert {r["observed_name"] for r in result["release_findings"]} == names
+    assert dispatches == (["extraction", "release_labels", "classification"] if cap == 7 else ["extraction", "classification"])
+    assert client.calls == len(dispatches)
 
 
 @pytest.mark.parametrize("failures, valid, attempts", [(1, True, 2), (3, False, 3)])

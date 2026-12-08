@@ -410,22 +410,27 @@ def definition_rows():
 
 
 @transaction.atomic
+def register_source(key):
+    name, kind, url, adapter, normalizer = SOURCES[key]
+    return DataSource.objects.get_or_create(
+        pk=key,
+        defaults={
+            "name": name,
+            "source_type": kind,
+            "website_url": url,
+            "adapter_key": adapter,
+            "identifier_normalizer": normalizer,
+        },
+    )
+
+
 def register_definitions(*, sources=None):
     selected_sources = set(SOURCES) if sources is None else set(sources)
     require(bool(selected_sources) and selected_sources <= SOURCES.keys(), 'unknown metric registry source')
     for key, (name, kind, url, adapter, normalizer) in SOURCES.items():
         if key not in selected_sources:
             continue
-        source, created = DataSource.objects.get_or_create(
-            pk=key,
-            defaults={
-                "name": name,
-                "source_type": kind,
-                "website_url": url,
-                "adapter_key": adapter,
-                "identifier_normalizer": normalizer,
-            },
-        )
+        source, created = register_source(key)
         if created or (not source.metadata and key != "github"):
             from core.benchmark_attribution import DEFAULTS
 
@@ -537,6 +542,40 @@ def validate_evidence_url(value):
         "HTTPS evidence URL without credentials/query required",
     )
     return value
+
+
+def _release_hf_receipt(subject, row):
+    """Allow a catalog-attested Product publisher without manufacturing a Company."""
+    from core.data_source_backfill_hf import catalog_repo_creation
+
+    marker = row.get("identifier_metadata", {}).get("release_catalog")
+    if not isinstance(marker, dict) or not marker.get("hf_receipt"):
+        return False
+    publisher = row.get("publisher_account_key")
+    if not publisher or str(publisher) != marker.get("publisher_account_key"):
+        return False
+    mapping = SourceSubjectMapping.objects.filter(
+        source_id="hf",
+        purpose="catalog",
+        subject=subject,
+        source_subject_kind="repository",
+        identifier_scope__code="model",
+        normalized_identifier=row["external_identifier"].casefold(),
+        mapping_hash=marker.get("mapping_hash"),
+        publisher_account_id=publisher,
+    ).first()
+    if not mapping:
+        return False
+    receipt = mapping.identifier_metadata.get("release_endpoint") or {}
+    require(
+        marker["hf_receipt"] == digest([
+            receipt.get("archive_sha256"), receipt.get("selector"), receipt.get("url"),
+        ]),
+        "HF catalog receipt differs from the reviewed source",
+    )
+    # This revalidates dedicated repository, publisher ownership and archived bytes.
+    catalog_repo_creation(subject, row["external_identifier"], publisher)
+    return True
 
 
 def mapping_budget_allowed(spec, config, statistics):
@@ -703,6 +742,12 @@ def prepare_collection(spec, *, eligibility_policy="text-benchmark-v1"):
             validate_statistics_mapping(subject, row, source, taxonomy)
         if subject.subject_kind == "product":
             product = subject.product
+            release_hf = source == "hf" and _release_hf_receipt(subject, row)
+            release_model_other = False
+            if not statistics and product.product_type_code == "model-other":
+                from core.release_chart_collection import matches_non_hf_release_recipe
+
+                release_model_other = release_hf or matches_non_hf_release_recipe(subject, row, config, spec)
             require(
                 (
                     product.product_type_code in {"llm-model", "other-ai-model", "agent-harness", "model-llm", "model-other", "agent", "harness"}
@@ -711,7 +756,8 @@ def prepare_collection(spec, *, eligibility_policy="text-benchmark-v1"):
                     )
                 )
                 if statistics
-                else product.product_type_code in {"llm-model", "model-llm"},
+                else product.product_type_code in {"llm-model", "model-llm"}
+                or release_model_other,
                 "product type is not reviewed as llm-model",
             )
             require(
@@ -736,21 +782,22 @@ def prepare_collection(spec, *, eligibility_policy="text-benchmark-v1"):
                     product.repo_id and normalized == product.repo_id.casefold(),
                     "HF repository identity mismatch",
                 )
-                require(
-                    product.hf_namespace
-                    and product.publisher_ownership
-                    and product.publisher_ownership.ownership_confirmed,
-                    "HF publisher ownership unconfirmed",
-                )
-                from core.models import BrandCompany
+                if not release_hf:
+                    require(
+                        product.hf_namespace
+                        and product.publisher_ownership
+                        and product.publisher_ownership.ownership_confirmed,
+                        "HF publisher ownership unconfirmed",
+                    )
+                    from core.models import BrandCompany
 
-                require(
-                    BrandCompany.objects.filter(
-                        brand_id=product.brand_id,
-                        company_id=product.publisher_ownership.company_id,
-                    ).exists(),
-                    "HF company does not own selected brand",
-                )
+                    require(
+                        BrandCompany.objects.filter(
+                            brand_id=product.brand_id,
+                            company_id=product.publisher_ownership.company_id,
+                        ).exists(),
+                        "HF company does not own selected brand",
+                    )
                 if publisher:
                     require(
                         str(product.publisher_account_id) == str(publisher),

@@ -14,6 +14,7 @@ from core.discovery import plan_discovery_calls
 from core.models import (
     Brand,
     Post,
+    PostBrand,
     PostEnrichmentState,
     RareTypeSearchDailyBudget,
     RareTypeSearchHit,
@@ -200,6 +201,7 @@ def test_each_query_keeps_its_provenance_through_real_post_ingestion(tmp_path, c
     assert post.source_query_id == call_id
     assert hit.run.lane == RUN_LANES[call_id]
     assert hit.run.source_query.query_text == QUERIES[call_id]
+    assert list(PostBrand.objects.filter(post=post).values_list("brand_id", flat=True)) == ["_unattributed"]
     assert PostEnrichmentState.objects.get(post=post).classification_status == "pending"
 
 

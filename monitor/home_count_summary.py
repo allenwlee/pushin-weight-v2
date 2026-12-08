@@ -84,6 +84,70 @@ def refresh_home_counts() -> dict[str, str | int]:
     return refresh_materialization(HOME_COUNTS)
 
 
+def home_counts_usable_boundary(
+    cursor: CursorWrapper,
+    *,
+    start: datetime,
+    end: datetime,
+    observation_cutoff: datetime,
+) -> datetime | None:
+    """Return the highest 15-minute boundary safely readable from home_brand_time_counts.
+
+    Guarantees every counted post in [start, boundary) had fetched_at <= observation_cutoff
+    and no unrefreshed mutation invalidates [start, boundary). Returns None when the
+    materialized view is unpopulated or unusable so callers fall back to source rows.
+    """
+    if connection.vendor != "postgresql":
+        return None
+    try:
+        with transaction.atomic():
+            if not _populated(cursor):
+                return None
+            day = utc_day(end)
+            cursor.execute(
+                f"""
+                SELECT boundary FROM (
+                    SELECT least(
+                        cutoff, %s::timestamptz, %s::timestamptz,
+                        CASE WHEN source_generation = published_generation THEN cutoff
+                        ELSE date_bin('15 minutes', dirty_since,
+                                      TIMESTAMPTZ '2000-01-01 00:00:00+00') END
+                    ) AS boundary, {_HISTORY_CLEAN} AS clean
+                    FROM materialization_state
+                    WHERE dataset_key = %s AND cutoff IS NOT NULL
+                    AND published_generation IS NOT NULL
+                    AND (source_generation = published_generation OR dirty_since IS NOT NULL)
+                ) publication WHERE clean OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
+                """,
+                [day, end, HOME_COUNTS.dataset_key],
+            )
+            publication = cursor.fetchone()
+            if not publication or publication[0] is None:
+                return None
+            boundary = publication[0]
+            if boundary <= start:
+                return None
+            cursor.execute(
+                """
+                SELECT date_bin('15 minutes', min(created_at),
+                                TIMESTAMPTZ '2000-01-01 00:00:00+00')
+                FROM posts
+                WHERE fetched_at > %s::timestamptz
+                  AND created_at >= %s::timestamptz
+                  AND created_at < %s::timestamptz
+                """,
+                [observation_cutoff, start, boundary],
+            )
+            future_row = cursor.fetchone()
+            if future_row and future_row[0] is not None:
+                boundary = min(boundary, future_row[0])
+            return boundary if boundary > start else None
+    except DatabaseError as error:
+        if _sqlstate(error) in _RECOVERABLE:
+            return None
+        raise
+
+
 def read_home_counts(
     *,
     start: datetime,

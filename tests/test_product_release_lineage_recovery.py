@@ -117,28 +117,61 @@ def test_recovery_preserves_non_x_source_without_fabricating_a_post():
     assert page["posts"] == ["lineage-post-5"]
 
 
-def test_online_index_covers_preexisting_lineage_claims(monkeypatch):
-    from django.db.migrations.executor import MigrationExecutor
+def test_online_index_covers_preexisting_lineage_claims():
+    from hashlib import sha256
 
-    from tests.test_product_release_lineage import _two_saved_findings
+    from django.db.migrations.executor import MigrationExecutor
+    from django.db.models import Value
+    from django.db.models.functions import MD5, Upper
 
     old = [("core", "0227_pulse_product_category_guard")]
     new = [("core", "0231_lineage_fanin_index")]
-    MigrationExecutor(connection).migrate(old)
+    executor = MigrationExecutor(connection)
+    branch_leaves = executor.loader.graph.leaf_nodes()
     try:
-        # Simulate the prior writer, which predates the new job operation.
-        monkeypatch.setattr("core.product_release_lineage_recovery.register_lineage_wakeup", lambda **kwargs: None)
-        _two_saved_findings()
-        assert EventDossierClaim.objects.filter(scope_key__startswith="pulse-lineage-v1:").exists()
+        executor.migrate(old)
+        apps = executor.loader.project_state(old).apps
+        excerpt = "Model 5 succeeds Model 4"
+        assertion = "Classifier-reported new_version: Model 4"
+        body = excerpt.encode()
+        source_hash = sha256(body).hexdigest()
+        finding_key = sha256(b"Model 5").hexdigest()
+        relation_hash = sha256(assertion.encode()).hexdigest()
+        with transaction.atomic():
+            kind, _ = apps.get_model("core", "EventKind").objects.get_or_create(code="product_release")
+            claim_kind, _ = apps.get_model("core", "EventClaimKind").objects.get_or_create(code="release_context")
+            post = apps.get_model("core", "Post").objects.create(tweet_id="lineage-before-index", text=excerpt)
+            dossier = apps.get_model("core", "EventDossier").objects.create(
+                event_kind_reference=kind, identity_key=finding_key,
+            )
+            source = apps.get_model("core", "EventDossierSource").objects.create(event_dossier=dossier, post=post)
+            archive = apps.get_model("core", "CollectionEvidenceArchive").objects.create(
+                content_sha256=source_hash, encoding="wire-bytes-v1", media_type="text/plain",
+                byte_count=len(body), body=body, capture_kind="response",
+            )
+            claim = apps.get_model("core", "EventDossierClaim").objects.create(
+                event_dossier_source=source, source_archive=archive, claim_kind_reference=claim_kind,
+                scope_key=f"pulse-lineage-v1:{finding_key}:{relation_hash}",
+                claim_hash=sha256((assertion + excerpt).encode()).hexdigest(), extraction_version="lineage-v1",
+                assertion_text=assertion, source_excerpt=excerpt, source_hash=source_hash,
+            )
+        executor = MigrationExecutor(connection)
+        executor.migrate(new)
+        indexed_claims = executor.loader.project_state(new).apps.get_model("core", "EventDossierClaim")
+        lookup = (
+            indexed_claims.objects.alias(assertion_hash=MD5(Upper("assertion_text")))
+            .filter(scope_key__startswith="pulse-lineage-v1:", source_archive__isnull=False,
+                    assertion_hash=MD5(Upper(Value(assertion))))
+            .order_by("id").values_list("id", flat=True)
+        )
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_ed_lineage_hash_id'::regclass")
+            assert cursor.fetchone() == (True,)
+            cursor.execute("SET LOCAL enable_seqscan = off")
+            assert list(lookup) == [claim.pk]
+            assert "idx_ed_lineage_hash_id" in lookup.explain()
     finally:
-        MigrationExecutor(connection).migrate(new)
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_ed_lineage_hash_id'::regclass")
-        assert cursor.fetchone()[0] is True
-        cursor.execute("SET LOCAL enable_seqscan = off")
-        cursor.execute("EXPLAIN SELECT id FROM event_dossier_claims WHERE source_archive_id IS NOT NULL AND scope_key LIKE 'pulse-lineage-v1:%%' AND md5(upper(assertion_text)) = md5(upper(%s))",
-                       ["Classifier-reported new_version: Model 4"])
-        assert "idx_ed_lineage_hash_id" in "\n".join(row[0] for row in cursor.fetchall())
+        MigrationExecutor(connection).migrate(branch_leaves)
 
 
 def test_synthetic_lookup_plan_with_unrelated_claim_history():
@@ -290,9 +323,15 @@ def test_identity_and_confirmed_review_register_distinct_transactional_wakeups(m
 
     original = recovery.register_lineage_wakeup
     monkeypatch.setattr(recovery, "register_lineage_wakeup", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("outbox failure")))
+    # Identity recorded a non-binding intake review; the failed confirmed review must roll back
+    # and leave that pointer untouched.
+    from core.event_dossiers import binding_review
+
+    before = EventDossier.objects.get(pk=parent["dossier_id"]).current_review_id
+    assert binding_review(EventDossier.objects.get(pk=parent["dossier_id"])) is None
     with pytest.raises(RuntimeError, match="outbox failure"):
         complete_review(parent["dossier_id"], **args)
-    assert EventDossier.objects.get(pk=parent["dossier_id"]).current_review_id is None
+    assert EventDossier.objects.get(pk=parent["dossier_id"]).current_review_id == before
     assert linked.count() == 1
     monkeypatch.setattr(recovery, "register_lineage_wakeup", original)
     review = complete_review(parent["dossier_id"], **args)

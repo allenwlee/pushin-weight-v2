@@ -1,0 +1,314 @@
+import pytest
+
+from core.models import Brand, BrandKeyword, Company, CompanyLabel, Locale, Product
+from core.smart_identifier import smartidentifier
+
+pytestmark = [pytest.mark.django_db, pytest.mark.requires_postgres]
+
+
+def test_catalog_spelling_and_table_scope():
+    brand = Brand.objects.create(nickname="deepseek")
+    product = Product.objects.create(brand=brand, display_name="DeepSeek V4")
+    preview = Product.objects.create(brand=brand, display_name="DeepSeek V4 Preview")
+    for spelling in ("deepseek-v4", "deepseek v4"):
+        result = smartidentifier("product", spelling)
+        assert (result.status, result.record_id) == ("matched", product.pk)
+        assert result.evidence
+    assert smartidentifier("product", "deepseek-v4-preview").record_id == preview.pk
+    assert smartidentifier("product", "dsv4").status == "pending"
+    assert smartidentifier("brand", "@deepseek_ai").record_id == brand.pk
+    assert smartidentifier("company", "@deepseek_ai").status == "pending"
+    BrandKeyword.objects.create(brand=brand, pattern="V4.1F")
+    assert smartidentifier("brand", "V4.1F").status == "pending"
+    assert smartidentifier("brand", "V4.1F model").record_id == brand.pk
+
+
+def test_conflict_and_localized_company_label():
+    for nick in ("alpha-test", "beta-test"):
+        brand = Brand.objects.create(nickname=nick)
+        BrandKeyword.objects.create(brand=brand, pattern="shared-test")
+    result = smartidentifier("brand", "shared-test")
+    assert result.status == "conflict" and result.record_id is None
+    company = Company.objects.create(nickname="company-test")
+    locale, _ = Locale.objects.get_or_create(code="und")
+    CompanyLabel.objects.create(company=company, locale=locale, label="共同研究")
+    assert smartidentifier("company", "共同研究").record_id == company.pk
+
+
+def test_reviewed_native_mapping_preserves_scope_and_role():
+    from core.collection_identity import register_github_mapping
+    from tests.test_collection_identity import identities
+
+    _, _, subject, repo = identities()
+    mapping = register_github_mapping(
+        subject=subject,
+        repo=repo,
+        role="dedicated_product",
+        evidence_url="https://github.com/publisher/family",
+        reviewed_by="fixture",
+    )
+    for spelling in (
+        "github:repository_id:123",
+        "publisher/family",
+        subject.product.repo_id,
+    ):
+        result = smartidentifier("product", spelling)
+        assert result.record_id == subject.product.pk
+    assert str(mapping.pk) in smartidentifier("product", "publisher/family").evidence[0]
+    assert smartidentifier("product", "123").status == "pending"
+    assert smartidentifier("product", "hf:repository_id:123").status == "pending"
+    mapping.identity_snapshot["role"] = "family_repository"
+    mapping.save(update_fields=["identity_snapshot"])
+    assert smartidentifier("product", "publisher/family").status == "pending"
+
+
+def test_qualified_writer_hands_off_only_on_creation(monkeypatch):
+    from core import smart_connector
+    from core.product_identity import register_hf_product
+
+    calls = []
+    monkeypatch.setattr(
+        smart_connector, "schedule_identified_entity", lambda row: calls.append(row.pk)
+    )
+    product, created = register_hf_product(
+        "publisher/qual", defaults={"display_name": "Qualified"}
+    )
+    assert created
+    assert register_hf_product("publisher/qual", defaults={}) == (product, False)
+    assert smartidentifier("product", "Qualified").record_id == product.pk
+    assert calls == [product.pk]
+
+
+def test_brand_search_hashtag_and_confirmed_token_roles():
+    from django.utils import timezone
+
+    from core.models import (
+        BrandDiscoveryCandidate,
+        BrandDiscoveryCandidateToken,
+        BrandHashtag,
+        BrandSearchTerm,
+    )
+    from core.smart_identifier import brand_label_candidates
+
+    brand = Brand.objects.create(nickname="test-labels")
+    BrandSearchTerm.objects.create(brand=brand, term="indexed spelling")
+    BrandHashtag.objects.create(brand=brand, hashtag="testspelling")
+    assert smartidentifier("brand", "indexed spelling").record_id == brand.pk
+    assert not brand_label_candidates("indexed spelling").exists()
+    assert smartidentifier("brand", "#testspelling").record_id == brand.pk
+    assert smartidentifier("brand", "testspelling").status == "pending"
+    now = timezone.now()
+    candidate = BrandDiscoveryCandidate.objects.create(
+        observed_name="Spelling",
+        candidate_identity="labels-test",
+        reviewed_brand=brand,
+        first_observed_at=now,
+        last_observed_at=now,
+    )
+    BrandDiscoveryCandidateToken.objects.create(
+        candidate=candidate,
+        form="Spelling",
+        kind="spelling",
+        script="Latin",
+        first_observed_at=now,
+        last_observed_at=now,
+    )
+    assert smartidentifier("brand", "Spelling").status == "pending"
+    candidate.verification_status = "confirmed"
+    candidate.save(update_fields=["verification_status"])
+    assert smartidentifier("brand", "Ｓpelling").record_id == brand.pk
+
+
+def test_official_handle_independently_identifies_brand_and_confirmed_company():
+    from core.account_identity import upsert_account
+    from core.models import BrandAccount, CompanyAccount, DataSource, Role
+
+    DataSource.objects.get_or_create(
+        id="x", defaults={"name": "X", "source_type": "social"}
+    )
+    account = upsert_account(
+        source="x", external_identifier="86843", handle="issuer_test"
+    )
+    official, _ = Role.objects.get_or_create(key="official")
+    brand = Brand.objects.create(nickname="brand-issuer")
+    company = Company.objects.create(nickname="company-issuer")
+    BrandAccount.objects.create(brand=brand, account=account, role=official)
+    relation = CompanyAccount.objects.create(
+        company=company, account=account, role=official
+    )
+    assert smartidentifier("brand", "@Issuer_Test").record_id == brand.pk
+    assert smartidentifier("company", "@Issuer_Test").status == "pending"
+    relation.ownership_confirmed = True
+    relation.save(update_fields=["ownership_confirmed"])
+    assert smartidentifier("company", "@Issuer_Test").record_id == company.pk
+
+
+@pytest.mark.parametrize("table", ("company", "brand"))
+def test_accepted_registration_requires_existing_switch_and_saved_decision(
+    monkeypatch, table
+):
+    from types import SimpleNamespace
+
+    from core.models import Account, OfficialCompanyAccountState
+    from x_monitor import config
+
+    cfg = SimpleNamespace(registration_enabled=False)
+    monkeypatch.setattr(
+        config, "load_config", lambda path: SimpleNamespace(official_company=cfg)
+    )
+    account = Account.objects.create(author_id="33445566", handle="Fixture_Org")
+    state = OfficialCompanyAccountState.objects.create(
+        account=account,
+        evidence_hash="a" * 64,
+        decision={"organization_name": "Fixture Org"},
+        status="accepted",
+    )
+    assert smartidentifier(table, "Fixture Org").status == "pending"
+    assert not Brand.objects.filter(nickname="fixture-org").exists()
+    cfg.registration_enabled = True
+    result = smartidentifier(table, "Fixture Org")
+    assert result.status == "matched" and result.record_id == "fixture-org"
+    state.refresh_from_db()
+    assert state.status == "registered"
+    assert state.registered_brand_id == state.registered_company_id == "fixture-org"
+
+
+def test_metric_family_mapping_cannot_identify_product():
+    from core.collection_identity import register_github_mapping
+    from tests.test_benchmark_download_db_models import measurement
+    from tests.test_collection_identity import identities
+
+    _, _, subject, repo = identities()
+    _, _, observation = measurement()
+    mapping = register_github_mapping(
+        subject=subject,
+        repo=repo,
+        role="family_repository",
+        version_selector="v2",
+        evidence_url="https://github.com/publisher/family",
+        reviewed_by="fixture",
+    )
+    mapping.purpose = "metric"
+    mapping.contract = observation.run.job.contract
+    mapping.save(update_fields=["contract", "purpose"])
+    assert smartidentifier("product", "github:repository_id:123").status == "pending"
+
+
+def test_policy_version_standalone_regex_and_ignored_tokens():
+    brand = Brand.objects.create(nickname="hunyuan")
+    other = Brand.objects.create(nickname="nemo_megatron")
+    BrandKeyword.objects.create(brand=other, pattern="DLSS")
+    BrandKeyword.objects.create(
+        brand=brand, pattern=r"private-alias[0-9]+", is_regex=True
+    )
+    assert smartidentifier("brand", "Hy5-preview").record_id == brand.pk
+    assert smartidentifier("brand", "NeMo").status == "pending"
+    assert smartidentifier("brand", "NeMo speech").record_id == other.pk
+    assert smartidentifier("brand", "TensorRT").record_id == other.pk
+    assert smartidentifier("brand", "private-alias21").record_id == brand.pk
+    assert smartidentifier("brand", "private-alias21-beta").status == "pending"
+    assert smartidentifier("brand", "DLSS").status == "pending"
+    assert smartidentifier("product", "Hy5-preview").status == "pending"
+
+
+@pytest.mark.parametrize("known", ("none", "distinct", "same"))
+def test_competing_accepted_accounts_do_not_register(monkeypatch, known):
+    from types import SimpleNamespace
+
+    from core.models import Account, BrandAccount, OfficialCompanyAccountState, Role
+    from x_monitor import config
+
+    monkeypatch.setattr(
+        config,
+        "load_config",
+        lambda path: SimpleNamespace(
+            official_company=SimpleNamespace(registration_enabled=True)
+        ),
+    )
+    known_ids = set()
+    official, _ = Role.objects.get_or_create(key="official")
+    for index in range(2):
+        account = Account.objects.create(
+            author_id=str(98000 + index), handle=f"Lab_{index}"
+        )
+        if known != "none":
+            brand, _ = Brand.objects.get_or_create(
+                nickname=f"verified-{index}" if known == "distinct" else "verified"
+            )
+            BrandAccount.objects.create(brand=brand, account=account, role=official)
+            known_ids.add(brand.pk)
+        OfficialCompanyAccountState.objects.create(
+            account=account,
+            evidence_hash=str(index) * 64,
+            decision={"organization_name": "Shared Lab"},
+            status="accepted",
+        )
+    result = smartidentifier("brand", "Shared Lab")
+    assert result.status == ("matched" if known == "same" else "conflict")
+    assert set(result.candidate_ids) == known_ids
+    assert len(result.evidence) == 2
+    assert not Brand.objects.filter(nickname="shared-lab").exists()
+    assert OfficialCompanyAccountState.objects.filter(status="accepted").count() == 2
+
+
+@pytest.mark.parametrize("different", [False, True])
+def test_selected_anchors_across_posts(monkeypatch, different):
+    from core import classified_product_releases, models
+    from core.event_dossiers import add_claim
+    from core.product_release_dossiers import persist_classified_release_findings
+    from tests.test_pulse_finding_persistence import finding
+
+    product = Product.objects.create(display_name="Model A")
+    other = Product.objects.create(display_name="Other") if different else product
+    stale = Product.objects.create(display_name="Superseded")
+    publications = {}
+    calls = []
+    for index, target in enumerate((product, other)):
+        post = models.Post.objects.create(
+            tweet_id=str(98100 + index), text="Released Model A"
+        )
+        item = finding()
+        if index:
+            item["assertions"][0]["source_locator"] = (
+                f"https://x.com/i/status/{post.pk}"
+            )
+        for revision in ("c", "d"):
+            rows = persist_classified_release_findings(
+                source={"kind": "post", "id": post.pk},
+                revision_id=revision * 64,
+                content_fingerprint="e" * 64,
+                extraction_version="fixture",
+                findings=[item],
+            )
+            result = rows["findings"][0]
+            claim = models.EventDossierClaim.objects.get(pk=result["anchor_claim_id"])
+            add_claim(
+                claim.event_dossier_source_id,
+                claim_kind="release_context",
+                scope_key="pulse-self-identity-v1:" + item["finding_key"],
+                assertion_text="Fixture identity",
+                source_excerpt=post.text,
+                extraction_version="pulse-product-identity-v1",
+                source_archive_id=claim.source_archive_id,
+                reported_product_id=target.pk if revision == "d" else stale.pk,
+            )
+        publications[post.pk] = (
+            {"revision_id": "d" * 64, "content_fingerprint": "e" * 64},
+            classified_product_releases._output_manifest([item]),
+            ("fixture",),
+        )
+
+    def selected_publication(post_id):
+        calls.append(post_id)
+        return publications[post_id]
+
+    monkeypatch.setattr(
+        classified_product_releases,
+        "_selected_release_publication",
+        selected_publication,
+    )
+    result = smartidentifier("product", string1="Model A")
+    assert result.status == ("conflict" if different else "matched")
+    assert set(result.candidate_ids) == {product.pk, other.pk}
+    assert sum("selected release claim" in row for row in result.evidence) == 2
+    assert sorted(calls) == sorted(publications)

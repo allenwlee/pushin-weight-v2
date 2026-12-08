@@ -219,7 +219,10 @@ def register_lineage_wakeup(*, parent_claim_id, cause_review_id, budgets, only_i
         raise ValueError("Explicit wakeup budgets required")
     claim = EventDossierClaim.objects.select_related("event_dossier_source").get(pk=parent_claim_id)
     dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
-    if str(dossier.current_review_id or "") != str(cause_review_id or ""):
+    from core.event_dossiers import binding_review_id
+
+    # A machine provisional review is not a parent review; only a binding review keys the wakeup.
+    if str(binding_review_id(dossier) or "") != str(cause_review_id or ""):
         raise ValueError("Parent review changed before wakeup registration")
     if claim.scope_key.startswith("pulse-finding-v1:"):
         packet = _read_pulse_packet(claim)
@@ -308,8 +311,10 @@ def drain_lineage_wakeup(job_id, *, max_seconds=None):
             raise ValueError("Invalid lineage wakeup ownership")
         claim, target = links[0].claim, targets[0]
         dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
+        from core.event_dossiers import binding_review_id
+
         cause = target.target_key.removeprefix("parent:")
-        if cause != str(dossier.current_review_id or "unreviewed"):
+        if cause != str(binding_review_id(dossier) or "unreviewed"):
             page = {"status": "superseded", "posts": [], "observations": [], "invalid": [], "more_remaining": False}
         else:
             page = find_lineage_dependents(parent_claim_id=claim.pk, after=scope.cursor or None,

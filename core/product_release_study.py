@@ -15,6 +15,7 @@ from core import models
 from core.collection_capture import archive_document
 from core.discussion_windows import capture_windows, discussion_packet, read_window
 from core.event_dossiers import (
+    binding_review,
     ProductReleaseInput,
     _digest,
     add_claim,
@@ -267,7 +268,7 @@ def apply_case(case, *, actor, assessed_at):
                 old = models.EventDossier.objects.get(pk=previous)
                 if (
                     old.pk == event.pk
-                    or old.current_review_id
+                    or binding_review(old)
                     or old.sources.count() != 1
                 ):
                     continue

@@ -40,6 +40,44 @@ pytestmark = pytest.mark.requires_postgres
 
 @override_settings(SECURE_SSL_REDIRECT=False, SESSION_COOKIE_SECURE=False, CSRF_COOKIE_SECURE=False)
 class PulseBrowserTests(StaticLiveServerTestCase):
+    def test_corrected_release_name_survives_merging_the_old_source_card(self):
+        from core import models
+        from core.classified_product_releases import _output_manifest
+        from core.product_release_dossiers import persist_classified_release_findings
+        from core.targeted_extraction import _merge_corrected_version_dossier
+        from tests.test_pulse_finding_persistence import finding
+
+        full = "@seedance 2.5 Flash is now available on Clico!"
+        post = Post.objects.create(tweet_id="98765432112345", text=full)
+        Brand.objects.get_or_create(nickname="browser-name")
+        for token, name in [("a", "2.5 Flash"), ("b", "seedance 2.5 Flash")]:
+            item = finding(name, token * 64)
+            item.update(version="2.5 Flash", novelty="availability_update")
+            item["assertions"][0].update(assertion_text=full, source_excerpt=full)
+            saved = persist_classified_release_findings(source={"kind":"post","id":post.pk},
+                        revision_id=token*64, content_fingerprint="c"*64,
+                        findings=[item], extraction_version="targeted")
+            models.PostBrandClassificationJudgment.objects.create(post=post,brand_id="browser-name",
+                revision_id=token*64,stage="content",canonical_judgment={},contract_version="pulse-release-only-v1",
+                taxonomy_version="pulse-release-only-v1",prompt_version="model-release-extraction-v2",
+                model="saved",provider_role="targeted-release",input_context_fingerprint="c"*64,
+                selector_version="pulse-release-only-v1",validation_state="release_only",
+                changes_json={"release_output": _output_manifest([item])})
+        destination = saved["findings"][0]
+        from django.db import transaction
+        with transaction.atomic():
+            _merge_corrected_version_dossier(post, {**destination, "finding":item})
+        with sync_playwright() as api:
+            browser=api.chromium.launch()
+            try:
+                page=browser.new_page(viewport={"width":1280,"height":900})
+                self.assertEqual(page.goto(self.live_server_url+"/pulse?locale=en").status,200)
+                titles=page.locator("article[data-pulse-event] h2").all_text_contents()
+                self.assertIn("seedance 2.5 Flash",titles)
+                self.assertNotIn("2.5 Flash",titles)
+            finally:
+                browser.close()
+
     def test_pulse_uses_general_shell_and_light_cards(self):
         event = pending_release("browser-general-style", "Cedar Preview")
         with sync_playwright() as p:

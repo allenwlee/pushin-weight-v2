@@ -1232,6 +1232,18 @@ def _overflow_ready_fingerprint(rows, brand_ids):
     return fingerprints.pop() if len(fingerprints) == 1 else None
 
 
+def _has_published_model_findings(post_ids, *, since):
+    """Use committed findings to wake recovery once per compressed batch."""
+    from core.models import EventDossierClaim
+    from core.product_release_findings import MODEL_CATEGORIES
+
+    return EventDossierClaim.objects.filter(
+        event_dossier_source__post_id__in=post_ids,
+        scope_key__startswith="pulse-category-v1:",
+        assertion_text__in=MODEL_CATEGORIES,
+        recorded_at__gte=since,
+    ).exists()
+
 def _publish_stage1_classification(
     *,
     post_id: str,
@@ -1357,6 +1369,7 @@ def _publish_stage1_classification(
         trace = result.get("classification_trace")
         final_trace = trace.get("final", {}) if isinstance(trace, dict) else {}
         selector = final_trace.get("selector_version", "") if isinstance(final_trace, dict) else ""
+        repeated_release_manifest = None
         if selector:
             repeated_brands = {
                 row.brand_id for row in prior_states
@@ -1370,6 +1383,7 @@ def _publish_stage1_classification(
             for row in prior_states:
                 if row.brand_id not in repeated_brands or not isinstance(row.selected_final_judgment.changes_json, dict):
                     continue
+                repeated_release_manifest = row.selected_final_judgment.changes_json.get("release_output")
                 reason = row.selected_final_judgment.changes_json.get("feed_replacement_reason")
                 if reason:
                     feed_replacement_reasons[row.brand_id] = reason
@@ -1429,7 +1443,9 @@ def _publish_stage1_classification(
         if is_combined and not result.get("release_unresolved"):
             from core.classified_product_releases import prepare_publication_findings
 
-            release_findings, release_manifest = prepare_publication_findings(post=post, tweet=tweet, result=result)
+            release_findings, release_manifest = prepare_publication_findings(
+                post=post, tweet=tweet, result=result, previous_manifest=repeated_release_manifest,
+            )
 
         if preserved_brands != expected and (promotion_retry or not is_combined):
             from core.classified_product_releases import (
@@ -1581,7 +1597,7 @@ def _publish_stage1_classification(
         if is_combined and not result.get("release_unresolved") and not promotion_retry:
             from core.classified_product_releases import persist_publication_findings
 
-            persist_publication_findings(post=post, findings=release_findings)
+            persist_publication_findings(post=post, findings=release_findings, access_page=tweet.get("_cited_access_page"))
             from core.models import TargetedExtractionState
 
             TargetedExtractionState.objects.filter(
@@ -1600,6 +1616,12 @@ def _publish_stage1_classification(
                     post_id=post_id, tweet=tweet, result=release_only, model=model, run_id=run_id
                 ):
                     raise ValueError("classification_release_only_not_persisted")
+            elif tweet.get("_cited_access_page") is not None:
+                if not persist_release_only(
+                    post_id=post_id, tweet=tweet, result={"valid": False, "release_only": True}, model=model,
+                    run_id=run_id, preserve_selected=True, supplement_access=True,
+                ):
+                    raise ValueError("classification_cited_page_not_persisted")
         if queue_release:
             from core.targeted_extraction import request_targeted_release
 
@@ -2542,6 +2564,8 @@ def _repair_result_matches_manifest(
 
 def plan_calls_for_cycle(
     cfg: Config | None = None,
+    *,
+    validate_query_lengths: bool = True,
 ) -> list[PlannedCall]:
     """Plan harvest calls from settings — shared by CycleRunner and backfill.
 
@@ -2601,6 +2625,7 @@ def plan_calls_for_cycle(
         list_id,
         x_query_specs,
         primary_keywords=primary_keywords,
+        validate_query_lengths=validate_query_lengths,
     )
     calls.extend(plan_discovery_calls(cfg, list_id=int(list_id)))
     return calls
@@ -2691,6 +2716,7 @@ class CycleRunner:
         # Per-cycle accumulators for the run summary
         self._posts_seen: int = 0
         self._posts_inserted: int = 0
+        self._scheduled_inserted_post_ids: set[str] = set()
         self._posts_updated: int = 0
         self._posts_persist_failed: int = 0
         self._posts_attributed: int = 0
@@ -2936,7 +2962,11 @@ class CycleRunner:
             calls = list(cached_planned_calls)
         else:
             try:
-                calls = plan_calls_for_cycle(self.cfg)
+                calls = plan_calls_for_cycle(
+                    self.cfg,
+                    # Report an oversized scheduled request on its own call entry.
+                    validate_query_lengths=self.cycle_kind != "scheduled",
+                )
             except (TypeError, ValueError) as exc:
                 logger.warning("CycleRunner._plan_calls: plan_calls failed: %s", exc)
                 self._errors.append(f"plan: {exc}")
@@ -3015,7 +3045,7 @@ class CycleRunner:
                                    caller MUST persist them but MUST NOT
                                    advance the cursor past the original window.
           "error"               -- the call failed (auth/rate/server/other).
-          "length_cap_exceeded" -- the query would exceed the 512-char cap
+          "length_cap_exceeded" -- the query would exceed the 512-byte cap
                                    once the time operators are injected.
           "daily_credit_ceiling" -- this discovery lane has no remaining
                                     provider-credit budget for another call.
@@ -3114,17 +3144,14 @@ class CycleRunner:
             max_pages_cap,
         )
 
-        # Guard the post-injection length (R7 / KTD6). plan_calls already ran
-        # assert_under_length_cap, but on the PRE-injection query -- it cannot
-        # see the ~44 chars the two time operators add. An over-cap query is
-        # the worst failure mode here: TwitterAPI.io returns zero results with
-        # NO error, so the call looks like a quiet window and the cursor would
-        # advance straight past a span that was never searched. Reporting it as
-        # a distinct failure keeps the cursor pinned so the window is retried.
+        # Guard each request after injecting its time range (R7 / KTD6).
+        # Scheduled planning leaves length validation to this per-call check.
+        # An over-cap query can look like a quiet window. Reporting a distinct
+        # failure preserves the cursor for the window that was never searched.
         # Length uses the original until_time (widest injection); walking the
         # upper bound shorter only shrinks the operator payload.
-        effective_query = (
-            f"{call.query_string} since_time:{since_time} until_time:{until_time}"
+        effective_query = XClient._effective_search_query(
+            call.query_string, since=None, since_time=since_time, until_time=until_time,
         )
         try:
             assert_under_length_cap(effective_query)
@@ -4183,6 +4210,8 @@ class CycleRunner:
                                 )
                     if created:
                         n_inserted += 1
+                        if self.cycle_kind == "scheduled":
+                            self._scheduled_inserted_post_ids.add(str(post.pk))
                     else:
                         n_updated += 1
                     n_attributed += n_attr
@@ -4243,6 +4272,11 @@ class CycleRunner:
         self, kept_posts: list[dict[str, Any]], **kwargs: Any,
     ) -> dict[str, Any]:
         """Shared boundary for collection, explicit batches and the worker."""
+        compressed_wakeup_since = None
+        if (self.cycle_kind == "enrichment" and self.cfg.llm.classifier_pipeline == "compressed8_pulse_v1"
+                and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED and not self.dry_run
+                and kwargs.get("repair_manifest") is None and kwargs.get("source_collection_job_id") is None):
+            compressed_wakeup_since = django_timezone.now()
         if self.cycle_kind == "backfill" or kwargs.get("source_collection_job_id") is not None:
             result = self._process_enrichment_claim_batch(kept_posts, **kwargs)
         elif self.cycle_kind == "scheduled" and self.cfg.harvest.enrichment.mode == "worker":
@@ -4300,6 +4334,8 @@ class CycleRunner:
         ):
             from monitor.pulse_processing import process_saved_findings
 
+            claimed_ids = set(result.get("enrichment_current_cycle_post_ids", ()))
+            claimed_ids.update(result.get("enrichment_carryover_post_ids", ()))
             source_ids = set()
             if self.cfg.llm.classifier_pipeline != "compressed8_pulse_v1":
                 from core.product_release_detection_queue import enqueue_posts
@@ -4310,8 +4346,6 @@ class CycleRunner:
                 }
                 source_ids.update(str(value) for value in (kwargs.get("post_ids") or ()))
                 if not result.get("classification_batch_wait_only"):
-                    claimed_ids = set(result.get("enrichment_current_cycle_post_ids", ()))
-                    claimed_ids.update(result.get("enrichment_carryover_post_ids", ()))
                     source_ids.update(claimed_ids.difference(result.get("classification_batch_waiting_ids", ())))
                 if source_ids:
                     try:
@@ -4327,14 +4361,17 @@ class CycleRunner:
             except Exception:
                 logger.exception("Classified Pulse recovery failed")
                 result["product_release_recovery"] = {"status": "error"}
-            if self.cycle_kind == "scheduled" or source_ids:
-                try:
+            try:
+                if self.cycle_kind == "scheduled" or source_ids or (
+                    compressed_wakeup_since is not None and claimed_ids
+                    and _has_published_model_findings(claimed_ids, since=compressed_wakeup_since)
+                ):
                     from core.product_release_acquisition import dispatch_due_recovery
 
                     result["product_release_acquisition_dispatch"] = dispatch_due_recovery()
-                except Exception:
-                    logger.exception("Post-collection release recovery dispatch failed")
-                    result["product_release_acquisition_dispatch"] = {"status": "error"}
+            except Exception:
+                logger.exception("Post-collection release recovery dispatch failed")
+                result["product_release_acquisition_dispatch"] = {"status": "error"}
         return result
 
     def _process_enrichment_claim_batch(
@@ -4529,6 +4566,7 @@ class CycleRunner:
                         {
                             "provenance": "stored_quote",
                             "text": post.quoted_text,
+                            **({"author_handle": post.quoted_author_handle} if post.quoted_author_handle else {}),
                         }
                     )
                 parent_text = local_parents.get(str(post.in_reply_to_id or ""))
@@ -4560,6 +4598,10 @@ class CycleRunner:
                 }
                 if settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
                     tweet["release_author_affiliations"] = affiliations_by_author.get(str(post.author_id), [])
+                if self.cfg.llm.classifier_pipeline == "compressed8_pulse_v1":
+                    from core.product_release_findings import source_reference_links
+
+                    tweet["release_reference_links"] = source_reference_links(text, post.entities)
                 classification_due = (
                     not translation_only
                     and state.source_collection_job_id == source_collection_job_id
@@ -4577,7 +4619,7 @@ class CycleRunner:
                         "author_description": post.author_description,
                         "profile_bio": post.author_profile_bio,
                         "observed_at": post.fetched_at.isoformat() if post.fetched_at else None,
-                    }])
+                    }], include_release_display_name=True)
                     sources = [
                         {**source, "text": source["text"][:2048]}
                         for source in evidence["sources"]
@@ -4736,6 +4778,14 @@ class CycleRunner:
             )
             if live_feed and getattr(classifier_client, "deferred_requests", False) is True:
                 catalog_mode = "baseline"
+            else:
+                retry_ids = {
+                    str(state.pk) for state in claimed_states
+                    if state.classification_attempts > 0 and str(state.pk) in classification_publish_ids
+                    and state.classification_error_code == "classification_content_response_invalid"
+                }
+                if retry_ids:
+                    feed_catalog_kwargs["content_retry_ids"] = retry_ids
             if catalog_mode != "baseline":
                 feed_catalog_kwargs["feed_catalog_mode"] = catalog_mode
             if classification_tweets:
@@ -4791,6 +4841,12 @@ class CycleRunner:
                 if validation_catalog is not None:
                     tweet["_classification_validation_catalog"] = validation_catalog
 
+            if (classifier_profile == "compressed8_pulse_v1" and classification_input_snapshot is None
+                    and repair_manifest is None and classification_tweets):
+                from core.product_release_access_pages import collect_cited_access_pages
+
+                collect_cited_access_pages(classification_tweets, {str(state.pk): state.post for state in claimed_states},
+                                           seconds=deadline.remaining() if deadline is not None else 8)
             if classifier_profile == "compressed8_pulse_v1" and repair_manifest is None:
                 prior_by_post = {}
                 for row in PostBrandClassificationState.objects.filter(
@@ -6916,6 +6972,9 @@ class CycleRunner:
             )
 
         # ---- Finalize ----
+        if self.cycle_kind == "scheduled" and "post_fetch" in summary:
+            # Backlog replay can insert after the post-fetch snapshot.
+            summary["post_fetch"]["inserted_post_ids"] = sorted(self._scheduled_inserted_post_ids)
         summary["totals"]["n_results"] = self._posts_seen
         summary["totals"]["n_backlog_capacity_refused"] = self._backlog_capacity_refused
         summary["totals"]["n_clamped_spans_queued"] = self._clamped_spans_queued

@@ -61,6 +61,8 @@ class RunClaim:
     lease_token: uuid.UUID
     direct_driver: str | None = None
     attempt_id: uuid.UUID | None = None
+    preserve_next_due_at: bool = False
+    next_due_on_success: datetime | None = None
 
 
 def _begin_attempt(run, *, attempt_key, limits, now, source_invocation_id=None):
@@ -269,7 +271,8 @@ def _key(job, invocation_id):
 @transaction.atomic
 def claim_job(
     job_id, *, invocation_id=None, manual_authorized=False, continue_from=None,
-    typed=False, now=None,
+    typed=False, now=None, expected_slot=None, initial_release_reading=False,
+    require_pulse_scope=False,
 ):
     now = now or timezone.now()
     # Campaign peers share a finite reservation ceiling. Lock in one order before
@@ -304,13 +307,37 @@ def claim_job(
         .get(pk=job_id)
     )
     validate_job(job)
+    preserve_next_due_at = False
+    next_due_on_success = None
+    if expected_slot is not None:
+        # A second dispatcher may have finished after our selection. Recheck
+        # eligibility while holding the same lock used to claim the job.
+        from core.collection_scheduling import due_job
+
+        decision = due_job(
+            job, now=now, allow_initial_release=initial_release_reading, require_pulse_scope=require_pulse_scope,
+        )
+        if not decision["due"] or decision["slot"] != expected_slot:
+            raise BusyJob("metric schedule slot is no longer due")
+        preserve_next_due_at = decision.get("fresh_release_reading", False)
+        if decision.get("next_due_on_success"):
+            next_due_on_success = datetime.fromisoformat(decision["next_due_on_success"])
     if typed:
         from core.data_source_backfill_opencode import (
             history_window,
             is_opencode_history,
+            is_release_publication_history,
         )
-        if is_opencode_history(job):
+        if is_opencode_history(job) or is_release_publication_history(job):
             history_window(job)
+            if job.job_key.startswith("release-history:"):
+                from core.release_chart_collection import _eligible_metric_product
+
+                targets = list(job.targets.select_related(
+                    "mapping__subject__product__product_type",
+                )[:2])
+                if len(targets) != 1 or not _eligible_metric_product(targets[0].mapping):
+                    raise BusyJob("Pulse history Product is no longer eligible")
     if typed:
         require(
             (
@@ -397,7 +424,7 @@ def claim_job(
     ):
         from core.collection_scheduling import schedule_slot
 
-        slot, _ = schedule_slot(job, now)
+        slot = datetime.fromisoformat(expected_slot) if expected_slot else schedule_slot(job, now)[0]
     if (
         job.purpose == "catalog" or job.instruction_version == 2
     ) and job.last_attempt_id:
@@ -562,7 +589,11 @@ def claim_job(
     job.last_attempt_attempt = attempt
     job.next_retry_at = None
     job.save()
-    return RunClaim(job.pk, run.pk, token, attempt_id=attempt.pk)
+    return RunClaim(
+        job.pk, run.pk, token, attempt_id=attempt.pk,
+        preserve_next_due_at=preserve_next_due_at,
+        next_due_on_success=next_due_on_success,
+    )
 
 
 @contextmanager
@@ -1572,8 +1603,15 @@ def finish_run(
             job.last_success = run
             if job.mode == "historical":
                 job.state = "completed"
+        elif claim.preserve_next_due_at and retry_at is None:
+            from core.collection_scheduling import _fresh_transport_retry
+
+            # Publish the cooldown before releasing the claim to other workers.
+            retry_at = _fresh_transport_retry(job, run, now) or now + timedelta(minutes=15)
         job.next_retry_at = retry_at if job.state == "ready" else None
-        job.next_due_at = next_due_at if job.state == "ready" else None
+        advance_daily = claim.next_due_on_success if status == "success" else None
+        if advance_daily or not claim.preserve_next_due_at:
+            job.next_due_at = (advance_daily or next_due_at) if job.state == "ready" else None
         job.save()
         return run
 

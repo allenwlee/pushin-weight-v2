@@ -142,17 +142,32 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
     *logical* planned calls, while allowing the provider client to make
     additional pagination requests in a real run.
     """
+    from datetime import UTC, datetime, timedelta
+
     from django.test import override_settings
 
-    from core.models import PostBrand
+    from core.models import HarvestBacklogWindow, PostBrand
     from monitor import cycle as cycle_mod
-    from monitor.cycle import CycleRunner
+    from monitor.cycle import CycleRunner, _cursor_key
     from scripts.harvest_cost import emit as cost_emit
     from tests.test_harvest_query_exhibit import (
         CURRENT_QUERY_EXHIBIT,
         EXPECTED_PLANNER_CALL_ORDER,
     )
     from x_monitor.config import load_config
+
+    replay_id = "2094999721551225268"
+    replay_call = next(
+        call for call in cycle_mod.plan_calls_for_cycle(load_config(CONFIG_PATH))
+        if call.call_id == "B1"
+    )
+    if enrichment_mode == "worker":
+        now = datetime.now(UTC).replace(microsecond=0)
+        start, end = now - timedelta(minutes=30), now - timedelta(minutes=15)
+        HarvestBacklogWindow.objects.create(
+            **_cursor_key(replay_call), original_since=start, original_until=end,
+            remaining_since=start, remaining_until=end, reason_code="page_cap",
+        )
 
     class FakeApi:
         timeout_s = 60
@@ -173,7 +188,7 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
                     "outcome": "received", "status_code": 200,
                     "body": b'{"tweets":[]}', "error_type": None,
                 })
-            return [
+            items = [
                 {
                     "id": "2094999721551225264",
                     "author_id": "u5-author-dots",
@@ -206,13 +221,22 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
                     "lang": "en",
                     "created_at": "Sat Jul 25 12:00:03 +0000 2026",
                 },
-            ], False
+            ]
+            if len(self.calls) > len(EXPECTED_PLANNER_CALL_ORDER):
+                items.append({**items[0], "id": replay_id})
+            received_at = datetime.now(UTC).isoformat()
+            return [{**item, "_api_received_at": received_at} for item in items], False
 
     api = FakeApi()
     enrichment_input: list[tuple[str, str, bool]] = []
+    first_commits = {}
     real_post_fetch = CycleRunner._run_post_fetch
 
     def capture_post_fetch(_runner, items, **_kwargs):
+        first_commits.update(
+            (item["_persisted_post_id"], item["_db_committed_at"])
+            for item in items if item["_db_inserted"]
+        )
         enrichment_input.extend(
             (
                 str(item["id"]),
@@ -265,28 +289,30 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
 
         collection = CollectionRun.objects.get(job__operation="x_cycle")
         assert collection.request_count == len(api.calls)
-        assert collection.scopes.filter(scope_kind="x_query").count() >= len(api.calls)
+        assert collection.scopes.filter(scope_kind="x_query").count() >= len(EXPECTED_PLANNER_CALL_ORDER)
         assert CollectionObservation.objects.filter(
             run=collection, post_id="2094999721551225264",
         ).count() == len(api.calls)
         assert CollectionObservationInput.objects.filter(
             observation__run=collection,
             observation__post_id="2094999721551225264",
-        ).count() == len(api.calls)
+        ).count() == len(EXPECTED_PLANNER_CALL_ORDER)
         assert PostEnrichmentState.objects.get(
             post_id="2094999721551225264",
         ).source_collection_job_id is None
 
     assert tuple(row["call_id"] for row in stats["planned_calls"]) == EXPECTED_PLANNER_CALL_ORDER
     captured_queries = tuple(query for query, _kwargs in api.calls)
-    assert captured_queries == tuple(CURRENT_QUERY_EXHIBIT.values())
+    assert captured_queries == tuple(CURRENT_QUERY_EXHIBIT.values()) + (
+        (replay_call.query_string,) if enrichment_mode == "worker" else ()
+    )
     assert all(
         kwargs["max_results"] == 2000
         and kwargs["max_pages"] == 100
         and kwargs["max_per_page"] == 20
         and kwargs["since_time"] == 1_785_067_200
         and kwargs["until_time"] == 1_785_067_260
-        for _query, kwargs in api.calls
+        for _query, kwargs in api.calls[:len(EXPECTED_PLANNER_CALL_ORDER)]
     )
     assert stats["totals"]["n_calls_planned"] == len(EXPECTED_PLANNER_CALL_ORDER)
     assert PostBrand.objects.filter(post_id="2094999721551225264", brand_id="dots").exists()
@@ -319,8 +345,16 @@ def test_real_cycle_captures_all_seven_queries_and_attributes_new_aliases(
         ]
         assert len(envelopes) == len(cohorts) == 1
         receipt = parse_cohort_line(cohorts[0], summary_envelope=envelopes[0])
-        assert receipt["inserted_post_ids"] == sorted(row[1] for row in enrichment_input)
-        assert len(receipt["inserted_post_ids"]) == stats["totals"]["n_inserted"] == 4
+        [replay] = stats["backlog_replays"]
+        assert replay["n_inserted"] == 1
+        assert replay["n_updated"] == 4
+        assert receipt["inserted_post_ids"] == sorted([*(row[1] for row in enrichment_input), replay_id])
+        assert len(receipt["inserted_post_ids"]) == stats["totals"]["n_inserted"] == 5
+        commits = envelopes[0]["summary"]["latency"]["api_to_db"]
+        assert sum(row["tweet_id"] == replay_id for row in commits) == 1
+        assert sum(row["tweet_id"] == enrichment_input[0][1] for row in commits) == len(api.calls)
+        for post_id, first_commit in first_commits.items():
+            assert min(row["db_committed_at"] for row in commits if row["tweet_id"] == post_id) == first_commit
         assert receipt["current_cycle_post_ids"] == []
         assert receipt["carryover_post_ids"] == []
         assert receipt["enrichment_state_facts"] == []
@@ -520,3 +554,25 @@ def test_scheduled_truncated_search_keeps_saved_post_and_partial_coverage(
         observation__post_id="partial-lineage-post",
     ).exists()
     assert stats["calls"][0]["cursor_advanced"] is False
+
+
+def test_oversized_brand_query_keeps_release_discovery_planned(tmp_path, monkeypatch):
+    from monitor import cycle
+    from tests.test_special_events_search import enabled_config
+    from x_monitor.query_plan import XQuerySpec
+    from x_monitor.special_events_search import CALL_IDS, RELEASE_QUERY
+
+    cfg = enabled_config(tmp_path)
+    monkeypatch.setattr(cycle, "_resolve_x_monitor_list_id", lambda cfg: 123)
+    specs = [
+        XQuerySpec(brands={"qwen": ["界" * 170]}, co_occurrence=[], call_id="OVER"),
+        XQuerySpec(brands={"qwen": ["qwen"]}, co_occurrence=[], call_id="VALID"),
+    ]
+    monkeypatch.setattr(cycle, "_resolve_x_query_specs", lambda *args, **kwargs: specs)
+
+    runner = cycle.CycleRunner(cfg=cfg, cycle_kind="scheduled")
+    calls = {call.call_id: call for call in runner._plan_calls()}
+
+    assert calls[CALL_IDS[1]].query_string == RELEASE_QUERY
+    assert calls["VALID"].query_string.startswith("(qwen)")
+    assert len(calls["OVER"].query_string.encode("utf-8")) > 512

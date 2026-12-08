@@ -1,0 +1,571 @@
+{
+  "provenance": {
+    "posts": "pw-goal20/frozen/intake.json (public post and public author fields only)",
+    "release_receipt": "Verbatim PULSE_STAGE_RECEIPT from wave-{2,3,4}/classify-1-report.json. Feed classification is supplied as complete.",
+    "catalog": "pw-goal20/catalog-before-trial.json, frozen/baseline.json and confirmed pretrial catalog ownership rows in hf-namespace-evidence.json",
+    "hf": "Exact key projection from archived HTTP 200 bodies. SHA-256 identifies the original body. Base was acquired as a parent of Preview.",
+    "held_out": "GLM-5.3-Flash, outside twenty cases. Public announcement and sibling Product 2257 from pulse-glm-flash-preview.json. September catalog capture for Product 2255 supplies native fields. Restore native row before its Brand and source post association; no expanded URL or extractor response retained for this post."
+  },
+  "brands": {
+    "chatglm": "ChatGLM",
+    "ernie": "Baidu ERNIE",
+    "moonshot_kimi": "Moonshot Kimi",
+    "wenxin": "Wenxin / Wenxin",
+    "hunyuan": "Hunyuan",
+    "glm": "Zhipu GLM",
+    "qianfan": "Qianfan",
+    "autoglm": "AutoGLM",
+    "codegeex": "CodeGeeX",
+    "cogagent": "CogAgent",
+    "cogvideo": "CogVideo",
+    "cogview": "CogView",
+    "cogvlm": "CogVLM"
+  },
+  "brand_companies": {
+    "glm": "zhipu",
+    "moonshot_kimi": "moonshot",
+    "ernie": "baidu",
+    "hunyuan": "tencent",
+    "chatglm": "zhipu",
+    "wenxin": "baidu",
+    "qianfan": "baidu",
+    "autoglm": "zhipu",
+    "codegeex": "zhipu",
+    "cogagent": "zhipu",
+    "cogvideo": "zhipu",
+    "cogview": "zhipu",
+    "cogvlm": "zhipu"
+  },
+  "hf_namespaces": [
+    [
+      "brand",
+      "moonshotai",
+      "moonshot_kimi",
+      "official",
+      "2026-11-30T00:27:09.67362+00:00"
+    ],
+    [
+      "company",
+      "baidu",
+      "baidu",
+      "official",
+      "2026-07-23T07:45:04.400168+00:00",
+      true
+    ],
+    [
+      "company",
+      "moonshotai",
+      "moonshot",
+      "official",
+      "2026-07-23T07:45:04.446196+00:00",
+      true
+    ],
+    [
+      "company",
+      "zai-org",
+      "zhipu",
+      "official",
+      "2026-10-07T06:56:30.561017+00:00",
+      true
+    ]
+  ],
+  "kimi_before": [
+    2425,
+    "Kimi K3.1 Pro",
+    "moonshotai/Kimi-K3.1-Pro",
+    "moonshot_kimi",
+    "71396c5d-fca6-4f11-a8d7-8870c2f1406e"
+  ],
+  "kimi_original_dossier": "e1e76a59-60c7-4748-bcf4-105e85495002",
+  "kimi_catalog_aliases": [
+    [
+      "moonshot_kimi",
+      "keyword",
+      "kimi"
+    ],
+    [
+      "moonshot_kimi",
+      "keyword",
+      "moonshot"
+    ],
+    [
+      "moonshot_kimi",
+      "keyword",
+      "moonshot ai"
+    ],
+    [
+      "moonshot_kimi",
+      "keyword",
+      "Kimi"
+    ],
+    [
+      "moonshot_kimi",
+      "keyword",
+      "MoonshotAI"
+    ],
+    [
+      "moonshot_kimi",
+      "search_term",
+      "Moonshot AI"
+    ],
+    [
+      "moonshot_kimi",
+      "search_term",
+      "kimi"
+    ],
+    [
+      "moonshot_kimi",
+      "search_term",
+      "moonshot"
+    ]
+  ],
+  "sources": {
+    "2118424941251235931": {
+      "post": {
+        "tweet_id": "2118424941251235931",
+        "text": "Open weights at 2.8T are open to almost nobody.\n\nMoonshot put Kimi K3.1 Pro on Hugging Face this week: 2.8T MoE (104B active), 1M context, image+text. vLLM has day-0 support; the licence freezes large MaaS vendors above $20M revenue without a separate deal. Contrast with Hy4 still promising weights. I'd ask who can actually host it before calling it open for my client.\n\nCan your team run a 2.8T MoE, or is \"open weights\" just another API?\n\nhttps://t.co/CKhzPSRuZu",
+        "author_id": "148408695",
+        "author_handle": "anilpervaiz",
+        "author_name": "Anil Pervaiz",
+        "author_description": "",
+        "lang": "en",
+        "created_at": "2026-11-05T19:27:19+00:00",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/CKhzPSRuZu",
+              "indices": [
+                443,
+                466
+              ],
+              "display_url": "huggingface.co/moonshotai/Kim…",
+              "expanded_url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro"
+            }
+          ],
+          "symbols": [],
+          "hashtags": [],
+          "user_mentions": []
+        },
+        "tweet_url": "https://x.com/anilpervaiz/status/2118424941251235931"
+      },
+      "brand_ids": [
+        "hunyuan",
+        "moonshot_kimi"
+      ],
+      "official_links": [],
+      "release_receipt": {
+        "action": "classify",
+        "at": "2026-11-30T14:34:14.158731+09:00",
+        "post_id": "2118424941251235931",
+        "release_records": [
+          {
+            "model_name": "Kimi K3.1 Pro",
+            "source_excerpt": "Moonshot put Kimi K3.1 Pro on Hugging Face this week: 2.8T MoE (104B active), 1M context, image+text. vLLM has day-0 support; the licence freezes large MaaS vendors above $20M revenue without a separate deal.",
+            "brand_id": "moonshot_kimi",
+            "organization_name": "Moonshot",
+            "organization_handle": null,
+            "candidate_repo_id": "moonshotai/Kimi-K3.1-Pro",
+            "version": null,
+            "release_channel": "stable",
+            "release_value": null,
+            "release_precision": "unknown",
+            "source_url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro",
+            "categories": [
+              "model-llm"
+            ],
+            "confidence": "high",
+            "publisher_relation": "attributed_party",
+            "attributed_party": "Moonshot",
+            "novelty": "new_release",
+            "claim_kind": "availability",
+            "access_channel": "weights",
+            "milestones": [
+              {
+                "claim_kind": "availability",
+                "source_excerpt": "Moonshot put Kimi K3.1 Pro on Hugging Face this week",
+                "access_channel": "weights",
+                "release_precision": "unknown",
+                "release_value": null
+              }
+            ],
+            "family_name": null,
+            "family_excerpt": null,
+            "lineage_evidence": []
+          }
+        ]
+      }
+    },
+    "2120425542688379314": {
+      "post": {
+        "tweet_id": "2120425542688379314",
+        "text": "Introducing ERNIE 5.5 Flash Preview, first post-trained model built on the ERNIE 5.5 Flash Base we released earlier. Weights will be open-sourced by November 25.\n\n🔷 280B total / 14B active, 1M-token context\n🔷 Over 200 tokens/s per user on Baidu Qianfan",
+        "author_id": "1939556424906100736",
+        "author_handle": "Baidu_ERNIE",
+        "author_name": "Baidu ERNIE",
+        "author_description": "",
+        "lang": "en",
+        "created_at": "2026-11-11T07:56:59+00:00",
+        "entities": {
+          "urls": [],
+          "symbols": [],
+          "hashtags": [],
+          "user_mentions": []
+        },
+        "tweet_url": "https://x.com/Baidu_ERNIE/status/2120425542688379314"
+      },
+      "brand_ids": [
+        "ernie",
+        "wenxin"
+      ],
+      "official_links": [
+        [
+          "1939556424906100736",
+          "Baidu_ERNIE",
+          "official",
+          "ernie"
+        ],
+        [
+          "1939556424906100736",
+          "Baidu_ERNIE",
+          "official",
+          "wenxin"
+        ]
+      ],
+      "release_receipt": {
+        "action": "classify",
+        "at": "2026-11-30T14:36:33.164403+09:00",
+        "post_id": "2120425542688379314",
+        "release_records": [
+          {
+            "model_name": "ERNIE 5.5 Flash Preview",
+            "source_excerpt": "Introducing ERNIE 5.5 Flash Preview, first post-trained model built on the ERNIE 5.5 Flash Base we released earlier. Weights will be open-sourced by November 25.",
+            "brand_id": "ernie",
+            "organization_name": "Baidu ERNIE",
+            "organization_handle": "Baidu_ERNIE",
+            "candidate_repo_id": null,
+            "version": "5.5 Flash Preview",
+            "release_channel": "preview",
+            "release_value": null,
+            "release_precision": "unknown",
+            "source_url": "https://x.com/Baidu_ERNIE/status/2120425542688379314",
+            "categories": [
+              "model-llm"
+            ],
+            "publisher_relation": "source_author",
+            "attributed_party": null,
+            "novelty": "new_release",
+            "claim_kind": "release_report",
+            "access_channel": null,
+            "milestones": [
+              {
+                "claim_kind": "availability",
+                "source_excerpt": "Weights will be open-sourced by November 25.",
+                "access_channel": "weights",
+                "release_precision": "day",
+                "release_value": "2025-11-25"
+              }
+            ],
+            "family_name": "ERNIE",
+            "family_excerpt": "Introducing ERNIE 5.5 Flash Preview, first post-trained model built on the ERNIE 5.5 Flash Base we released earlier. Weights will be open-sourced by November 25.",
+            "lineage_evidence": [],
+            "confidence": 0.9
+          },
+          {
+            "model_name": "ERNIE 5.5 Flash Base",
+            "source_excerpt": "first post-trained model built on the ERNIE 5.5 Flash Base we released earlier",
+            "brand_id": "ernie",
+            "organization_name": "Baidu ERNIE",
+            "organization_handle": "Baidu_ERNIE",
+            "candidate_repo_id": null,
+            "version": "5.5 Flash Base",
+            "release_channel": "stable",
+            "release_value": null,
+            "release_precision": "unknown",
+            "source_url": "https://x.com/Baidu_ERNIE/status/2120425542688379314",
+            "categories": [
+              "model-llm"
+            ],
+            "publisher_relation": "source_author",
+            "attributed_party": null,
+            "novelty": "historical_release",
+            "claim_kind": "release_report",
+            "access_channel": null,
+            "milestones": [],
+            "family_name": "ERNIE",
+            "family_excerpt": "Introducing ERNIE 5.5 Flash Preview, first post-trained model built on the ERNIE 5.5 Flash Base we released earlier.",
+            "lineage_evidence": [],
+            "confidence": 0.8
+          }
+        ]
+      }
+    },
+    "2125095837063958845": {
+      "post": {
+        "tweet_id": "2125095837063958845",
+        "text": "A quick update on ERNIE 5.5 Flash Preview: model weights are now available on Hugging Face and ModelScope.\nThe 280B-parameter model (14B active per token, 1M-token context) now supports local deployment via vLLM and SGLang.\nDevelopers are welcome to download, fine-tune, and build on the model.\n\n🔗 Hugging Face: https://t.co/UcyFWl5YTu\n🔗 ModelScope: https://t.co/oI1wYkE1Uz",
+        "author_id": "2502019975",
+        "author_handle": "BaiduResearch",
+        "author_name": "Baidu Research",
+        "author_description": "Baidu Research brings together top talent from around the world to focus on future-looking fundamental researches in #AI #deeplearning #machinelearning.",
+        "lang": "en",
+        "created_at": "2026-11-24T05:15:04+00:00",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/UcyFWl5YTu",
+              "indices": [
+                312,
+                335
+              ],
+              "display_url": "huggingface.co/baidu/ERNIE-5.…",
+              "expanded_url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview"
+            },
+            {
+              "url": "https://t.co/oI1wYkE1Uz",
+              "indices": [
+                350,
+                373
+              ],
+              "display_url": "modelscope.cn/models/baidu/E…",
+              "expanded_url": "https://www.modelscope.cn/models/baidu/ERNIE-5.5-Flash-Preview"
+            }
+          ],
+          "media": [
+            {
+              "id": "2125095550718705664",
+              "url": "https://t.co/TSEgx37TiE",
+              "type": "photo",
+              "sizes": {
+                "large": {
+                  "h": 733,
+                  "w": 878,
+                  "resize": "fit"
+                },
+                "small": {
+                  "h": 568,
+                  "w": 680,
+                  "resize": "fit"
+                },
+                "thumb": {
+                  "h": 150,
+                  "w": 150,
+                  "resize": "crop"
+                },
+                "medium": {
+                  "h": 733,
+                  "w": 878,
+                  "resize": "fit"
+                }
+              },
+              "width": 878,
+              "height": 733,
+              "streams": [],
+              "features": {
+                "orig": {
+                  "faces": []
+                },
+                "large": {
+                  "faces": []
+                },
+                "small": {
+                  "faces": []
+                },
+                "medium": {
+                  "faces": []
+                }
+              },
+              "media_url": "https://pbs.twimg.com/media/HX3bJOZaAAAmrd5.png",
+              "display_url": "pic.x.com/TSEgx37TiE",
+              "expanded_url": "https://x.com/BaiduResearch/status/2125095837063958845/photo/2",
+              "original_info": {
+                "width": 878,
+                "height": 733,
+                "focus_rects": [
+                  {
+                    "h": 492,
+                    "w": 878,
+                    "x": 0,
+                    "y": 127
+                  },
+                  {
+                    "h": 733,
+                    "w": 733,
+                    "x": 0,
+                    "y": 0
+                  },
+                  {
+                    "h": 733,
+                    "w": 643,
+                    "x": 8,
+                    "y": 0
+                  },
+                  {
+                    "h": 733,
+                    "w": 367,
+                    "x": 146,
+                    "y": 0
+                  },
+                  {
+                    "h": 733,
+                    "w": 878,
+                    "x": 0,
+                    "y": 0
+                  }
+                ]
+              },
+              "media_url_https": "https://pbs.twimg.com/media/HX3bJOZaAAAmrd5.png"
+            }
+          ],
+          "symbols": [],
+          "hashtags": [],
+          "user_mentions": []
+        },
+        "tweet_url": "https://x.com/BaiduResearch/status/2125095837063958845",
+        "is_retweet": false
+      },
+      "brand_ids": [
+        "ernie"
+      ],
+      "official_links": [],
+      "release_receipt": {
+        "action": "classify",
+        "at": "2026-11-30T14:39:45.313159+09:00",
+        "post_id": "2125095837063958845",
+        "release_records": [
+          {
+            "model_name": "ERNIE 5.5 Flash Preview",
+            "source_excerpt": "A quick update on ERNIE 5.5 Flash Preview: model weights are now available on Hugging Face and ModelScope.\nThe 280B-parameter model (14B active per token, 1M-token context) now supports local deployment via vLLM and SGLang.\nDevelopers are welcome to download, fine-tune, and build on the model.",
+            "brand_id": "ernie",
+            "organization_name": "Baidu Research",
+            "organization_handle": "BaiduResearch",
+            "candidate_repo_id": "baidu/ERNIE-5.5-Flash-Preview",
+            "version": "5.5 Flash Preview",
+            "release_channel": "preview",
+            "release_value": null,
+            "release_precision": "unknown",
+            "source_url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview",
+            "categories": [
+              "model-llm"
+            ],
+            "confidence": "high",
+            "publisher_relation": "source_author",
+            "attributed_party": null,
+            "novelty": "availability_update",
+            "claim_kind": "availability",
+            "access_channel": "weights",
+            "milestones": [
+              {
+                "claim_kind": "availability",
+                "source_excerpt": "model weights are now available on Hugging Face and ModelScope",
+                "access_channel": "weights",
+                "release_precision": "unknown",
+                "release_value": null
+              }
+            ],
+            "family_name": "ERNIE",
+            "family_excerpt": "A quick update on ERNIE 5.5 Flash Preview",
+            "lineage_evidence": []
+          }
+        ]
+      }
+    }
+  },
+  "hf": {
+    "moonshotai/Kimi-K3.1-Pro": {
+      "sha256": "3ad759f12609bfc3a25d42e3d7096e58d29091a8433298001fb0a5666cd7175a",
+      "body": {
+        "id": "moonshotai/Kimi-K3.1-Pro",
+        "downloads": 127090,
+        "likes": 2628,
+        "author": "moonshotai",
+        "sha": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+        "private": false,
+        "gated": false,
+        "disabled": false,
+        "pipeline_tag": "image-text-to-text",
+        "_id": "6ae80dff1c312ffa6afa6a6c",
+        "createdAt": "2026-11-02T04:13:51.000Z",
+        "cardData": {}
+      }
+    },
+    "baidu/ERNIE-5.5-Flash-Preview": {
+      "sha256": "aff71cbe4cd2fd4011bfcbe38fefb5c336f95ae33fd387308d18ac7c221cdeea",
+      "body": {
+        "id": "baidu/ERNIE-5.5-Flash-Preview",
+        "downloads": 4711,
+        "likes": 472,
+        "author": "baidu",
+        "sha": "ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe",
+        "private": false,
+        "gated": false,
+        "disabled": false,
+        "pipeline_tag": "text-generation",
+        "_id": "6b0400ad0d321c6d6c870687",
+        "createdAt": "2026-11-23T09:00:29.000Z",
+        "cardData": {
+          "base_model": [
+            "baidu/ERNIE-5.5-Flash-Base"
+          ],
+          "base_model_relation": "finetune"
+        }
+      }
+    },
+    "baidu/ERNIE-5.5-Flash-Base": {
+      "sha256": "4fc3811d1c7cb04ea8ebb05a648b10fb1d7484e66345fa4ee646b2c4524199f6",
+      "body": {
+        "id": "baidu/ERNIE-5.5-Flash-Base",
+        "downloads": 6687,
+        "likes": 356,
+        "author": "baidu",
+        "sha": "028544b2ffceea189b2d8768ed2b9d09b06f2343",
+        "private": false,
+        "gated": false,
+        "disabled": false,
+        "pipeline_tag": "text-generation",
+        "_id": "6ad87a9af61e4361c57b8f15",
+        "createdAt": "2026-10-21T08:40:58.000Z",
+        "cardData": {}
+      }
+    }
+  },
+  "held_out_native": {
+    "staging_id": 2255,
+    "repo_id": "zai-org/GLM-5.3-Flash",
+    "brand_id": "glm",
+    "product_key": "cceb45fc-f883-4b25-8c9d-aeba27ca82d6",
+    "provider_pk": "6a8d39822a943ad8a2f2ea50",
+    "native_id": "zai-org/GLM-5.3-Flash",
+    "author": "zai-org",
+    "private": false,
+    "disabled": false,
+    "created_at": "2026-08-25T06:43:14.000Z",
+    "sha": "eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
+    "collected_at": "2026-09-24T09:49:53.964984+00:00",
+    "downloads": 4005810,
+    "likes": 2550
+  },
+  "kimi_catalog_mapping": {
+    "id": "c6f8f56e-dd39-44ec-ac87-c0478ad763c0",
+    "scope": "model",
+    "source_subject_kind": "repository",
+    "identity_snapshot": {
+      "role": "dedicated_model",
+      "subject_id": "ee2c1fb8-364a-5a78-ada8-0ce1f91b736d",
+      "version_selector": null,
+      "publisher_account_key": "5d05f28f-9c09-4217-bc37-6f0726ad6a60"
+    },
+    "identifier_metadata": {
+      "release_endpoint": {
+        "url": "https://huggingface.co/api/models/moonshotai/Kimi-K3.1-Pro",
+        "selector": [],
+        "archive_sha256": "783980a012dab29ca11c66c28d051d20312983d15e020824001d78f61b51e6ad"
+      }
+    },
+    "evidence_url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro",
+    "mapping_hash": "fae1448cbcfddf94c65d8b9a59cfe76c008da1d05ef0bd2033da322e96e37298",
+    "reviewed_by": "pulse-publisher-source-v1",
+    "reviewed_at": "2026-11-30T00:27:09.785014+00:00",
+    "subject": "ee2c1fb8-364a-5a78-ada8-0ce1f91b736d",
+    "publisher_account_key": "5d05f28f-9c09-4217-bc37-6f0726ad6a60"
+  }
+}

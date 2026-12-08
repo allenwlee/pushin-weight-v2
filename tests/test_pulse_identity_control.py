@@ -36,8 +36,8 @@ def request_state(state):
     )
 
 
-def captured_job(*, name="Model4"):
-    """Real collection/capture through an offline HTTP transport."""
+def queued_capture_job(name):
+    """Register an exact capture from a saved release report."""
     models.DataSource.objects.get_or_create(
         pk="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption"},
     )
@@ -51,7 +51,12 @@ def captured_job(*, name="Model4"):
     claim = models.EventDossierClaim.objects.get(
         event_dossier_source__event_dossier=dossier, claim_kind_reference__code="release_report",
     )
-    job = acquisition.queue_hf_name_search(claim.pk)
+    return acquisition.queue_hf_name_search(claim.pk)
+
+
+def captured_job(*, name="Model4"):
+    """Real collection/capture through an offline HTTP transport."""
+    job = queued_capture_job(name)
     requests = []
 
     def respond(request):
@@ -405,3 +410,271 @@ def test_github_owner_capture_waits_for_identity_resume(control):
     observation.refresh_from_db()
     assert recovered['provider_calls'] == 0 and observation.product_id is not None
     assert len(calls) == 2
+
+
+def test_regular_release_worker_services_due_chart_metrics_without_new_releases(monkeypatch, settings):
+    from core import release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    calls = []
+    def collect(*, client, max_seconds, confirm_identities):
+        assert confirm_identities is True
+        calls.append(max_seconds)
+        return {"status": "checked", "requests": 2}
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running", "processed": 0})
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = False
+    assert recover_due_product_releases()["status"] == "disabled"
+    assert calls == []
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    result = recover_due_product_releases()
+    assert result["chart_metrics"]["requests"] == result["provider_calls"] == 2
+    assert len(calls) == 1 and 0 < calls[0] <= 10
+
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    def stop_at_deadline(**kwargs):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", stop_at_deadline)
+    with pytest.raises(SoftTimeLimitExceeded):
+        recover_due_product_releases()
+
+
+def test_release_worker_wakes_again_for_remaining_fresh_measurements(monkeypatch, settings):
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    wakes = []
+    remaining = [True, False]
+
+    def collect(*, client, max_seconds, confirm_identities):
+        return {"status": "checked", "requests": 1, "fresh_due_remaining": remaining.pop(0)}
+
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(product_release_acquisition, "dispatch_due_recovery", lambda: wakes.append(True))
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
+    assert recover_due_product_releases()["chart_metrics"]["fresh_due_remaining"]
+    assert not recover_due_product_releases()["chart_metrics"]["fresh_due_remaining"]
+    assert wakes == [True]
+
+
+def test_release_worker_schedules_transport_retry_at_recorded_time(monkeypatch, settings):
+    from datetime import UTC, datetime, timedelta
+
+    from django.utils import timezone
+
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    now = datetime(2026, 11, 30, 13, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    wakes = []
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(
+        release_chart_collection, "collect_due_release_metrics",
+        lambda **kwargs: {"requests": 1, "fresh_retry_at": (now + timedelta(seconds=30)).isoformat()},
+    )
+    monkeypatch.setattr(
+        product_release_acquisition, "dispatch_due_recovery",
+        lambda *, countdown=None: wakes.append(countdown),
+    )
+    assert recover_due_product_releases()["provider_calls"] == 1
+    assert wakes == [30]
+
+
+@pytest.mark.parametrize("available_on_retry", [True, False])
+def test_release_worker_follows_up_on_identity_contention(monkeypatch, settings, available_on_retry):
+    from core import release_chart_collection
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    statuses = ["busy"]
+    wakes = []
+    collections = []
+
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": statuses[-1]})
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **options: wakes.append(options))
+    monkeypatch.setattr(
+        release_chart_collection, "collect_due_release_metrics",
+        lambda **options: collections.append(options) or {"status": "checked", "requests": 0},
+    )
+
+    assert recover_due_product_releases.run()["chart_metrics"] == {"status": "deferred", "requests": 0}
+    assert len(wakes) == 1
+    if available_on_retry:
+        statuses.append("running")
+        assert recover_due_product_releases.run(**wakes.pop()["kwargs"])["chart_metrics"]["status"] == "checked"
+        assert len(collections) == 1
+    else:
+        delays = []
+        while wakes:
+            assert len(wakes) == 1
+            wake = wakes.pop()
+            delays.append(wake["countdown"])
+            assert len(delays) <= 3
+            assert recover_due_product_releases.run(**wake["kwargs"])["chart_metrics"]["status"] == "deferred"
+        assert delays == [5, 15, 30]
+        assert not collections
+    assert not wakes
+
+
+def test_release_worker_bounds_retries_for_skipped_fresh_publishers(monkeypatch, settings):
+    from core import release_chart_collection
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    monkeypatch.setattr(
+        release_chart_collection, "collect_due_release_metrics",
+        lambda **kwargs: {"fresh_publisher_deferred": True, "requests": 0},
+    )
+    wakes = []
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **options: wakes.append(options))
+    kwargs = {}
+    for delay in (5, 15, 30):
+        recover_due_product_releases.run(**kwargs)
+        wake, = wakes
+        assert wake["countdown"] == delay
+        kwargs = wake["kwargs"]
+        wakes.clear()
+    recover_due_product_releases.run(**kwargs)
+    assert not wakes
+
+
+def test_acquisition_wakes_saved_integration_after_real_lock_contention(control, monkeypatch, settings):
+    from monitor.tasks import acquire_product_release, recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    request_state("running")
+    job = queued_capture_job("Model4")
+    wakes, requests = [], []
+    entered, finished = Event(), Event()
+    real_client = httpx.Client
+
+    def respond(request):
+        requests.append(request.url)
+        assert requests.count(request.url) == 1, "saved integration should reuse the exact provider response"
+        return httpx.Response(200, json={"id": "lab/Model4"})
+
+    def hold_identity():
+        try:
+            with pulse_processing.identity_application() as boundary:
+                assert boundary.status == "running"
+                entered.set()
+                assert finished.wait(10)
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(httpx, "Client", lambda **options: real_client(
+        transport=httpx.MockTransport(respond), **options,
+    ))
+    monkeypatch.setattr(recover_due_product_releases, "apply_async", lambda **options: wakes.append(options))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold_identity)
+        try:
+            assert entered.wait(10)
+            result = acquire_product_release.run(job_id=str(job.pk))
+        finally:
+            finished.set()
+        holder.result(timeout=10)
+
+    assert result["jobs"][0]["integration"]["status"] == "busy"
+    assert result["provider_calls"] == 1
+    job.refresh_from_db()
+    scope = job.last_success.scopes.get(scope_kind="release_integration")
+    assert scope.outcome == "pending"
+    assert len(wakes) == 1
+    resumed = recover_due_product_releases.run(**wakes.pop()["kwargs"])
+    integration = next(row for row in resumed["jobs"] if row["job_id"] == str(job.pk))
+    assert integration["integration"]["status"] == "complete"
+    assert integration["physical_requests"] == 0
+    assert sum("blobs" in url.params for url in requests) == 1
+    assert models.Product.objects.get().repo_id == "lab/Model4"
+    scope.refresh_from_db()
+    assert scope.outcome == "complete"
+
+
+def test_ordinary_recovery_advances_recent_saved_integration_alongside_backlog(control):
+    for index in range(2):
+        old, _, _ = captured_job(name=f"Older{index}")
+        models.Post.objects.filter(pk=f"capture-Older{index}").update(
+            fetched_at=timezone.now() - timedelta(hours=1),
+        )
+        if index == 0:
+            first_old = old
+    recent, recent_scope, _ = captured_job(name="Recent")
+    new = queued_capture_job("New")
+    request_state("running")
+    requested = []
+
+    def respond(request):
+        requested.append(request.url.path)
+        return httpx.Response(200, json={"id": request.url.path.removeprefix("/api/models/")})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        recovered = acquisition.drain_due_hf_acquisitions(client=client, limit=3, execute=True)
+
+    by_job = {row["job_id"]: row for row in recovered["jobs"]}
+    assert set(by_job) == {str(job.pk) for job in (recent, first_old, new)}
+    assert by_job[str(recent.pk)]["physical_requests"] == 0
+    recent_scope.refresh_from_db()
+    assert recent_scope.outcome == "complete"
+    assert requested == ["/api/models/lab/New"]
+
+
+def test_expired_last_acquisition_attempt_does_not_abort_other_due_work(control):
+    from core.collection_state import claim_job
+
+    request_state("running")
+    exhausted = queued_capture_job("Exhausted")
+    now = timezone.now()
+    for minutes in (60, 30, 5):
+        claim_job(exhausted.pk, typed=True, manual_authorized=True, now=now - timedelta(minutes=minutes))
+    ready = queued_capture_job("StillDue")
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"id": "lab/StillDue"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = acquisition.drain_due_hf_acquisitions(client=client, limit=2, execute=True)
+    assert result["jobs"][0]["job_id"] == str(exhausted.pk)
+    assert result["jobs"][0]["outcome"] == "retry_limit"
+    assert requests == ["/api/models/lab/StillDue"]
+    exhausted.refresh_from_db()
+    assert exhausted.state == "paused"
+    ready.refresh_from_db()
+    assert ready.last_success_id is not None
+
+
+def test_recovery_processes_the_new_source_and_keeps_scope_on_actionable_progress(monkeypatch, settings):
+    from uuid import uuid4
+
+    from core import product_release_acquisition, release_chart_collection
+    from monitor import pulse_processing
+    from monitor.tasks import recover_due_product_releases
+
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    ids = [str(uuid4()), str(uuid4())]
+    monkeypatch.setattr(pulse_processing, "process_saved_findings", lambda: {"status": "running"})
+    selected = []
+    wakes = []
+
+    def collect(*, client, max_seconds, confirm_identities, dossier_ids):
+        assert 0 < max_seconds <= 10 and confirm_identities
+        selected.append(dossier_ids)
+        return {"requests": 1, "fresh_publisher_progress": True}
+
+    monkeypatch.setattr(release_chart_collection, "collect_due_release_metrics", collect)
+    monkeypatch.setattr(product_release_acquisition, "dispatch_due_recovery", lambda **kwargs: wakes.append(kwargs))
+    recover_due_product_releases(dossier_ids=ids)
+    assert selected == [ids]
+    assert wakes == [{"dossier_ids": ids}]

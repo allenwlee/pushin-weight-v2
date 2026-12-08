@@ -9,6 +9,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from django.db import OperationalError, connection, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 
 from core.benchmark_metric_identity import validate_evidence_url
@@ -19,11 +20,17 @@ from core.models import (
     Account,
     BrandAccount,
     BrandCompany,
+    CollectionObservation,
     CompanyAccount,
     DataSource,
     MeasurementSubject,
     SourceSubjectMapping,
 )
+
+RELEASE_IDENTIFIER_SCOPES = {
+    "hf": "model", "github": "repository_id", "openrouter": "rankings_permaslug",
+    "arena": "arena_model_name", "opencode": "model_id",
+}
 
 RELATION_ROLES = {
     "dedicated_model",
@@ -34,6 +41,12 @@ RELATION_ROLES = {
     "agent_harness",
 }
 DEDICATED_ROLES = frozenset({"dedicated_model", "dedicated_product"})
+HF_REPOSITORY_OWNERSHIP = "pulse-hf-repository-owner-v1"
+
+
+def dedicated_product_mapping(mapping):
+    roles = {getattr(mapping, "identity_snapshot", {}).get("role"), getattr(mapping, "identifier_metadata", {}).get("role")} - {None, ""}
+    return bool(roles) and roles <= DEDICATED_ROLES
 
 
 class MappingBusy(ValueError):
@@ -42,6 +55,38 @@ class MappingBusy(ValueError):
 
 class MappingConflict(ValueError):
     """The dedicated native identity is already linked to another product."""
+
+
+def current_claim_support(unreviewed):
+    """Before review use the writer's qualified evidence; thereafter use its current decision."""
+    from core.event_dossiers import unbound_review_q
+
+    # A machine provisional review is not a decision; the writer's own evidence
+    # keeps counting until a binding review disposes of each claim.
+    return (
+        unbound_review_q("event_dossier_source__event_dossier__current_review") & unreviewed
+        | Q(review_decisions__disposition="accepted",
+            review_decisions__review_id=F("event_dossier_source__event_dossier__current_review_id"),
+            event_dossier_source__event_dossier__current_review__review_state="confirmed")
+    )
+
+
+def exact_hf_publisher_claims(account, product):
+    """Source-backed repository ownership retained by the exact capture writer."""
+    from core.models import EventDossierClaim
+
+    return EventDossierClaim.objects.filter(
+        current_claim_support(Q()), reported_product=product,
+        claim_kind_reference__code="release_context",
+        source_archive_id__isnull=False,
+        extraction_version=HF_REPOSITORY_OWNERSHIP,
+        scope_key=f"{HF_REPOSITORY_OWNERSHIP}:{account.pk}",
+        source_locator=f"https://huggingface.co/{product.repo_id}",
+        event_dossier_source__collection_observation__product=product,
+        event_dossier_source__collection_observation__projection_kind="hf-release-exact-v1",
+        event_dossier_source__collection_observation__status="ok",
+        event_dossier_source__collection_observation__source_identifier__iexact=product.repo_id,
+    )
 
 
 def qualified_catalog_ownership(account, subject=None, *, product=None):
@@ -83,6 +128,15 @@ def qualified_catalog_ownership(account, subject=None, *, product=None):
         return len(owners) == 1 and owners <= companies
     if not product.publisher_account_id:
         return False
+    if (
+        account.data_source_id == "hf"
+        and product.publisher_account_id == account.pk
+        and product.hf_type == "model"
+        and product.repo_id
+        and product.repo_id.partition("/")[0].casefold() == account.normalized_identifier
+        and exact_hf_publisher_claims(account, product).exists()
+    ):
+        return True
     owner_links = list(
         CompanyAccount.objects.filter(account=product.publisher_account).values(
             "company_id", "role_id", "ownership_confirmed"
@@ -99,6 +153,149 @@ def qualified_catalog_ownership(account, subject=None, *, product=None):
         and owner_links[0]["ownership_confirmed"] is True
         and target_links[0]["ownership_confirmed"] is True
         and owner_links[0]["company_id"] == target_links[0]["company_id"]
+    )
+
+
+def _catalog_identity_hash(
+    source, kind, scope, native, subject, publisher, role, version_selector
+):
+    return digest(
+        {
+            "source": source,
+            "kind": kind,
+            "scope": scope,
+            "native_id": native,
+            "subject": str(subject),
+            "publisher": str(publisher),
+            "role": role,
+            "version_selector": version_selector,
+        }
+    )
+
+
+def release_metric_catalog_state(mapping):
+    """Return None for an independent review, an empty string for a lost release match, or its current identity digest."""
+
+    marker = mapping.identifier_metadata.get("release_catalog")
+    if marker is None and not (
+        mapping.reviewed_by.startswith("pulse release ")
+        or mapping.contract.reviewed_by.startswith("pulse release ")
+    ):
+        return None
+
+    scope = RELEASE_IDENTIFIER_SCOPES.get(mapping.source_id)
+    if not (
+        scope
+        and dedicated_product_mapping(mapping)
+        and mapping.reviewed_by.strip()
+        and mapping.contract.reviewed_by.strip()
+        and mapping.evidence_url.strip()
+    ):
+        return ""
+    native = (
+        mapping.external_identifier.casefold()
+        if mapping.source_id == "hf"
+        else mapping.external_identifier
+    )
+    if native != mapping.normalized_identifier:
+        return ""
+    catalog = (
+        SourceSubjectMapping.objects.filter(
+            purpose="catalog",
+            source_id=mapping.source_id,
+            subject_id=mapping.subject_id,
+            source_subject_kind=mapping.source_subject_kind,
+            identifier_scope__code=scope,
+            normalized_identifier=native,
+        )
+        .select_related("publisher_account", "subject__product")
+        .only("publisher_account__data_source_id", "subject__subject_kind", "subject__product__brand_id",
+              "subject__product__publisher_account_id", "external_identifier", "identifier_metadata",
+              "identity_snapshot", "source_id", "source_subject_kind", "mapping_hash", "reviewed_by",
+              "reviewed_at", "evidence_url")
+        .first()
+    )
+    if (
+        catalog is None
+        or not catalog.publisher_account_id
+        or not dedicated_product_mapping(catalog)
+    ):
+        return ""
+    catalog_native = (
+        catalog.external_identifier.casefold()
+        if mapping.source_id == "hf"
+        else catalog.external_identifier
+    )
+    numeric_role = mapping.identifier_metadata.get(
+        "role"
+    ) or mapping.identity_snapshot.get("role")
+    expected_hash = _catalog_identity_hash(
+        catalog.source_id,
+        catalog.source_subject_kind,
+        scope,
+        native,
+        catalog.subject_id,
+        catalog.publisher_account_id,
+        numeric_role,
+        catalog.identity_snapshot.get("version_selector"),
+    )
+    if (
+        not catalog.reviewed_by.strip()
+        or not catalog.evidence_url.strip()
+        or catalog_native != native
+        or catalog.mapping_hash != expected_hash
+        or catalog.identity_snapshot.get("role") != numeric_role
+        or catalog.identity_snapshot.get("publisher_account_key")
+        != str(catalog.publisher_account_id)
+        or (
+            mapping.publisher_account_id
+            and mapping.publisher_account_id != catalog.publisher_account_id
+        )
+        or not qualified_catalog_ownership(catalog.publisher_account, catalog.subject)
+    ):
+        return ""
+    if marker is not None:
+        if not isinstance(marker, dict):
+            return ""
+        # Catalog and archive row IDs can differ across PostgreSQL stores.
+        # The catalog hash uses the stable native, subject and publisher identity.
+        if (marker.get("mapping_hash") != catalog.mapping_hash
+            or marker.get("publisher_account_key") != str(catalog.publisher_account_id)):
+            return ""
+    elif catalog.reviewed_at > mapping.reviewed_at:
+        # Older release-generated contracts have no hash pin. A newer catalog
+        # review or transfer cannot retroactively qualify their measurements.
+        return ""
+    if mapping.source_id == "hf":
+        # Only the collector reads the archived document. A serving-role reader
+        # can recheck the immutable capture and selector used to admit this row.
+        reference = catalog.identifier_metadata.get("release_endpoint") or {}
+        pin = marker.get("hf_receipt") if isinstance(marker, dict) else None
+        if not pin or pin != digest([reference.get("archive_sha256"), reference.get("selector"), reference.get("url")]):
+            return ""
+    return digest([mapping.mapping_hash, catalog.mapping_hash, native, numeric_role])
+
+
+def release_metric_mapping_is_current(mapping):
+    """Can the current source identity still support this numeric mapping?"""
+    return release_metric_catalog_state(mapping) != ""
+
+
+def unapproved_release_metric_draft(mapping):
+    """Recognize an unused automatic contract with no collection decision."""
+    contract = mapping.contract
+    if not (
+        mapping.identifier_metadata.get("release_catalog")
+        and mapping.reviewed_by.startswith("pulse release ")
+        and mapping.reviewed_by == contract.reviewed_by
+    ):
+        return False
+    policy = contract.source_configuration[mapping.source_id].get("use_policy") or (
+        contract.methodology.get("source_use_policy", {}).get(mapping.source_id, {})
+    )
+    return (
+        isinstance(policy, dict) and "collection" not in policy and "retention" not in policy
+        and not CollectionObservation.objects.filter(mapping_id=mapping.pk).exists()
     )
 
 
@@ -228,16 +425,10 @@ def review_catalog_mapping(
         "subject_id": str(subject.pk),
     }
     # Labels and URLs can change without changing native repository identity.
-    identity = {
-        "source": source.pk,
-        "kind": source_subject_kind,
-        "scope": identifier_scope,
-        "native_id": native,
-        "subject": str(subject.pk),
-        "publisher": str(publisher_account.pk),
-        "role": role,
-        "version_selector": version_selector,
-    }
+    identity_hash = _catalog_identity_hash(
+        source.pk, source_subject_kind, identifier_scope, native, subject.pk,
+        publisher_account.pk, role, version_selector,
+    )
     key = {
         "purpose": "catalog",
         "source": source,
@@ -247,13 +438,14 @@ def review_catalog_mapping(
         "subject": subject,
     }
     mapping = SourceSubjectMapping.objects.select_for_update().filter(**key).first()
+    previous_identity = mapping.mapping_hash if mapping else None
     if mapping is None:
         mapping = SourceSubjectMapping(
             **key,
             external_identifier=external_identifier,
             publisher_account=publisher_account,
             identity_snapshot=snapshot,
-            mapping_hash=digest(identity),
+            mapping_hash=identity_hash,
             evidence_url=evidence_url,
             reviewed_by=reviewed_by,
             identifier_metadata=identifier_metadata or {},
@@ -281,7 +473,7 @@ def review_catalog_mapping(
             }
             mapping.publisher_account = publisher_account
             mapping.identity_snapshot = snapshot
-            mapping.mapping_hash = digest(identity)
+            mapping.mapping_hash = identity_hash
             mapping.evidence_url = evidence_url
             mapping.reviewed_by, mapping.reviewed_at = reviewed_by, timezone.now()
         additions = identifier_metadata or {}
@@ -294,6 +486,11 @@ def review_catalog_mapping(
             "aliases": sorted(aliases),
         }
     mapping.save()
+    if (source.pk == "hf" and subject.subject_kind == "product" and dedicated_product_mapping(mapping)
+            and previous_identity != mapping.mapping_hash):
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(subject.product)
     return mapping
 
 

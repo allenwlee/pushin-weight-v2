@@ -25,7 +25,22 @@ from core.models import (
 )
 from core.product_vocabulary import category_ancestry, relationship_type_id
 
-RELATIONS = {"new_version", "finetune", "adapter", "quantized", "merge"}
+RELATIONS = {
+    "new_version",
+    "finetune",
+    "adapter",
+    "quantized",
+    "merge",
+    "available_on",
+    "removed_from",
+    "hosts",
+    "removes_access_to",
+    "tier_of",
+    "integrates_with",
+    "documents",
+    "runs",
+    "installs",
+}
 
 
 def digest(value):
@@ -64,6 +79,14 @@ def resolve_subject_id(kind, key):
         "derived subject identity belongs to another target",
     )
     return sid
+
+
+def product_measurement_subject(product):
+    subject, _ = MeasurementSubject.objects.get_or_create(
+        pk=resolve_subject_id("product", product.product_key),
+        defaults={"subject_kind": "product", "product": product},
+    )
+    return subject
 
 
 def prepare_taxonomy(spec):

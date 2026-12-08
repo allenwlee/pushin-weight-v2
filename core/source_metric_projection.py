@@ -35,6 +35,7 @@ from core.models import (
     CollectionScopeRun,
     CompanyAccount,
     MetricValue,
+    Product,
 )
 
 PROJECTION_ITEM_KIND = "numeric_projection_item"
@@ -509,6 +510,16 @@ def _evidence_documents(evidence):
     return documents
 
 
+def _hf_release_product_allows_measurement(evidence):
+    from core.release_chart_collection import MODEL_CATEGORIES
+
+    return not Product.objects.filter(repo_id__iexact=evidence.source_identifier).exclude(
+        product_type__code__in=MODEL_CATEGORIES,
+        private=False,
+        disabled=False,
+    ).exists()
+
+
 def evidence_rows(contract, source, evidence):
     """Yield supported native rows; preserve snapshot and effective clocks separately."""
     require(
@@ -516,6 +527,8 @@ def evidence_rows(contract, source, evidence):
         "catalog or exact release evidence source mismatch",
     )
     require(evidence.status == "ok", "source evidence is an error")
+    if source == "hf" and evidence.run.job.operation == "release_acquisition":
+        require(_hf_release_product_allows_measurement(evidence), "HF release product is not an eligible model")
     raw, captured_dimensions, captured_metadata = _evidence_documents(evidence)
     require(isinstance(raw, dict), "native object evidence required")
     if source in {"openrouter", "arena"}:
@@ -877,7 +890,7 @@ def enqueue_projection(claim, *, contract, evidence_ids):
 
 def _authorized_release_contracts(evidence):
     """Find currently active reviewed contracts which admit an exact capture."""
-    from core.benchmark_attribution import enforce_source_collection
+    from core.benchmark_attribution import UseNotPermitted, enforce_source_collection
     from core.models import MetricCollectionContract
 
     source = evidence.run.job.source_id
@@ -894,6 +907,8 @@ def _authorized_release_contracts(evidence):
         resource_id = evidence.source_identifier
         identifier_scope = "repository_id"
     else:
+        if not _hf_release_product_allows_measurement(evidence):
+            return []
         namespace = evidence.source_identifier.split("/", 1)[0]
         resource_id = evidence.source_identifier.casefold()
         identifier_scope = "model"
@@ -935,7 +950,7 @@ def _authorized_release_contracts(evidence):
                 require(settings.get("native_resources", True)
                         and resource_id not in settings.get("native_exclusions", []),
                         "repository outside native partition")
-        except (ValueError, KeyError, TypeError):
+        except (UseNotPermitted, ValueError, KeyError, TypeError):
             continue
         accepted.append(contract)
     return accepted
@@ -1001,6 +1016,39 @@ def _release_contract_is_dedicated(contract, evidence):
     return contract.mappings.filter(**filters).exists()
 
 
+def wake_release_projection_followups(contract, source_id):
+    """Make retained exact captures due when their reviewed mapping takes authority."""
+    from django.db.models import Exists, OuterRef
+    from django.db.models.functions import Lower
+    from django.utils import timezone
+
+    if source_id not in {"hf", "github"}:
+        return
+    if contract.source_configuration[source_id].get("eligibility_policy") != SOURCE_STATISTICS_POLICY:
+        return
+    native = OuterRef("resource_observation__source_identifier")
+    mappings = contract.mappings.filter(
+        purpose="metric",
+        source_id=source_id,
+        source_subject_kind="repository",
+        identifier_scope__code="model" if source_id == "hf" else "repository_id",
+        identifier_metadata__role__in=["dedicated_model", "dedicated_product"],
+        subject__subject_kind="product",
+        normalized_identifier=Lower(native) if source_id == "hf" else native,
+    )
+    if source_id == "hf":
+        mappings = mappings.filter(subject__product__repo_id__iexact=native)
+    now = timezone.now()
+    followups = CollectionScopeRun.objects.filter(
+        scope_kind="release_metric_followup", outcome="pending", retry_at__gt=now,
+        run__job__source_id=source_id,
+    ).filter(Exists(mappings))
+    CollectionScopeRun.objects.filter(
+        pk__in=followups.order_by("retry_at", "pk").values("pk")[:100],
+        outcome="pending", retry_at__gt=now,
+    ).update(retry_at=None)
+
+
 def recover_release_projection_followups(*, limit=25, observation_ids=None):
     """Recheck bounded saved captures after reviewed source authority changes.
 
@@ -1057,8 +1105,20 @@ def recover_release_projection_followups(*, limit=25, observation_ids=None):
                     continue
                 contracts = _authorized_release_contracts(evidence)
                 if not contracts:
+                    datasource = evidence.run.job.source
+                    policy = datasource.metadata.get("use_policy", {})
+                    required_uses = {"collection", "retention"}
+                    if not datasource.enabled:
+                        followup.error_code = "source_disabled"
+                    elif not isinstance(policy, dict) or not required_uses <= policy.keys():
+                        followup.error_code = "source_use_policy_missing"
+                    elif any(not isinstance(policy[use], dict) or policy[use].get("status") != "allowed"
+                             for use in required_uses):
+                        followup.error_code = "source_use_policy_denied"
+                    else:
+                        followup.error_code = "awaiting_reviewed_contract"
                     followup.retry_at = now + timedelta(hours=6)
-                    followup.save(update_fields=["retry_at"])
+                    followup.save(update_fields=["retry_at", "error_code"])
                     result["waiting"] += 1
                     continue
                 for contract in contracts:

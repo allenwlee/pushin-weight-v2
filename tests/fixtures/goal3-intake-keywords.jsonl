@@ -1,0 +1,442 @@
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "v3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "v3.2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "v4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek v", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek-r1", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek-coder", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek-vl", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseek-pro", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "deepseekmoe", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "深度求索", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "深度", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm-4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm-5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm4.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "chatglm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "zhipu", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "zhipu ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "cogvideox", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "cogview", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "智谱ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "智谱清言", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "inclusion", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "inclusionai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "inclusion ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "inclusion-ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "ring-1", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "ring-1t", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "ling-mini", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "ling-flash", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "ming-lite", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "minimax", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "m3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "m3.0", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "m2.7", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "MiniMax m", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "minimax-agent", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "minimax-coding", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "minimax-work", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "海螺ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "智能", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "moonshot", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "k2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "k2.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi k", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi work", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi code", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi thinker", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi k2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi-researcher", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "moonshot ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "月之暗面", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "暗面", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "月之暗面ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen2.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-max", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-plus", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-vl", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-coder", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-long", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-7b", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen-72b", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen3-max", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen3-vl", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "alibaba qwen", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "qwen lm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "通义", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "通义千问", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "千问", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "Open[- ]source Llama", "regex" : true, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "open[- ]weights Llama", "regex" : true, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "Doubao", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "豆包", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "Seed", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "字节", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "ByteDance", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "Seed-VL", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "Seed-1.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "豆包大模型", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "ERNIE", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "文心一言", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "EXAONE", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "LG AI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "LG EXAONE", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hunyuan", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "KwaiYii", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "快意", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "KwaiYii LLM", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "Kuaishou", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "Xiaomi MiMo", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "小米 MiMo", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo-V2.5-Pro", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo-V2.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo Code", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo-7B", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "MiMo-VL", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "小米", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "Mixtral", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "NeMo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "Megatron", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "NVIDIA NeMo", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "Megatron-LM", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "Sakana", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "Sakana AI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "Sakana Labs", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "サカナAI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sensechat", "pattern" : "SenseChat", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sensechat", "pattern" : "SenseNova", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sensechat", "pattern" : "SenseTime", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "sensechat", "pattern" : "商汤", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "StepFun", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "阶跃星辰", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Upstage", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar Pro", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar Mini", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar Pro 3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "腾讯混元", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "智谱", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar Pro 2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar Open", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "Yi", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "01.AI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "零一万物", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "Yi LLM", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "Yi-VL", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "Yi-Coder", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "Yi-Large", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "MiniMax", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "Hailuo", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "Qwen", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "qwen", "pattern" : "Qwen3", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "DeepSeek", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "\"DeepSeek V4\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "ChatGLM", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "Zhipuai", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "\"GLM-5.2\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "\"MiMo-V2.5-Pro\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "\"MiMo-V2.5\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "\"MiMo Code\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "\"MiMo-7B\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "\"MiMo-VL\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "Kimi", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "MoonshotAI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "\"Kimi K2\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "InclusionAI", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "Ming", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "\"Mistral\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "\"Mixtral\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "\"StepFun\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "\"阶跃星辰\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "\"ERNIE\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "\"文心一言\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "\"Hunyuan\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "\"混元\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "\"腾讯混元\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "Llama", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Llama 3\"", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Llama 4\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Meta Llama\"", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Code Llama\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Muse Spark\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "\"Llama 3.1\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "\"NVIDIA NeMo\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "\"Megatron-LM\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "\"Seed-VL\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "\"Seed-1.5\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "\"豆包大模型\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "\"01.AI\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "\"Yi LLM\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "\"Yi-Large\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "\"LG AI\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "\"LG EXAONE\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "\"KwaiYii LLM\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "\"Sakana AI\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "\"Sakana Labs\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "\"サカナAI\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "\"Solar Pro\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "\"Solar Mini\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "\"Solar Pro 3\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "\"Solar Pro 2\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "\"Solar Open\"", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nemotron", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "m2.5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "minimax", "pattern" : "海螺", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "混元", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "Mistral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sensechat", "pattern" : "日日新", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "GLM", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "Ling", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "inclusionai", "pattern" : "Ring", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots3-note", "regex" : false, "primary" : true}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots studio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hy3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hy4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hy5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hy4-preview", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "Hy5-preview", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "GLM-4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "GLM-5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "GLM-6", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "Zhipu", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "Z.ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "Ox Alpha", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "OxAlpha", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "ox-alpha", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "Solar LLM", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "upstage", "pattern" : "업스테이지", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.ocr", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.tts", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.llm1", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.vlm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.mocr", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots 3 note", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots-3-note", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots.3-note", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots3 note", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots-studio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "meta", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse code", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse glimmer", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse image", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse video", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse voice", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "llama", "pattern" : "muse wonder", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "deepseek", "pattern" : "v4.1f", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dots ocr", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "dotsocr", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "dots", "pattern" : "studio dots ai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "coze", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seed audio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seed diffusion", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seed2.1", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seedance", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seedaudio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seeddiffusion", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seedrealtime", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "seedream", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "字节扣子", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "doubao", "pattern" : "字节跳动", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "paddleocr", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "ernie", "pattern" : "文心", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "exaone", "pattern" : "k-exaone", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "glm", "pattern" : "glm6", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "hunyuan3d", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "hunyuan4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "hunyuanimage", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "hunyuanvideo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "hy", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "混元3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "混元4", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "hunyuan", "pattern" : "混元5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "kling", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "可灵", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "可靈", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "kuaishou", "pattern" : "快手", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mimo", "pattern" : "xiaomi", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "codestral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "devstral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "leanstral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "lidstral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "magistral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "mathstral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "ministral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "pixtral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "timestral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "mistral", "pattern" : "voxtral", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "k3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "moonshot_kimi", "pattern" : "kimi3", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "ace", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "ai-q", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "alpamayo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "audio2face", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "auto-ontology", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "bionemo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "canary", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "clara", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "clara imaging", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "corrdiff", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cosmos", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cosmos predict", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cosmos reason", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cosmos transfer", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cosmos world", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cuda", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cudf", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cudnn", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cugraph", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cuml", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cuopt", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cutlass", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "cuvs", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "deepstream", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "drive", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "dynamo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "dynamo inference", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "eagle", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "earth-2", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "edify", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "fourcastnet", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "garak", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "gr00t", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "holoscan", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "isaac", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "isaac lab", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "isaac ros", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "isaac sim", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "ising", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "jetpack", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "jetson", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "maxine", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "maxine video", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "merlin", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "merlin recommender", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "modulus", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "monai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "morpheus", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nccl", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nemoclaw", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nemoguard", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nim", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nim inference", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nv-clip", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nv-embed", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nvidia", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "nvlm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "omniverse", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "parakeet", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "physicsnemo", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "rapids", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "riva", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "riva speech", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "tao", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "tao toolkit", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "tensorrt", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "tokkio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "triton", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "triton inference server", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "trt-llm", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "エヌビディア", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "英伟达", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "英偉達", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "nemo_megatron", "pattern" : "輝達", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "ai scientist", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "darwin gödel machine", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "namazu", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "sakanaai", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "sakanaailabs", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "sakana_ai", "pattern" : "shinkaevolve", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step 3.5 flash", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step 3.7 flash", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step 5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step audio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step video", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "step5", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "stepfun", "pattern" : "stepaudio", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "wanzhi", "regex" : false, "primary" : false}
+{"kind" : "keyword", "brand" : "yi", "pattern" : "万智", "regex" : false, "primary" : false}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "DeepSeek-R1"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "DeepSeek-V3"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "R1"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "RAG"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "deepseek"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "deepseek-coder"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "deepseek-v2"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "推理"}
+{"kind" : "search", "brand" : "deepseek", "pattern" : "深度求索"}
+{"kind" : "search", "brand" : "glm", "pattern" : "ChatGLM"}
+{"kind" : "search", "brand" : "glm", "pattern" : "CodeGeeX"}
+{"kind" : "search", "brand" : "glm", "pattern" : "CogAgent"}
+{"kind" : "search", "brand" : "glm", "pattern" : "CogVLM"}
+{"kind" : "search", "brand" : "glm", "pattern" : "CogVideoX"}
+{"kind" : "search", "brand" : "glm", "pattern" : "GLM"}
+{"kind" : "search", "brand" : "glm", "pattern" : "GLM-130B"}
+{"kind" : "search", "brand" : "glm", "pattern" : "GLM-4"}
+{"kind" : "search", "brand" : "glm", "pattern" : "GLM-4V"}
+{"kind" : "search", "brand" : "glm", "pattern" : "GLM-Z1"}
+{"kind" : "search", "brand" : "glm", "pattern" : "glm-4b"}
+{"kind" : "search", "brand" : "glm", "pattern" : "智谱"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "InclusionAI"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "Yi"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "Yi-34B"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "yi-1.5"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "yi-lightning"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "yi-vision"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "万知"}
+{"kind" : "search", "brand" : "inclusionai", "pattern" : "零一万物"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "Hailuo"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "M2.5"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "M2.7"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "M3"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "M3.0"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "minimax"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "minimax-agent"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "minimax-coding"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "minimax-work"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "智能"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "海螺"}
+{"kind" : "search", "brand" : "minimax", "pattern" : "海螺ai"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "Kimi K2"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "Kimi k1.5"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "Kimi-Audio"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "Moonshot AI"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "kimi"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "kimi-k2"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "kimi-researcher"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "kimi-vision"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "moonshot"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "moonshot-v1"}
+{"kind" : "search", "brand" : "moonshot_kimi", "pattern" : "月之暗面"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "QwQ"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "Qwen-Audio"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "Qwen-Code"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "Qwen2-VL"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "Qwen2.5-VL"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "qwen"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "qwen-vl"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "qwen2"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "qwen2.5"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "qwen3"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "千问"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "通义"}
+{"kind" : "search", "brand" : "qwen", "pattern" : "通义千问"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "Xiaomi"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "Xiaomi MiMo"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "XiaomiMiMo"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "mimo"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "mimo-7b"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "mimo-vl"}
+{"kind" : "search", "brand" : "mimo", "pattern" : "小米"}

@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter, defaultdict
 from datetime import date
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from core.collection_capture import archive_document
@@ -24,6 +25,7 @@ from core.models import (
     EventKind,
     ReleaseMaturity,
 )
+from core.product_release_findings import NOVELTIES, cited_publisher_handle, same_release_names
 
 CLAIM_FIELDS = frozenset(
     {
@@ -217,6 +219,10 @@ _PULSE_FINDING_FIELDS = frozenset(
         "assertions",
     }
 )
+_PULSE_OPTIONAL_FINDING_FIELDS = frozenset({
+    "issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence", "alias_evidence",
+    "repository_stop_reason", "reference_evidence", "relationship_evidence", "reporting_window", "access_page",
+})
 _PULSE_ASSERTION_FIELDS = frozenset(
     {
         "claim_kind",
@@ -243,7 +249,7 @@ def _pulse_source(source):
         raise ValueError("Invalid finding source")
     if source["kind"] == "post" and isinstance(source["id"], str) and source["id"]:
         post = Post.objects.get(pk=source["id"])
-        return {"kind": "post", "id": post.pk}, post.fetched_at
+        return {"kind": "post", "id": post.pk}, post.fetched_at, post
     if (
         source["kind"] == "observation"
         and type(source["id"]) is int
@@ -254,9 +260,77 @@ def _pulse_source(source):
             return {
                 "kind": "post",
                 "id": observation.post_id,
-            }, observation.post.fetched_at
-        return {"kind": "observation", "id": observation.pk}, observation.observed_at
+            }, observation.post.fetched_at, observation.post
+        return {"kind": "observation", "id": observation.pk}, observation.observed_at, None
     raise ValueError("Invalid finding source")
+
+
+def _cited_references(finding, post, links):
+    """Verify every external locator against the source that will own its claim."""
+    from core.product_release_findings import source_reference_supported
+
+    references = finding["reference_evidence"]
+    if not isinstance(references, list):
+        raise ValueError("Invalid finding reference evidence")  # noqa: TRY004 -- Invalid publication payload.
+    by_content = {}
+    for reference in references:
+        if (post is None or not isinstance(reference, dict)
+                or set(reference) != {"role", "url", "source_locator", "source_excerpt"}
+                or not all(isinstance(value, str) and value for value in reference.values())
+                or reference["source_locator"] not in (post.tweet_url, post.tweet_twitter_url)
+                or not source_reference_supported(finding["observed_name"], reference, post.text, links)):
+            raise ValueError("Finding reference is not supported by its source post")
+        encoded = json.dumps(reference, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if encoded in by_content:
+            raise ValueError("Duplicate finding reference")
+        by_content[encoded] = reference
+    return sorted(by_content.items())
+
+
+def reported_relationship_passages(post):
+    """Map saved source URLs to the exact passages supplied for this post."""
+    from collections import defaultdict
+
+    from core.models import Post
+
+    passages = defaultdict(set)
+    if post is None:
+        return passages
+
+    def record(row, *texts):
+        for url in (row.tweet_url, row.tweet_twitter_url):
+            if url:
+                passages[url].update(text for text in texts if text)
+
+    record(post, post.text, post.text_en)
+    related_ids = {post.quoted_status_id_id, post.in_reply_to_id} - {None}
+    for row in Post.objects.filter(pk__in=related_ids).only("tweet_id", "text", "tweet_url", "tweet_twitter_url"):
+        if row.pk == post.quoted_status_id_id:
+            record(row, post.quoted_text)
+        if row.pk == post.in_reply_to_id:
+            record(row, row.text)
+    return passages
+
+
+def _reported_relationships(finding, passages):
+    from core.product_release_findings import relationship_is_source_supported
+
+    relationships = finding["relationship_evidence"]
+    if not isinstance(relationships, list):
+        raise ValueError("Invalid reported offering relationships")  # noqa: TRY004 -- Invalid publication payload.
+    by_content = {}
+    for edge in relationships:
+        if (not isinstance(edge, dict)
+                or set(edge) != {"relationship_kind", "related_name", "source_locator", "source_excerpt"}
+                or not all(isinstance(value, str) and value for value in edge.values())
+                or not any(relationship_is_source_supported(finding["observed_name"], edge, text)
+                           for text in passages.get(edge["source_locator"], ()))):
+            raise ValueError("Reported offering relationship lacks source evidence")
+        encoded = json.dumps(edge, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if encoded in by_content:
+            raise ValueError("Duplicate reported offering relationship")
+        by_content[encoded] = edge
+    return sorted(by_content.items())
 
 
 def _pulse_assertion(value):
@@ -296,9 +370,179 @@ def _pulse_revision(value):
     return value
 
 
+def project_finding_novelty(anchor, finding):
+    """Expose a validated source subtype to the web role, retaining only a short excerpt."""
+    from core.event_dossiers import add_claim
+
+    if finding["novelty"] not in NOVELTIES:
+        raise ValueError("Invalid finding novelty")
+    scope = f"pulse-novelty-v1:{finding['finding_key']}"
+    existing = EventDossierClaim.objects.filter(
+        event_dossier_source_id=anchor.event_dossier_source_id, source_archive_id=anchor.source_archive_id,
+        scope_key=scope, extraction_version=anchor.extraction_version,
+    ).values_list("assertion_text", flat=True).first()
+    if existing is not None:
+        if existing != finding["novelty"]:
+            raise ValueError("Conflicting saved novelty projection")
+        return
+    add_claim(anchor.event_dossier_source_id, claim_kind="release_context", scope_key=scope,
+              assertion_text=finding["novelty"], source_excerpt=anchor.source_excerpt[:160],
+              source_locator=anchor.source_locator, extraction_version=anchor.extraction_version,
+              source_archive_id=anchor.source_archive_id)
+
+
+
+def _persist_reported_model_repo(source, finding):
+    from core.product_release_pipeline import retain_github_lead
+    from core.release_github_identity import _path
+    from core.release_publisher_recovery import _offering_key, _urls
+
+    post = source.post
+    name = finding.get("observed_name")
+    if (not name or post.is_retweet or finding.get("novelty") not in
+            {"new_release", "availability_update", "historical_release"}):
+        return
+    matches = {}
+    for url in _urls({"text": post.text, "entities": post.entities}):
+        parts = _path(url)
+        if parts and parts[1] and _offering_key(parts[1]) == _offering_key(name):
+            repository = "/".join(parts)
+            matches.setdefault(repository.casefold(), (repository, url))
+    if len(matches) == 1:
+        latest = source.event_dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
+        repository, url = next(iter(matches.values()))
+        retain_github_lead(source, repository, url, enqueue=not latest or latest.outcome not in {"non_release", "scam"})
+
+
+def _offering_label(finding):
+    return tuple(finding.get(field) for field in ("observed_name", "version", "variant"))
+
+
+def _compatible_source_finding(prior, current):
+    """Keep separate claims when the same words carry conflicting identities."""
+    for field in ("brand_id", "brand_candidate_id", "candidate_repo_id"):
+        if prior.get(field) and current.get(field) and prior[field] != current[field]:
+            return False
+    old_issuer = prior.get("issuer_evidence") or {}
+    new_issuer = current.get("issuer_evidence") or {}
+    for field in ("relation", "observed_name", "observed_handle"):
+        old, new = old_issuer.get(field), new_issuer.get(field)
+        if old and new and old.casefold() != new.casefold():
+            return False
+    name = current["observed_name"]
+    return any(
+        old["source_locator"] == new["source_locator"]
+        and name in old["source_excerpt"] and name in new["source_excerpt"]
+        and (old["source_excerpt"] in new["source_excerpt"] or new["source_excerpt"] in old["source_excerpt"])
+        for old in prior["assertions"]
+        for new in current["assertions"]
+    )
+
+
+def _prior_post_findings(source, revision, findings):
+    """Read revision evidence for the same post before assigning dossier identities."""
+    labels = Counter(
+        _offering_label(finding)
+        for finding in findings
+        if isinstance(finding, dict)
+        and isinstance(finding.get("observed_name"), str)
+        and all(finding.get(key) is None or isinstance(finding[key], str) for key in ("version", "variant"))
+    )
+    names = {label[0] for label, count in labels.items() if count == 1}
+    existing, prior = {}, defaultdict(list)
+    if source["kind"] != "post" or not names:
+        return existing, prior
+
+    # Classifier revisions can have different evidence keys for the same post.
+    # Serialize this lookup and the writes without locking the Post row.
+    lock_key = int(hashlib.sha256(f"pulse-dossier-source:{source['id']}".encode()).hexdigest()[:15], 16)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
+        if not cursor.fetchone()[0]:
+            raise ValueError("Release dossier source is busy")
+    claims = EventDossierClaim.objects.filter(
+        event_dossier_source__post_id=source["id"],
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+        scope_key__startswith="pulse-finding-v1:",
+        extraction_version__startswith="pulse-classified-findings-v1:",
+    ).select_related("source_archive", "event_dossier_source")
+    for claim in claims:
+        packet = _read_pulse_packet(claim)
+        previous = packet["finding"]
+        if previous["observed_name"] not in names:
+            continue
+        dossier_id = claim.event_dossier_source.event_dossier_id
+        if claim.extraction_version == revision:
+            key = previous["finding_key"]
+            if existing.setdefault(key, dossier_id) != dossier_id:
+                raise ValueError("Finding has multiple dossiers for one revision")
+        elif labels[_offering_label(previous)] == 1:
+            prior[_offering_label(previous)].append((dossier_id, previous))
+    return existing, prior
+
+
+def _source_brand_id(post, finding, first):
+    """Resolve a source-backed Brand nickname when the classifier left brand_id empty.
+
+    Requires direct textual corroboration in the post/excerpt or an explicit issuer/offering
+    brand prefix backed by the Brand catalog; never invents a brand from harvest attribution
+    alone (e.g. a third-party post attributed to ``llama`` that never mentions Llama stays None).
+    """
+    if finding.get("brand_id"):
+        return finding["brand_id"]
+    if post is None:
+        return None
+    import re
+    from django.db.models import Q
+    from core.models import Brand, BrandAccount, BrandCompany, PostBrand
+
+    issuer = finding.get("issuer_evidence") or {}
+    issuer_name = (issuer.get("observed_name") or "").strip() if isinstance(issuer, dict) else ""
+    if issuer_name:
+        hits = list(Brand.objects.filter(is_sentinel=False, display_name__iexact=issuer_name).values_list("nickname", flat=True)[:2])
+        if len(hits) == 1:
+            return hits[0]
+
+    obs = (finding.get("observed_name") or "").strip()
+    if obs:
+        first_tok = re.split(r"[\s\-/:]+", obs, maxsplit=1)[0].strip()
+        if len(first_tok) >= 3 and len(first_tok) < len(obs):
+            hits = list(
+                Brand.objects.filter(
+                    is_sentinel=False,
+                    companies__isnull=False,
+                ).filter(
+                    Q(nickname__iexact=first_tok) | Q(display_name__iexact=first_tok)
+                ).values_list("nickname", flat=True).distinct()[:2]
+            )
+            if len(hits) == 1:
+                return hits[0]
+
+    post_brands = list(
+        PostBrand.objects.filter(post=post, brand__is_sentinel=False).select_related("brand")[:2]
+    )
+    if len(post_brands) == 1:
+        brand = post_brands[0].brand
+        text = " ".join(filter(None, [first.get("source_excerpt"), post.text or ""]))
+        primary = (brand.display_name or "").split("/", 1)[0].strip()
+        terms = [t for t in {brand.nickname, primary} if len(t) >= 3]
+        handles = list(
+            BrandAccount.objects.filter(
+                brand=brand, role_id="official", account__data_source_id="x",
+            ).values_list("account__normalized_handle", flat=True)[:4]
+        )
+        for handle in handles:
+            if handle and re.search(rf"@{re.escape(handle)}\b", text, re.IGNORECASE):
+                return brand.nickname
+        for term in terms:
+            if re.search(rf"(?<![0-9a-z]){re.escape(term)}(?![0-9a-z])", text, re.IGNORECASE):
+                return brand.nickname
+    return None
+
+
 @transaction.atomic
 def persist_classified_release_findings(
-    *, source, revision_id, content_fingerprint, findings, extraction_version
+    *, source, revision_id, content_fingerprint, findings, extraction_version, access_page=None
 ):
     """Persist validated findings atomically without detection or provider work."""
     from core.event_dossiers import add_claim, attach_source, create_dossier
@@ -310,17 +554,44 @@ def persist_classified_release_findings(
         raise ValueError("Invalid extraction version")
     if not isinstance(findings, (tuple, list)):
         raise TypeError("Invalid findings")
-    source, first_seen = _pulse_source(source)
+    source, first_seen, post = _pulse_source(source)
+    from core.product_release_findings import MODEL_CATEGORIES, source_reference_links
+    from core.product_release_project_evidence import _source_artifact
+    from core.product_release_native_publishers import reported_open_model
+    from core.reported_hosted_model_versions import source_listing
+
+    links = source_reference_links(post.text, post.entities) if post is not None and findings else {}
+    newly_cited = []
+    passages = {}
+    if any(isinstance(f, dict) and f.get("relationship_evidence") for f in findings):
+        passages = reported_relationship_passages(post)
     keys = set()
     saved = []
     revision = f"pulse-classified-findings-v1:{revision_id}"
+    existing_dossiers, prior = _prior_post_findings(source, revision, findings)
     for finding in findings:
         if (
             not isinstance(finding, dict)
             or not _PULSE_FINDING_FIELDS <= set(finding)
-            or set(finding) - _PULSE_FINDING_FIELDS - {"issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence"}
+            or set(finding) - _PULSE_FINDING_FIELDS - _PULSE_OPTIONAL_FINDING_FIELDS
         ):
             raise ValueError("Invalid finding shape")
+        references = []
+        if "reference_evidence" in finding:
+            references = _cited_references(finding, post, links)
+            finding = {**finding, "reference_evidence": [row for _, row in references]}
+        relationships = []
+        if "relationship_evidence" in finding:
+            relationships = _reported_relationships(finding, passages)
+            finding = {**finding, "relationship_evidence": [row for _, row in relationships]}
+        window = finding.get("reporting_window")
+        interval = None
+        if window is not None:
+            from core.release_reporting_windows import reported_interval
+
+            interval = reported_interval(window, finding, post)
+            if interval is None:
+                raise ValueError("Reported time window lacks a matching source clock or passage")
         family = finding.get("family_evidence")
         if family is not None and (
             not isinstance(family, dict) or set(family) != {"name", "source_locator", "source_excerpt"}
@@ -381,8 +652,13 @@ def persist_classified_release_findings(
         if issuer is not None:
             if (
                 not isinstance(issuer, dict)
-                or set(issuer)
+                or set(issuer) - {"observed_handle"}
                 != {"relation", "source_locator", "source_excerpt", "observed_name"}
+                or ("observed_handle" in issuer and (
+                    issuer["relation"] != "attributed_party" or not issuer["observed_handle"]
+                    or issuer["observed_handle"] != cited_publisher_handle(
+                        issuer["observed_name"], issuer["source_excerpt"], offering=finding["observed_name"])
+                ))
                 or issuer["relation"] not in {"source_author", "attributed_party"}
             ):
                 raise ValueError("Invalid issuer evidence")
@@ -407,13 +683,14 @@ def persist_classified_release_findings(
         keys.add(key)
         if finding["category"] is not None and finding["category"] not in TYPES:
             raise ValueError("Invalid finding category")
-        if finding["novelty"] not in {
-            "new_release",
-            "availability_update",
-            "historical_release",
-            "unresolved",
-        }:
+        if finding["novelty"] not in NOVELTIES:
             raise ValueError("Invalid finding novelty")
+        if "repository_stop_reason" in finding and (
+            finding["candidate_repo_id"] is not None or finding["repository_stop_reason"] not in (
+                "no_exact_hf_model_link_in_post", "no_unique_repository_for_finding", "repository_search_ineligible",
+            )
+        ):
+            raise ValueError("Invalid repository stop reason")
         for field in (
             "observed_name",
             "version",
@@ -438,6 +715,22 @@ def persist_classified_release_findings(
         # Assertions are a set of sourced facts: provider ordering is not identity.
         for assertion in assertions:
             _pulse_assertion(assertion)
+        if "alias_evidence" in finding:
+            alias = finding["alias_evidence"]
+            if (
+                not isinstance(alias, dict)
+                or set(alias) != {"observed_name", "source_locator", "source_excerpt"}
+                or not all(isinstance(alias[key], str) and alias[key] for key in ("observed_name", "source_excerpt"))
+                or (alias["source_locator"] is not None
+                    and (not isinstance(alias["source_locator"], str) or not alias["source_locator"]))
+                or not same_release_names(finding["observed_name"], alias["observed_name"], alias["source_excerpt"])
+                or not any(
+                    row["source_locator"] == alias["source_locator"]
+                    and row["source_excerpt"] == alias["source_excerpt"]
+                    for row in assertions
+                )
+            ):
+                raise ValueError("Invalid source-backed alias evidence")
         assertions = sorted(
             assertions,
             key=lambda item: json.dumps(
@@ -469,18 +762,27 @@ def persist_classified_release_findings(
             encoding="selected-json-canonical-v1",
             capture_kind="product_release_intake",
         )
-        event = create_dossier(
-            event_kind="product_release",
-            identity_key=identity_key(
-                "pulse-finding-v1",
-                json.dumps([source, key], sort_keys=True, separators=(",", ":")),
-            ),
-            first_seen_at=first_seen,
-        )
+        matches = {
+            dossier_id for dossier_id, previous in prior.get(_offering_label(finding), ())
+            if _compatible_source_finding(previous, finding)
+        }
+        if key in existing_dossiers:
+            dossier_id = existing_dossiers[key]
+        elif len(matches) == 1:
+            dossier_id, = matches
+        else:
+            dossier_id = create_dossier(
+                event_kind="product_release",
+                identity_key=identity_key(
+                    "pulse-finding-v1",
+                    json.dumps([source, key], sort_keys=True, separators=(",", ":")),
+                ),
+                first_seen_at=first_seen,
+            ).pk
         # Merges retain historical rows and copy claims to the canonical dossier.
         from core.product_release_pipeline import canonical_dossier
 
-        event = canonical_dossier(event.pk)
+        event = canonical_dossier(dossier_id)
         linked = attach_source(
             event.pk,
             **(
@@ -499,35 +801,97 @@ def persist_classified_release_findings(
         ).first()
         if existing is not None and existing.source_archive_id != archive.pk:
             raise ValueError("Finding key reused with changed evidence")
+        anchor_timing = {}
+        if first.get("effective_precision") and first["effective_precision"] != "unknown":
+            for timing_field in (
+                "effective_precision", "effective_at", "effective_date",
+                "effective_year", "effective_month", "event_timezone_id",
+                "not_before", "not_after",
+            ):
+                if first.get(timing_field) is not None:
+                    anchor_timing[timing_field] = first[timing_field]
+        elif interval is not None:
+            anchor_timing = {
+                "effective_precision": "range",
+                "not_before": interval[0],
+                "not_after": interval[1],
+            }
+        resolved_brand_id = _source_brand_id(post, finding, first)
         anchor = add_claim(
             linked.pk,
             claim_kind="release_report"
             if finding["observed_name"]
             else "release_signal",
             scope_key=f"pulse-finding-v1:{key}",
-            assertion_text=finding["observed_name"] or first["assertion_text"],
+            assertion_text=first["assertion_text"] or finding["observed_name"],
             source_excerpt=first["source_excerpt"],
             source_locator=first["source_locator"],
             extraction_version=revision,
             source_archive_id=archive.pk,
-            reported_brand_id=finding["brand_id"],
+            reported_brand_id=resolved_brand_id,
             reported_candidate_id=finding["brand_candidate_id"],
             release_maturity_id=ReleaseMaturity.objects.get(code="unknown").pk
             if finding["observed_name"]
             else None,
+            **anchor_timing,
         )
-        # A source-linked category projection lets the restricted web login
-        # show this validated field without granting it raw archive access.
+        # Source-linked category and offering-name projections let the restricted
+        # web login and exact-name readers read validated fields without raw archive access.
         if len(body) <= 64 * 1024:
             add_claim(linked.pk, claim_kind="release_context", scope_key=f"pulse-category-v1:{key}",
                       assertion_text=finding["category"] or "unknown", source_excerpt=first["source_excerpt"],
                       source_locator=first["source_locator"], extraction_version=revision,
                       source_archive_id=archive.pk)
-        if source["kind"] == "post" and finding.get("category") in {"model-llm", "model-other"}:
+            if finding["observed_name"]:
+                add_claim(linked.pk, claim_kind="release_context", scope_key=f"pulse-name-v1:{key}",
+                          assertion_text=finding["observed_name"], source_excerpt=first["source_excerpt"],
+                          source_locator=first["source_locator"], extraction_version=revision,
+                          source_archive_id=archive.pk)
+        project_finding_novelty(anchor, finding)
+        if existing is None and post and finding["novelty"] in {"new_release", "historical_release", "availability_update"}:
+            has_reference = links and (references or finding.get("category") in MODEL_CATEGORIES)
+            if has_reference or _source_artifact(post, finding) or source_listing(post, finding) or reported_open_model(post, finding):
+                newly_cited.append(str(event.pk))
+        if source["kind"] == "post" and finding.get("category") in MODEL_CATEGORIES:
             from core.product_release_acquisition import queue_after_commit
 
             queue_after_commit(anchor.pk, exact_only=True)
+            _persist_reported_model_repo(linked, finding)
         claim_ids = []
+        if "access_page" in finding:
+            from core.product_release_access_pages import record_access_page
+
+            claim_ids.append(str(record_access_page(anchor, finding, access_page).pk))
+        if interval is not None:
+            timed = add_claim(
+                linked.pk, claim_kind="release_context", scope_key=f"pulse-reporting-window-v1:{key}",
+                assertion_text=f"Reported interval for {finding['observed_name']}",
+                source_excerpt=window["source_excerpt"], source_locator=window["source_locator"],
+                effective_precision="range", not_before=interval[0], not_after=interval[1],
+                extraction_version=revision, source_archive_id=archive.pk,
+            )
+            claim_ids.append(str(timed.pk))
+        for encoded, edge in relationships:
+            from core.product_vocabulary import relationship_type_id
+
+            digest = hashlib.sha256(encoded.encode()).hexdigest()
+            related = add_claim(
+                linked.pk, claim_kind="release_context", scope_key=f"pulse-relationship-v1:{key}:{digest}",
+                assertion_text=edge["source_excerpt"], source_excerpt=edge["source_excerpt"],
+                source_locator=edge["source_locator"], extraction_version=revision, source_archive_id=archive.pk,
+                reported_relationship_type_id=relationship_type_id(edge["relationship_kind"]),
+                related_offering_name=edge["related_name"],
+            )
+            claim_ids.append(str(related.pk))
+        for encoded, reference in references:
+            reference_hash = hashlib.sha256(encoded.encode()).hexdigest()
+            cited = add_claim(
+                linked.pk, claim_kind="release_context", scope_key=f"pulse-reference-v1:{key}:{reference_hash}",
+                assertion_text=f"{reference['role']} reference for {finding['observed_name']}",
+                source_excerpt=reference["source_excerpt"], source_locator=reference["url"],
+                extraction_version=revision, source_archive_id=archive.pk,
+            )
+            claim_ids.append(str(cited.pk))
         if issuer is not None:
             issuer_claim = add_claim(
                 linked.pk,
@@ -555,6 +919,7 @@ def persist_classified_release_findings(
             )
             claim_ids.append(str(lineage_claim.pk))
         assertion_keys = set()
+        has_weights_announcement = False
         for assertion in assertions:
             values = _pulse_assertion(assertion)
             assertion_key = hashlib.sha256(
@@ -565,6 +930,8 @@ def persist_classified_release_findings(
             if assertion_key in assertion_keys:
                 continue
             assertion_keys.add(assertion_key)
+            if values["claim_kind"] == "announcement" and values.get("access_channel") == "weights":
+                has_weights_announcement = True
             if values["claim_kind"] == "release_report":
                 values["release_maturity_id"] = ReleaseMaturity.objects.get(
                     code="unknown"
@@ -577,6 +944,41 @@ def persist_classified_release_findings(
                 **values,
             )
             claim_ids.append(str(claim.pk))
+        if (
+            not has_weights_announcement
+            and post is not None
+            and finding.get("category") in MODEL_CATEGORIES
+            and (post.text or "").strip()
+        ):
+            import re
+
+            match = re.search(
+                r"(?:^|[.!?\n]\s*)([^\n.!?]*\bopen\s+weights\b[^\n.!?]*\b(?:land|planned|coming|releasing|scheduled)\b[^\n.!?]*[.!?]?)",
+                post.text,
+                re.IGNORECASE,
+            )
+            if match:
+                sentence = match.group(1).strip()
+                if sentence and sentence in post.text:
+                    locator = post.tweet_url or first["source_locator"]
+                    w_key = hashlib.sha256(
+                        json.dumps(
+                            {"claim_kind": "announcement", "access_channel": "weights", "source_excerpt": sentence},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                        ).encode()
+                    ).hexdigest()
+                    weights_claim = add_claim(
+                        linked.pk,
+                        claim_kind="announcement",
+                        access_channel="weights",
+                        scope_key=f"pulse-assertion-v1:{key}:{w_key}",
+                        assertion_text=sentence,
+                        source_excerpt=sentence,
+                        source_locator=locator,
+                        extraction_version=revision,
+                        source_archive_id=archive.pk,
+                    )
+                    claim_ids.append(str(weights_claim.pk))
         saved.append(
             {
                 "finding_key": key,
@@ -588,6 +990,14 @@ def persist_classified_release_findings(
                 "identity": "unresolved",
             }
         )
+    if newly_cited:
+        from core.product_release_acquisition import dispatch_due_recovery
+
+        # Register one post-commit wake for the cited offerings. The durable
+        # finding and the ordinary periodic sweep survive a broker outage.
+        distinct = list(dict.fromkeys(newly_cited))
+        for start in range(0, len(distinct), 25):
+            dispatch_due_recovery(dossier_ids=distinct[start:start + 25])
     return {
         "source": source,
         "revision_id": revision_id,
@@ -630,7 +1040,7 @@ def _read_pulse_packet(claim):
         or packet["source"] != source
         or not isinstance(packet["finding"], dict)
         or not _PULSE_FINDING_FIELDS <= set(packet["finding"])
-        or set(packet["finding"]) - _PULSE_FINDING_FIELDS - {"issuer_evidence", "lineage_evidence", "publisher_profile", "family_evidence"}
+        or set(packet["finding"]) - _PULSE_FINDING_FIELDS - _PULSE_OPTIONAL_FINDING_FIELDS
         or claim.scope_key != f"pulse-finding-v1:{packet['finding'].get('finding_key')}"
         or claim.extraction_version
         != f"pulse-classified-findings-v1:{packet['revision_id']}"
@@ -646,7 +1056,7 @@ def _read_pulse_packet(claim):
 
 def read_saved_release_findings(*, source, revision_id):
     """Read saved finding anchors for one source and exact classifier revision."""
-    source, _ = _pulse_source(source)
+    source, _, _ = _pulse_source(source)
     revision = f"pulse-classified-findings-v1:{_pulse_revision(revision_id)}"
     filters = (
         {"event_dossier_source__post_id": source["id"]}

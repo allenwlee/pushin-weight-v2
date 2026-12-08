@@ -1,29 +1,20 @@
-"""Prove TrendNarrative collection coverage against frozen scheduled search targets."""
+"""Measure TrendNarrative collection coverage from stored classified brand posts."""
 
-from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from django.db import connection
-from django.db.models import Q
 
-from core.models import HarvestBacklogWindow
-from monitor.harvest_coverage import closed_five_minute_boundary
+from monitor.home_count_summary import home_counts_usable_boundary
 from x_monitor.config import load_config
-from x_monitor.harvest_policy import load_policy
-from x_monitor.query_plan import plan_calls
-from x_monitor.specs_from_policy import (
-    primary_keywords_from_policy,
-    specs_from_policy,
-    validate_derived_call_ids,
-)
 
 CoverageInterval = tuple[datetime, datetime]
-Route = tuple[str, str]
 _ALLOWANCE_ANCHOR = timedelta(days=30)
 _MICROSECOND = timedelta(microseconds=1)
+_BUCKET_SECONDS = 900
+_BUCKET_DELTA = timedelta(seconds=_BUCKET_SECONDS)
 
 
 class BrandWindowCoverage(TypedDict):
@@ -59,185 +50,51 @@ def selected_coverage_state(facts: Mapping[str, Any] | None) -> str:
     return str(selected_coverage(facts).get("state") or "")
 
 
-# The sole exclusion removed in de8176c5 withheld a reviewed, unrelated spam
-# campaign. The historical scope still proves observed collection for the same
-# brand routes. Leave every other query term, and the frozen target, untouched.
-_HISTORICAL_SPAM_EXCLUSION = " -from:xxyweb3"
-
-# There are few scheduled X jobs but millions of scopes from unrelated sources.
-# Start with the matching targets and their owners, and read scoped receipts
-# through the run index. The lateral boundaries preserve that path on PostgreSQL.
-_RECEIPTS_SQL = """
-WITH targets AS MATERIALIZED (
-    SELECT target.id, target.job_id, known.route_id
-    FROM unnest(%s::text[], %s::text[], %s::int[])
-        AS known(target_key, query_text, route_id)
-    JOIN search_queries query ON query.query_text = known.query_text
-    JOIN collection_job_targets target
-      ON target.search_query_id = query.id AND target.target_key = known.target_key
-    JOIN collection_jobs job ON job.id = target.job_id
-     WHERE target.target_kind = 'query'
-       AND target.resolution_state = 'resolved'
-       AND job.source_id = 'x'
-       AND job.purpose = 'content'
-       AND job.operation = 'x_cycle'
-       AND job.mode = 'recurring'
-), runs AS MATERIALIZED (
-    SELECT run.id, run.job_id
-    FROM (SELECT DISTINCT job_id FROM targets) owners
-    CROSS JOIN LATERAL (
-        SELECT id, job_id, status, completed_at, updated_at, lease_expires_at
-        FROM collection_runs
-        WHERE job_id = owners.job_id
-          AND scheduled_slot_at <= %s
-          AND status <> 'running'
-        OFFSET 0
-    ) run
-    WHERE COALESCE(
-        run.completed_at,
-        (
-            SELECT attempt.finished_at FROM collection_attempts attempt
-            WHERE attempt.run_id = run.id AND attempt.finished_at IS NOT NULL
-            ORDER BY attempt.ordinal DESC LIMIT 1
-        ),
-        CASE
-            WHEN run.status = 'interrupted'
-            THEN GREATEST(run.updated_at, run.lease_expires_at)
-        END
-    ) BETWEEN %s AND %s
-), receipts AS (
-    SELECT target.route_id, scope.requested_start_at AS lower_at,
-           scope.requested_end_at AS upper_at
-    FROM runs run
-    CROSS JOIN LATERAL (
-        SELECT job_target_id, requested_start_at, requested_end_at
-        FROM collection_scope_runs scope
-        WHERE scope.run_id = run.id
-          AND scope.scope_kind = ANY(%s::text[])
-          AND scope.enumeration_complete
-          AND scope.coverage_state = 'complete'
-          AND scope.execution_state = 'completed'
-          AND scope.requested_start_at < scope.requested_end_at
-          AND scope.requested_start_at < %s
-          AND scope.requested_end_at > %s
-          AND scope.requested_end_at <= %s
-        OFFSET 0
-    ) scope
-    JOIN targets target ON target.id = scope.job_target_id AND target.job_id = run.job_id
-)
-"""
+def closed_fifteen_minute_boundary(at: datetime) -> datetime:
+    """Round an aware timestamp down to its closed 15-minute UTC bin."""
+    if at.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware")
+    utc = at.astimezone(UTC)
+    return utc.replace(minute=(utc.minute // 15) * 15, second=0, microsecond=0)
 
 
-def _receipt_args(routes, *, start, end, observed_at, kinds):
-    expanded = [
-        (call_id, variant, index)
-        for index, (call_id, query) in enumerate(routes)
-        for variant in (query, query + _HISTORICAL_SPAM_EXCLUSION)
-    ]
-    call_ids, queries, identities = map(list, zip(*expanded, strict=True))
-    return (
-        call_ids, queries, identities, observed_at, start, observed_at,
-        list(kinds), end, start, observed_at,
-    )
-
-
-def _query_routes() -> dict[str, frozenset[tuple[str, str]]]:
-    """Resolve attribution only when a frozen query matches a rendered plan."""
-    config = load_config(Path("config.yaml"))
-    if not config.x_monitor_list_id:
-        return {}
-    policy = load_policy(Path("config") / "harvest_policy.yaml")
-    enabled = set(config.enabled_models)
-    specs = validate_derived_call_ids(
-        specs_from_policy(policy, brand_nicknames=enabled), policy=policy
-    )
-    keywords = primary_keywords_from_policy(policy, brand_nicknames=enabled)
-    calls = {
-        call.call_id: call.query_string
-        for call in plan_calls(
-            config.x_monitor_list_id,
-            specs,
-            primary_keywords=keywords,
-        )
-    }
-    routes = defaultdict(set)
-    for spec in specs:
-        brands = (
-            set(spec.brands)
-            | set(spec.wide_net_brands)
-            | {component.split("/", 1)[0] for component in spec.component_names}
-        )
-        if spec.handles:
-            handles = set(spec.handles)
-            brands.update(
-                brand for brand in enabled if handles.intersection(policy.brands[brand].handles)
-            )
-        for brand in brands & enabled:
-            routes[brand].add((spec.call_id, calls[spec.call_id]))
-    return {
-        brand: frozenset(brand_routes | {("A", calls["A"])})
-        for brand, brand_routes in routes.items()
-    }
+def _enabled_brand_keys() -> set[str]:
+    try:
+        config = load_config(Path("config.yaml"))
+    except OSError:
+        return set()
+    return set(config.enabled_models)
 
 
 def latest_trend_facts_cutoff(observed_at: datetime) -> datetime | None:
-    """Use the newest settled fan-in boundary, then verify each brand separately."""
-    shared_routes = sorted({
-        route for routes in _query_routes().values() for route in routes if route[0] == "A"
-    })
-    if not shared_routes:
+    """Return the newest closed 15-minute boundary backed by stored classified posts."""
+    if observed_at.utcoffset() is None:
+        raise ValueError("observed_at must be timezone-aware")
+    obs = observed_at.astimezone(UTC)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT p.created_at
+            FROM posts p
+            WHERE p.created_at >= %s::timestamptz
+              AND p.created_at <= %s::timestamptz
+              AND p.fetched_at <= %s::timestamptz
+              AND EXISTS (
+                  SELECT 1
+                  FROM posts_brands pb
+                  JOIN brands b ON b.nickname = pb.brand_id
+                  WHERE pb.post_id = p.tweet_id
+                    AND NOT b.is_sentinel
+              )
+            ORDER BY p.created_at DESC
+            LIMIT 1
+            """,
+            [obs - timedelta(days=1), obs, obs],
+        )
+        row = cursor.fetchone()
+    if not row or row[0] is None:
         return None
-    with connection.cursor() as cursor:
-        cursor.execute(
-            _RECEIPTS_SQL + """
-            SELECT lower_at, upper_at FROM receipts
-            ORDER BY upper_at DESC, lower_at LIMIT 96
-            """,
-            _receipt_args(
-                shared_routes, start=observed_at - timedelta(days=1), end=observed_at,
-                observed_at=observed_at, kinds=("x_query",),
-            ),
-        )
-        windows = cursor.fetchall()
-    for start, end in windows:
-        boundary = closed_five_minute_boundary(end)
-        if start <= boundary - timedelta(minutes=5):
-            return boundary
-    return None
-
-
-def _received_intervals(
-    routes: set[Route],
-    *,
-    start: datetime,
-    end: datetime,
-    observed_at: datetime,
-) -> dict[Route, tuple[CoverageInterval, ...]]:
-    """Union the settled intervals per exact target and clip to the window."""
-    ordered = sorted(routes)
-    if not ordered:
-        return {}
-    with connection.cursor() as cursor:
-        cursor.execute(
-            _RECEIPTS_SQL + """
-            , route_coverage AS (
-                SELECT route_id, range_agg(tstzrange(
-                    GREATEST(lower_at, %s::timestamptz),
-                    LEAST(upper_at, %s::timestamptz)
-                )) AS spans
-                FROM receipts GROUP BY route_id
-            )
-            SELECT route_id, lower(span), upper(span)
-            FROM route_coverage CROSS JOIN LATERAL unnest(spans) AS intervals(span)
-            ORDER BY route_id, lower(span)
-            """,
-            (*_receipt_args(ordered, start=start, end=end, observed_at=observed_at,
-                            kinds=("x_query", "x_query_replay")), start, end),
-        )
-        spans = defaultdict(list)
-        for index, lower_at, upper_at in cursor.fetchall():
-            spans[ordered[index]].append((lower_at, upper_at))
-        return {route: tuple(intervals) for route, intervals in spans.items()}
+    return closed_fifteen_minute_boundary(row[0])
 
 
 def covers_interval(intervals: Iterable[CoverageInterval], start: datetime, end: datetime) -> bool:
@@ -264,60 +121,209 @@ def _intersect(
     return tuple(result)
 
 
-def _backlog_intervals(
-    keys: set[str], required: Mapping[str, frozenset[Route]], *,
-    start: datetime, end: datetime, observed_at: datetime,
-) -> dict[str, list[CoverageInterval]]:
-    call_brands = defaultdict(set)
-    for brand, routes in required.items():
-        for call_id, _ in routes:
-            call_brands[call_id].add(brand)
-    relevant_calls = {call_id for brand in keys for call_id, _ in required.get(brand, ())}
-    rows = HarvestBacklogWindow.objects.filter(
-        Q(brand_id__in=keys | {"", "*"}) | Q(call_id__in=relevant_calls),
-        state__in=(
-            HarvestBacklogWindow.State.PENDING,
-            HarvestBacklogWindow.State.CLAIMED,
-            HarvestBacklogWindow.State.QUARANTINED,
-        ),
-        first_seen_at__lte=observed_at,
-        remaining_since__lt=end,
-        remaining_until__gt=start,
-    ).values_list("brand_id", "call_id", "call_kind", "remaining_since", "remaining_until").distinct()
-    backlog = defaultdict(list)
-    for brand, call_id, kind, lower_at, upper_at in rows:
-        # The brand on a packed cursor is a placeholder. Route attribution
-        # decides which brands a packed or fan-in backlog actually affects.
-        if call_id == "A" or kind == "brand_wide":
-            affected = call_brands.get(call_id, set()) & keys
-        elif kind == "account" and brand in {"", "*"}:
-            affected = call_brands.get("A", set()) & keys
+def _coalesce_buckets(
+    buckets: Iterable[datetime], *, start: datetime, end: datetime
+) -> tuple[CoverageInterval, ...]:
+    intervals: list[CoverageInterval] = []
+    for bucket in sorted(set(buckets)):
+        lower = max(start, bucket)
+        upper = min(end, bucket + _BUCKET_DELTA)
+        if lower >= upper:
+            continue
+        if intervals and intervals[-1][1] >= lower:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], upper))
         else:
-            affected = {brand} & keys
-        gap = (max(start, lower_at), min(end, upper_at))
-        for key in affected:
-            backlog[key].append(gap)
-    return backlog
+            intervals.append((lower, upper))
+    return tuple(intervals)
 
 
-def _without_backlog(
-    intervals: tuple[CoverageInterval, ...],
-    backlog: list[CoverageInterval],
+def _site_active_buckets(
+    cursor,
+    collection_keys: list[str],
     *,
     start: datetime,
     end: datetime,
-) -> tuple[CoverageInterval, ...]:
-    if not backlog:
-        return intervals
-    permitted = []
-    cursor = start
-    for lower_at, upper_at in sorted(backlog):
-        if cursor < lower_at:
-            permitted.append((cursor, lower_at))
-        cursor = max(cursor, upper_at)
-    if cursor < end:
-        permitted.append((cursor, end))
-    return _intersect(intervals, tuple(permitted))
+    observation_cutoff: datetime,
+    boundary: datetime | None,
+) -> list[datetime]:
+    """Return distinct 15-minute buckets with at least one classified tracked-brand post."""
+    if not collection_keys:
+        return []
+    first_bucket = closed_fifteen_minute_boundary(start)
+    saved_start = first_bucket + _BUCKET_DELTA if first_bucket < start else start
+    if boundary is not None and boundary > saved_start:
+        saved_end = min(boundary, end)
+        live_ranges: list[tuple[datetime, datetime]] = []
+        if saved_start != start:
+            live_ranges.append((start, min(saved_start, end)))
+        tail_start = max(start, boundary)
+        if tail_start < end:
+            live_ranges.append((tail_start, end))
+        sql_parts = [
+            """
+            SELECT DISTINCT h.bucket_start
+            FROM home_brand_time_counts h
+            WHERE h.brand_id = ANY(%s::varchar[] COLLATE case_insensitive)
+              AND h.bucket_start >= %s::timestamptz
+              AND h.bucket_start < %s::timestamptz
+            """
+        ]
+        params: list[Any] = [collection_keys, saved_start, saved_end]
+        if live_ranges:
+            range_sql = " OR ".join(
+                "(p.created_at >= %s::timestamptz AND p.created_at < %s::timestamptz)"
+                for _ in live_ranges
+            )
+            sql_parts.append(
+                f"""
+                SELECT DISTINCT date_bin('15 minutes', p.created_at,
+                                         TIMESTAMPTZ '2000-01-01 00:00:00+00') AS bucket_start
+                FROM posts p
+                CROSS JOIN LATERAL (
+                    SELECT 1 FROM posts_brands pb
+                    WHERE pb.post_id = p.tweet_id
+                      AND pb.brand_id = ANY(%s::text[])
+                    LIMIT 1
+                ) matched
+                WHERE ({range_sql})
+                  AND p.fetched_at <= %s::timestamptz
+                """
+            )
+            params.append(collection_keys)
+            for lower, upper in live_ranges:
+                params.extend([lower, upper])
+            params.append(observation_cutoff)
+        cursor.execute(" UNION ".join(sql_parts) + " ORDER BY 1", params)
+        return [row[0] for row in cursor.fetchall()]
+
+    cursor.execute(
+        """
+        SELECT DISTINCT date_bin('15 minutes', p.created_at,
+                                 TIMESTAMPTZ '2000-01-01 00:00:00+00') AS bucket_start
+        FROM posts p
+        CROSS JOIN LATERAL (
+            SELECT 1 FROM posts_brands pb
+            WHERE pb.post_id = p.tweet_id
+              AND pb.brand_id = ANY(%s::text[])
+            LIMIT 1
+        ) matched
+        WHERE p.created_at >= %s::timestamptz
+          AND p.created_at < %s::timestamptz
+          AND p.fetched_at <= %s::timestamptz
+        ORDER BY 1
+        """,
+        [collection_keys, start, end, observation_cutoff],
+    )
+    return [row[0] for row in cursor.fetchall()]
+
+
+def _brand_earliest_buckets(
+    cursor,
+    keys: list[str],
+    *,
+    start: datetime,
+    end: datetime,
+    observation_cutoff: datetime,
+    boundary: datetime | None,
+) -> dict[str, datetime]:
+    """Return each brand's earliest classified post 15-minute bucket before end."""
+    if not keys:
+        return {}
+    earliest: dict[str, datetime] = {}
+    mv_boundary = boundary or home_counts_usable_boundary(
+        cursor,
+        start=datetime(1970, 1, 1, tzinfo=UTC),
+        end=end,
+        observation_cutoff=observation_cutoff,
+    )
+    if mv_boundary is not None:
+        mv_end = min(mv_boundary, end)
+        cursor.execute(
+            """
+            SELECT h.brand_id::text, min(h.bucket_start)
+            FROM home_brand_time_counts h
+            WHERE h.brand_id = ANY(%s::varchar[] COLLATE case_insensitive)
+              AND h.bucket_start < %s::timestamptz
+            GROUP BY h.brand_id
+            """,
+            [keys, mv_end],
+        )
+        for brand_id, first_bucket in cursor.fetchall():
+            if first_bucket is not None:
+                earliest[str(brand_id)] = first_bucket
+        remaining = [key for key in keys if key not in earliest]
+        if not remaining or mv_end >= end:
+            return earliest
+        cursor.execute(
+            """
+            SELECT pb.brand_id::text,
+                   date_bin('15 minutes', min(p.created_at),
+                            TIMESTAMPTZ '2000-01-01 00:00:00+00')
+            FROM posts p
+            CROSS JOIN LATERAL (
+                SELECT brand_id FROM posts_brands
+                WHERE post_id = p.tweet_id AND brand_id = ANY(%s::text[])
+                OFFSET 0
+            ) pb
+            WHERE p.created_at >= %s::timestamptz
+              AND p.created_at < %s::timestamptz
+              AND p.fetched_at <= %s::timestamptz
+            GROUP BY pb.brand_id
+            """,
+            [remaining, mv_end, end, observation_cutoff],
+        )
+        for brand_id, first_bucket in cursor.fetchall():
+            if first_bucket is not None:
+                earliest[str(brand_id)] = first_bucket
+        return earliest
+
+    # Unpopulated-MV fallback: check whether each brand has any post before start
+    # (bounded backwards lookup, never scanning all historical rows) before checking [start, end).
+    cursor.execute(
+        """
+        WITH present AS (
+            SELECT k.brand_id
+            FROM unnest(%s::text[]) AS k(brand_id)
+            WHERE EXISTS (
+                SELECT 1 FROM posts_brands pb
+                WHERE pb.brand_id = k.brand_id::varchar COLLATE case_insensitive
+                LIMIT 1
+            )
+        )
+        SELECT r.brand_id,
+               COALESCE(
+                   (
+                       SELECT %s::timestamptz
+                       FROM posts p
+                       JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                       WHERE pb.brand_id = r.brand_id::varchar COLLATE case_insensitive
+                         AND p.created_at < %s::timestamptz
+                         AND p.fetched_at <= %s::timestamptz
+                       ORDER BY p.created_at DESC
+                       LIMIT 1
+                   ),
+                   (
+                       SELECT date_bin('15 minutes', p.created_at,
+                                       TIMESTAMPTZ '2000-01-01 00:00:00+00')
+                       FROM posts p
+                       JOIN posts_brands pb ON pb.post_id = p.tweet_id
+                       WHERE pb.brand_id = r.brand_id::varchar COLLATE case_insensitive
+                         AND p.created_at >= %s::timestamptz
+                         AND p.created_at < %s::timestamptz
+                         AND p.fetched_at <= %s::timestamptz
+                       ORDER BY p.created_at ASC
+                       LIMIT 1
+                   )
+               ) AS earliest_bucket
+        FROM present r
+        """,
+        [keys, start, start, observation_cutoff, start, end, observation_cutoff],
+    )
+    return {
+        str(brand_id): first_bucket
+        for brand_id, first_bucket in cursor.fetchall()
+        if first_bucket is not None
+    }
 
 
 def brand_window_coverage(
@@ -328,42 +334,69 @@ def brand_window_coverage(
     window_days: int,
     long_window_bps: int = 100,
 ) -> dict[str, BrandWindowCoverage]:
-    """Count only the times when every required brand route was observed."""
-    keys = set(brand_keys)
+    """Measure window coverage from stored classified brand posts at 15-minute resolution.
+
+    A 15-minute bucket counts as covered for a brand when tracked-brand collection
+    produced classified posts in that bucket (as of observed_at) and the brand
+    already had at least one classified post on or before that bucket.
+    """
+    keys = sorted(set(brand_keys))
     if not keys:
         return {}
     window = timedelta(days=window_days)
     allowance = missing_time_allowance(window, long_window_bps=long_window_bps)
     if facts_as_of.utcoffset() is None:
         raise ValueError("facts_as_of must be timezone-aware")
+    if observed_at.utcoffset() is None:
+        raise ValueError("observed_at must be timezone-aware")
     end = facts_as_of.astimezone(UTC)
     start = end - window
-    required = _query_routes()
-    received = _received_intervals(
-        {route for brand in keys for route in required.get(brand, ())},
-        start=start, end=end, observed_at=observed_at,
-    )
-    backlog = _backlog_intervals(keys, required, start=start, end=end, observed_at=observed_at)
+    observation_cutoff = observed_at.astimezone(UTC)
+    collection_keys = sorted(set(keys) | _enabled_brand_keys())
+
+    with connection.cursor() as cursor:
+        boundary = home_counts_usable_boundary(
+            cursor, start=start, end=end, observation_cutoff=observation_cutoff,
+        )
+        site_buckets = _site_active_buckets(
+            cursor,
+            collection_keys,
+            start=start,
+            end=end,
+            observation_cutoff=observation_cutoff,
+            boundary=boundary,
+        )
+        earliest_by_brand = _brand_earliest_buckets(
+            cursor,
+            keys,
+            start=start,
+            end=end,
+            observation_cutoff=observation_cutoff,
+            boundary=boundary,
+        )
+
+    site_intervals = _coalesce_buckets(site_buckets, start=start, end=end)
     results: dict[str, BrandWindowCoverage] = {}
-    for brand in sorted(keys):
-        brand_routes = required.get(brand, ())
-        intervals = ((start, end),) if brand_routes else ()
-        for route in sorted(brand_routes):
-            intervals = _intersect(intervals, received.get(route, ()))
-        gaps = backlog.get(brand, [])
-        intervals = _without_backlog(intervals, gaps, start=start, end=end)
+    for brand in keys:
+        earliest = earliest_by_brand.get(brand)
+        if earliest is None or earliest >= end:
+            intervals: tuple[CoverageInterval, ...] = ()
+        elif earliest <= start:
+            intervals = site_intervals
+        else:
+            intervals = _intersect(site_intervals, ((earliest, end),))
         missing = window - sum((upper - lower for lower, upper in intervals), timedelta(0))
         annual_opening_covered = window_days != 365 or bool(intervals and intervals[0][0] == start)
         if missing * 2 > window:
             state, reason = "insufficient", "mostly_missing"
         elif missing:
-            state, reason = "partial", "known_backlog" if gaps else "partial_coverage"
+            state, reason = "partial", "partial_coverage"
         else:
             state, reason = "sufficient", "covered"
         results[brand] = {
             "state": state,
             "reason": reason,
-            "known_backlog_overlap": bool(gaps),
+            "known_backlog_overlap": False,
             "covered_intervals": intervals,
             "missing_microseconds": missing // _MICROSECOND,
             "expected_microseconds": window // _MICROSECOND,

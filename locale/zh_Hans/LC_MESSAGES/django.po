@@ -688,11 +688,6 @@ msgstr "权重"
 msgid "Who’s moving"
 msgstr "人事动态"
 
-#: monitor/general_views.py
-msgctxt "General page"
-msgid "Calendar"
-msgstr "日历"
-
 #: monitor/templates/monitor/general.html
 msgid "Open Weights Coming Soon!"
 msgstr "开放权重即将推出！"
@@ -928,6 +923,10 @@ msgstr "数据读取时间"
 #: core/chart_engine.py
 msgid "Brand posts"
 msgstr "品牌相关帖子"
+
+#: core/chart_engine.py
+msgid "Verified product mentions"
+msgstr "已确认提及该产品的帖子"
 
 #: core/chart_engine.py
 msgid "posts"
@@ -1439,6 +1438,70 @@ msgstr "巨头"
 
 msgid "Chatter updates are delayed. The latest available story is shown."
 msgstr "Chatter 更新延迟，当前显示最近发布的报道。"
+
+msgid "Release chart"
+msgstr "发布图表"
+
+msgid "View chart"
+msgstr "查看图表"
+
+msgid "Release evidence"
+msgstr "发布依据"
+
+msgid "Chart is pending product identity and a usable release date."
+msgstr "图表正在等待产品身份和可用的发布日期。"
+
+msgid "New release"
+msgstr "新发布"
+
+msgid "Historical release"
+msgstr "历史发布"
+
+msgid "Availability update"
+msgstr "可用性更新"
+
+msgid "Release type pending"
+msgstr "发布类型待确认"
+
+msgid "Supported date"
+msgstr "有依据的日期"
+
+msgid "Reasoning setting"
+msgstr "推理设置"
+
+msgid "Confirmed in dossier review"
+msgstr "经档案审核确认"
+
+msgid "Chart values"
+msgstr "图表数值"
+
+msgid "Launch date pending"
+msgstr "发布日期待定"
+
+msgid "Latest observations"
+msgstr "最新观测值"
+
+msgid "Full chart window"
+msgstr "图表完整时间范围"
+
+msgid "From release onward"
+msgstr "自发布日起"
+
+msgid "Earlier chart dates"
+msgstr "上一时间段"
+
+msgid "Later chart dates"
+msgstr "下一时间段"
+
+msgid "Captured"
+msgstr "采集时间"
+
+msgid "Source date"
+msgstr "来源日期"
+
+#: monitor/templates/monitor/_single_brand_chart.html
+msgid "Data through"
+msgstr "数据截至"
 
 #: monitor/general_views.py
 msgid "General is temporarily unavailable. Please retry."

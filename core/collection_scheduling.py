@@ -14,7 +14,7 @@ from django.utils import timezone
 from core.collection_jobs import validate_job
 from core.collection_state import BusyJob
 from core.measurement_taxonomy import require
-from core.models import CollectionJob, CollectionRun, DataSource
+from core.models import CollectionJob, CollectionRequest, CollectionRun, DataSource
 
 
 def metric_authority(source, contract_id):
@@ -172,6 +172,9 @@ def take_metric_authority(job_id):
     job.authority_enabled = True
     job.save(update_fields=["authority_enabled"])
     _retain_previous_dispatch_pointer(source, job)
+    from core.source_metric_projection import wake_release_projection_followups
+
+    wake_release_projection_followups(job.contract, job.source_id)
     return job
 
 
@@ -188,10 +191,12 @@ def schedule_slot(job, now):
     return slot, slot + timedelta(seconds=seconds)
 
 
-def due_job(job, *, now=None):
+def due_job(job, *, now=None, allow_initial_release=False, require_pulse_scope=False):
     now = now or timezone.now()
     validate_job(job)
     reason, slot, following = "due", None, None
+    first_release_reading = False
+    fresh_slot = None
     if job.mode != "recurring" or job.schedule["driver"] != "shared":
         reason = "external_or_manual_driver"
     elif job.state != "ready" or not job.source.enabled:
@@ -249,7 +254,10 @@ def due_job(job, *, now=None):
         )
         if slot > now or (job.next_due_at and job.next_due_at > now):
             reason = "before_slot"
-        elif job.last_success_id and job.last_success.started_at >= slot:
+        elif job.last_success_id and (
+            job.last_success.started_at >= slot
+            or (job.job_key.startswith("release-metric:") and job.last_success.scheduled_slot_at == slot)
+        ):
             reason = "slot_succeeded"
         elif (
             job.purpose == "metric"
@@ -261,11 +269,37 @@ def due_job(job, *, now=None):
             ).exists()
         ):
             reason = "legacy_slot_succeeded"
+    release_managed = job.job_key.startswith("release-metric:")
+    if reason in {"due", "before_slot", "slot_succeeded", "legacy_slot_succeeded"} and (
+        release_managed or require_pulse_scope or (
+            allow_initial_release and job.operation == "collect_metrics" and job.dossier_claim_links.exists()
+        )
+    ):
+        from core.release_chart_collection import release_metric_dispatch_state
+
+        early_candidate = (
+            release_managed and allow_initial_release and reason == "before_slot" and slot and now < slot
+            and job.source_id == "hf" and job.schedule["kind"] == "daily_utc"
+            and not job.last_success_id and (not job.next_due_at or job.next_due_at <= now)
+        )
+        active, first_release_reading, fresh_slot = release_metric_dispatch_state(
+            job, now, early_candidate=early_candidate, allow_fresh=allow_initial_release,
+        )
+        if fresh_slot is not None:
+            reason, slot = "due", fresh_slot
+        elif first_release_reading:
+            reason = "due"
+        elif (release_managed or require_pulse_scope) and not active:
+            reason = "release_scope_unavailable"
     return {
         "job_id": str(job.pk),
         "source": job.source_id,
         "operation": job.operation,
         "due": reason == "due",
+        **({"initial_release_reading": True} if first_release_reading or fresh_slot is not None else {}),
+        **({"fresh_release_reading": True} if fresh_slot is not None else {}),
+        **({"next_due_on_success": following.isoformat()} if first_release_reading and fresh_slot is not None else {}),
+        **({"require_pulse_scope": True} if require_pulse_scope else {}),
         "reason": reason,
         "slot": slot.isoformat() if slot else None,
         "following_slot": following.isoformat() if following else None,
@@ -286,6 +320,7 @@ def execute_due_job(job, decision, budget):
         from core.data_source_backfill_opencode import (
             history_window,
             is_opencode_history,
+            is_release_publication_history,
         )
         now = timezone.now().astimezone(UTC)
         config = job.contract.source_configuration[job.source_id]
@@ -299,7 +334,7 @@ def execute_due_job(job, decision, budget):
             if job.source_id == "openrouter"
             else end
         )
-        if is_opencode_history(job):
+        if is_opencode_history(job) or is_release_publication_history(job):
             from datetime import date
             first, last = history_window(job)
             start, end = date.fromisoformat(first), date.fromisoformat(last)
@@ -313,12 +348,15 @@ def execute_due_job(job, decision, budget):
         try:
             call_command(
                 "collect_benchmark_metrics",
+                http_client=budget.client,
                 contract=str(job.contract_id),
                 source=job.source_id,
                 start_date=start.isoformat(),
                 end_date=end.isoformat(),
                 job=str(job.pk),
                 slot=decision["slot"],
+                **({"initial_release_reading": True} if decision.get("initial_release_reading") else {}),
+                **({"require_pulse_scope": True} if decision.get("require_pulse_scope") else {}),
                 batch_id=str(
                     uuid.uuid5(
                         uuid.NAMESPACE_URL, f"pw-job:{job.pk}:{decision['slot']}"
@@ -356,6 +394,30 @@ def execute_due_job(job, decision, budget):
     raise ValueError("external or unsupported dispatcher operation")
 
 
+def _fresh_transport_retry(job, run, now):
+    from core.release_chart_collection import FRESH_READING_WINDOW
+
+    slot = run.scheduled_slot_at
+    if run.status != "failed" or slot is None or not run.request_count:
+        return None
+    if job.runs.filter(scheduled_slot_at=slot).exclude(pk=run.pk).exists():
+        return None
+    receipts = CollectionRequest.objects.filter(attempt__run=run)
+    delays = list(receipts.values_list("retry_after_at", flat=True))
+    missing_hf_count = (
+        job.source_id == "hf" and run.observations.filter(error_code="hf_downloads_missing").exists()
+        and not run.observations.exclude(error_code="hf_downloads_missing").exists()
+    )
+    if not delays or (not missing_hf_count and receipts.exclude(
+        transport_outcome="transport_error", error_code="request_error",
+    ).exists()):
+        return None
+    retry_at = max(
+        (when for when in (now + timedelta(seconds=30), job.next_retry_at, *delays) if when),
+    )
+    return retry_at if retry_at < slot + FRESH_READING_WINDOW else None
+
+
 def dispatch_due(
     *,
     budget=None,
@@ -365,6 +427,8 @@ def dispatch_due(
     job_ids=None,
     executor=None,
     limit=100,
+    allow_initial_release=False,
+    require_pulse_scope=False,
 ):
     from core.collection_budgets import charge, job_budget
     from scripts.benchmark_download_collector.sources import SourceError
@@ -385,11 +449,15 @@ def dispatch_due(
             | Q(instruction_version=1, definition__schedule__driver="shared")
         )
     # Numeric work precedes catalog maintenance in a bounded invocation.
-    candidates = [(job, due_job(job, now=now)) for job in jobs]
+    candidates = [
+        (job, due_job(job, now=now, allow_initial_release=allow_initial_release, require_pulse_scope=require_pulse_scope))
+        for job in jobs
+    ]
     candidates.sort(
         key=lambda pair: (
             not pair[1]["due"],
             pair[0].purpose != "metric",
+            not pair[1].get("fresh_release_reading", False),
             pair[0].updated_at,
             pair[0].job_key,
         )
@@ -409,6 +477,7 @@ def dispatch_due(
             break
         initial = child.remaining
         run = None
+        preceding_attempt = job.last_attempt_id
         try:
             run = (executor or execute_due_job)(job, decision, child)
             decision.update(applied=True, run_id=str(run.pk), status=run.status)
@@ -426,6 +495,15 @@ def dispatch_due(
                     and current.active_run_id is None
                     and current.state == "ready"
                 ):
+                    if decision.get("fresh_release_reading"):
+                        from core.release_chart_collection import FRESH_READING_WINDOW
+
+                        if (
+                            run.pk != preceding_attempt and run.scheduled_slot_at and current.next_retry_at
+                            and current.next_retry_at < run.scheduled_slot_at + FRESH_READING_WINDOW
+                        ):
+                            decision["fresh_retry_at"] = current.next_retry_at.isoformat()
+                        continue  # fresh finalization preserves schedule and commits cooldown under the run fence
                     current.next_retry_at = (
                         max(now + timedelta(minutes=15), current.next_retry_at or now)
                         if run.status != "success"
@@ -433,8 +511,7 @@ def dispatch_due(
                     )
                     current.next_due_at = (
                         timezone.datetime.fromisoformat(decision["following_slot"])
-                        if run.status == "success"
-                        else None
+                        if run.status == "success" else None
                     )
                     current.save(
                         update_fields=["next_retry_at", "next_due_at", "updated_at"]

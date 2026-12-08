@@ -5,6 +5,7 @@ from decimal import Decimal
 from functools import cache
 from itertools import islice, pairwise
 from statistics import median
+from time import monotonic
 
 from django.db import OperationalError, connection, transaction
 
@@ -205,8 +206,14 @@ def _category_inputs(key, *, bounds, observed_at, coarse_series, verified_interv
         return None
     schedule = TrendWindowSchedule(2, int(duration.total_seconds()), 2, int(duration.total_seconds()))
     with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_setting('statement_timeout')")
+            previous_timeout = cursor.fetchone()[0]
+            cursor.execute("SELECT set_config('statement_timeout', '8000', true)")
         rows = _metadata_series_rows(candidate_keys=[key], window_start=before, as_of=upper,
                                      observed_at=observed_at, schedule=schedule)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [previous_timeout])
     series = [
         {"start_at": _iso_utc(start), "end_at": _iso_utc(end),
          "post_count": sum(row["post_count"] for row in coarse_series
@@ -250,7 +257,7 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
             long_window_bps=thresholds.long_window_allowance_bps,
         )
         observations = {}
-        batch_size = 21 if window_days == 1 else 4
+        batch_size = 21
         for state in ("sufficient", "partial"):
             eligible = iter(key for key in keys if coverages[key]["state"] == state)
             while group := list(islice(eligible, batch_size)):
@@ -261,8 +268,8 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
                     }
                 observations.update(fetch_finance_observations(
                     group, window_days=window_days, as_of=as_of, observed_at=observed_at,
-                    include_fine=True, include_history=False, timeout_ms=25_000,
-                    **coverage_options,
+                    include_fine=True, include_history=False, include_participation=False,
+                    timeout_ms=25_000, **coverage_options,
                 ))
         partial_series = {}
         for brand in roster:
@@ -326,6 +333,7 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
                    for d in snapshot["dossiers"]}
         _attach_peak_evidence(snapshot, as_of=as_of, observed_at=observed_at,
                               policy=evidence_policy, brand_aliases=aliases)
+        category_deadline = monotonic() + 45.0
         for dossier in snapshot["dossiers"]:
             if dossier["outcome"] != "narrative_eligible":
                 continue
@@ -339,6 +347,8 @@ def build_hourly_snapshot(window_days, *, as_of, observed_at, thresholds, eviden
                 for source in selected[:4]:
                     source["brand_relevance"] = _source_brand_relevance(source, key, aliases)
                     dossier["evidence"].append(source)
+            if monotonic() >= category_deadline:
+                continue
             peak_facts = {f["fact_id"] for f in finance["facts"]
                           if f["metric"] in {"peak_post_rate", "observed_peak_post_rate"}}
             peaks = finance.get("peak_windows", [])

@@ -69,6 +69,10 @@ class SourceError(ValueError):
     """Only fixed, non-secret error codes cross the collection boundary."""
 
 
+class AmbiguousCatalogMatch(SourceError):
+    """More than one native identity satisfies the publisher and model evidence."""
+
+
 class Budget:
     def __init__(
         self,
@@ -277,7 +281,15 @@ class Budget:
             self.total_bytes_read += client.bytes_received
         if result.outcome != "ok":
             raise SourceError(result.outcome)
-        count(result.payload.get("numFollowers" if account_kind else "downloads"))
+        if account_kind:
+            count(result.payload.get("numFollowers"))
+        elif "downloads" not in result.payload or result.payload["downloads"] is None:
+            raise SourceError("hf_downloads_missing")
+        else:
+            try:
+                count(result.payload["downloads"])
+            except ValueError as exc:
+                raise SourceError("hf_downloads_invalid") from exc
         all_time = result.payload.get("downloadsAllTime")
         if all_time is not None:
             count(all_time)
@@ -477,12 +489,17 @@ def validate_arena_row(row, start_date, end_date, *, config="text"):
 
 def arena_latest(budget, *, config=ARENA_CONFIG):
     """The official latest artifact avoids the Dataset Viewer's cold search index."""
+    return read_arena_latest(lambda: budget.arena_asset(config=config), config=config)
+
+
+def read_arena_latest(load_content, *, config=ARENA_CONFIG):
+    """Validate a current publication, including when its bytes are shared by release lookups."""
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
     except ImportError as exc:
         raise SourceError("install_benchmark_extra_for_arena") from exc
-    content = budget.arena_asset(config=config)
+    content = load_content()
     try:
         parquet = pq.ParquetFile(
             pa.BufferReader(content),

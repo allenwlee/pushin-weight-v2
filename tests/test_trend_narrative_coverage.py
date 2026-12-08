@@ -1,19 +1,14 @@
-"""TrendNarrative coverage must be owned by settled, exact query receipts."""
+"""TrendNarrative coverage is measured from stored classified brand posts."""
 
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 
-from core.models import HarvestBacklogWindow
-from core.x_cycle_lineage import ScheduledCycleLineage
+from core.models import Account, Brand, Post, PostBrand
 from monitor import trend_narrative_coverage as coverage
 
 AS_OF = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 OBSERVED = AS_OF + timedelta(minutes=10)
-ALPHA = frozenset({("A", "shared"), ("B1", "alpha query")})
-BETA = frozenset({("A", "shared"), ("C1", "beta query")})
 
 
 @pytest.mark.parametrize(
@@ -26,363 +21,254 @@ def test_missing_time_allowance_uses_duration(days, allowance_minutes):
     )
 
 
-@pytest.fixture
-def routes(monkeypatch):
-    monkeypatch.setattr(coverage, "_query_routes", lambda: {"alpha": ALPHA, "beta": BETA})
+def test_closed_fifteen_minute_boundary():
+    assert coverage.closed_fifteen_minute_boundary(
+        datetime(2026, 12, 8, 7, 14, 59, tzinfo=UTC)
+    ) == datetime(2026, 12, 8, 7, 0, tzinfo=UTC)
+    assert coverage.closed_fifteen_minute_boundary(
+        datetime(2026, 12, 8, 7, 15, 0, tzinfo=UTC)
+    ) == datetime(2026, 12, 8, 7, 15, tzinfo=UTC)
 
 
-def _receipt(monkeypatch, targets, *, start, end, at, incomplete=(), replay_window_id=None):
-    calls = [
-        SimpleNamespace(call_id=key, query_string=query) for key, query in sorted(targets)
+def _seed_bucket_posts(
+    brand: Brand,
+    author: Account,
+    timestamps: list[datetime],
+    *,
+    fetched_at: datetime,
+    prefix: str,
+) -> None:
+    posts = [
+        Post(tweet_id=f"{prefix}-{idx}", author=author, created_at=ts, text=f"{brand.nickname} post {idx}")
+        for idx, ts in enumerate(timestamps)
     ]
-    with monkeypatch.context() as patch:
-        patch.setattr("django.utils.timezone.now", lambda: at - timedelta(seconds=1))
-        lineage = ScheduledCycleLineage.start(
-            calls,
-            limits={"requests": 10, "bytes": 10000, "seconds": 300, "items": 100},
-            invocation_id=str(uuid4()),
-        )
-        for call in calls:
-            scope = lineage.begin_call(
-                call, since_epoch=int(start.timestamp()), until_epoch=int(end.timestamp()),
-                replay_window_id=replay_window_id,
-            )
-            complete = call.call_id not in incomplete
-            lineage.finish_call(
-                scope,
-                post_ids=[],
-                raw_count=0,
-                outcome="ok" if complete else "truncated",
-                complete=complete,
-            )
-        patch.setattr("django.utils.timezone.now", lambda: at)
-        lineage.finish(success=not incomplete)
-
-
-def _backlog(monkeypatch, brand, *, start, end, call_id, kind, at=AS_OF):
-    with monkeypatch.context() as patch:
-        patch.setattr("django.utils.timezone.now", lambda: at)
-        return HarvestBacklogWindow.objects.create(
-            brand_id=brand,
-            call_id=call_id,
-            call_kind=kind,
-            query_id=call_id,
-            original_since=start,
-            original_until=end,
-            remaining_since=start,
-            remaining_until=end,
-            reason_code="incomplete",
-        )
+    Post.objects.bulk_create(posts)
+    PostBrand.objects.bulk_create([PostBrand(post=post, brand=brand) for post in posts])
+    Post.objects.filter(pk__in=[post.pk for post in posts]).update(fetched_at=fetched_at)
 
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db
-def test_brand_routes_require_exact_receipts_and_only_relevant_backlog(monkeypatch, routes):
-    start = AS_OF - timedelta(days=1)
-    middle = AS_OF - timedelta(hours=12)
-    _receipt(monkeypatch, ALPHA | BETA, start=start, end=middle, at=middle)
-    _receipt(
-        monkeypatch,
-        ALPHA | {("C1", "different beta query")},
-        start=middle,
-        end=AS_OF,
-        at=AS_OF,
-    )
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta", "unmapped"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
-    )
-    assert result["alpha"] == {
-        "state": "sufficient", "reason": "covered", "known_backlog_overlap": False,
-        "covered_intervals": ((start, AS_OF),), "missing_microseconds": 0,
-        "expected_microseconds": 86_400_000_000, "allows_window_direction": True,
-    }
-    assert result["beta"]["state"] == "partial"
-    assert result["beta"]["covered_intervals"] == ((start, middle),)
-    assert result["unmapped"]["reason"] == "mostly_missing"
-
-    # The packed cursor happens to name alpha, but only beta requires its route.
-    _backlog(monkeypatch, "alpha", start=start, end=middle, call_id="C1", kind="brand_wide")
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
-    )
-    assert result["alpha"]["state"] == "sufficient"
-    assert result["beta"]["state"] == "insufficient"
-    assert result["beta"]["known_backlog_overlap"]
-
-    _backlog(monkeypatch, "*", start=start, end=middle, call_id="A", kind="account")
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
-    )
-    assert result["alpha"]["covered_intervals"] == ((middle, AS_OF),)
-    assert result["alpha"]["reason"] == "known_backlog"
-    assert all(item["known_backlog_overlap"] for item in result.values())
-
-
-@pytest.mark.requires_postgres
-@pytest.mark.django_db
-def test_annual_coverage_requires_opening_history_and_in_time_complete_receipts(monkeypatch, routes):
-    start = AS_OF - timedelta(days=365)
-    middle = AS_OF - timedelta(days=30)
-    _receipt(monkeypatch, ALPHA, start=middle, end=AS_OF, at=AS_OF)
-    _receipt(
-        monkeypatch, ALPHA, start=start, end=middle, at=AS_OF + timedelta(minutes=1),
-        incomplete=("B1",),
-    )
-    _receipt(monkeypatch, ALPHA, start=start, end=middle, at=OBSERVED + timedelta(minutes=1))
-
-    def result(observed_at):
-        return coverage.brand_window_coverage(
-            ["alpha"], facts_as_of=AS_OF, observed_at=observed_at, window_days=365
-        )["alpha"]
-
-    assert result(OBSERVED)["reason"] == "mostly_missing"
-    assert result(OBSERVED + timedelta(minutes=1))["state"] == "sufficient"
-
-
-@pytest.mark.requires_postgres
-@pytest.mark.django_db
-def test_annual_opening_gap_limits_direction_even_inside_allowance(monkeypatch, routes):
-    start = AS_OF - timedelta(days=365)
-    first_receipt = start + timedelta(days=2)
-    _receipt(monkeypatch, ALPHA, start=first_receipt, end=AS_OF, at=AS_OF)
-
-    result = coverage.brand_window_coverage(
-        ["alpha"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=365,
-    )["alpha"]
-
-    assert result["state"] == "partial"
-    assert result["covered_intervals"] == ((first_receipt, AS_OF),)
-    assert not result["allows_window_direction"]
-
-
-def test_packed_policy_attribution_matches_the_running_query_plan():
-    from monitor.cycle import plan_calls_for_cycle
-
-    planned = {
-        (call.call_id, call.query_string)
-        for call in plan_calls_for_cycle(coverage.load_config(coverage.Path("config.yaml")))
-    }
-    routes = coverage._query_routes()
-
-    assert {"minimax", "nemo_megatron"} <= set(routes)
-    assert len(routes["nemo_megatron"]) > 2
-    assert any(key.startswith("B") for key, _ in routes["minimax"])
-    assert all(brand_routes <= planned for brand_routes in routes.values())
-
-
-@pytest.mark.requires_postgres
-@pytest.mark.django_db
-def test_shared_cutoff_advances_past_unrelated_failure_but_not_unsettled_run(monkeypatch, routes):
-    initial_end = AS_OF - timedelta(minutes=45)
-    _receipt(
-        monkeypatch, ALPHA | BETA, start=initial_end - timedelta(minutes=20),
-        end=initial_end, at=initial_end,
-    )
-    _receipt(
-        monkeypatch, ALPHA | BETA, start=AS_OF - timedelta(minutes=20),
-        end=AS_OF, at=AS_OF, incomplete=("C1",),
-    )
-    future_end = AS_OF + timedelta(minutes=5)
-    _receipt(
-        monkeypatch, ALPHA | BETA, start=AS_OF - timedelta(minutes=10),
-        end=future_end, at=OBSERVED + timedelta(minutes=1),
-    )
-
-    assert coverage.latest_trend_facts_cutoff(OBSERVED) == AS_OF
-    assert coverage.latest_trend_facts_cutoff(OBSERVED + timedelta(minutes=1)) == future_end
-
-
-@pytest.mark.requires_postgres
-@pytest.mark.django_db
-def test_documented_spam_exclusion_bridges_the_same_frozen_routes(monkeypatch, routes):
-    start = AS_OF - timedelta(days=1)
-    middle = AS_OF - timedelta(hours=12)
-    historical = {(role, query + " -from:xxyweb3") for role, query in ALPHA}
-    _receipt(monkeypatch, historical, start=start, end=middle, at=middle)
-    _receipt(monkeypatch, ALPHA, start=middle, end=AS_OF, at=AS_OF)
-
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
-    )
-    assert result["alpha"]["state"] == "sufficient"
-    assert result["beta"]["reason"] == "mostly_missing"
-
-
-@pytest.mark.requires_postgres
-@pytest.mark.django_db
-def test_partial_route_overlap_and_half_window_stop(monkeypatch, routes):
+def test_post_volume_coverage_handles_full_quiet_new_unseen_and_outage_gaps():
     start = AS_OF - timedelta(days=1)
     middle = start + timedelta(hours=12)
-    _receipt(monkeypatch, {("A", "shared")}, start=start, end=AS_OF, at=AS_OF)
-    _receipt(monkeypatch, {("B1", "alpha query")}, start=start, end=middle, at=middle)
-    _receipt(
-        monkeypatch,
-        {("C1", "beta query")},
-        start=start,
-        end=middle - timedelta(seconds=1),
-        at=middle,
-    )
+    alpha = Brand.objects.create(nickname="cov-alpha")
+    quiet = Brand.objects.create(nickname="cov-quiet")
+    late = Brand.objects.create(nickname="cov-late")
+    Brand.objects.create(nickname="cov-unseen")
+    author = Account.objects.create(author_id="cov-author-1")
+
+    # Alpha and quiet both existed before the window; alpha posts across all 96 15m bins.
+    all_bins = [start + timedelta(minutes=15 * i + 2) for i in range(96)]
+    _seed_bucket_posts(alpha, author, [start - timedelta(hours=1), *all_bins], fetched_at=AS_OF, prefix="a")
+    _seed_bucket_posts(quiet, author, [start - timedelta(hours=2)], fetched_at=AS_OF, prefix="q")
+    _seed_bucket_posts(late, author, [middle + timedelta(minutes=3)], fetched_at=AS_OF, prefix="l")
 
     result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
+        ["cov-alpha", "cov-quiet", "cov-late", "cov-unseen"],
+        facts_as_of=AS_OF,
+        observed_at=OBSERVED,
+        window_days=1,
     )
+    assert result["cov-alpha"] == {
+        "state": "sufficient",
+        "reason": "covered",
+        "known_backlog_overlap": False,
+        "covered_intervals": ((start, AS_OF),),
+        "missing_microseconds": 0,
+        "expected_microseconds": 86_400_000_000,
+        "allows_window_direction": True,
+    }
+    # Quiet brand was already tracked before the window and collection ran all 24h.
+    assert result["cov-quiet"]["state"] == "sufficient"
+    assert result["cov-quiet"]["covered_intervals"] == ((start, AS_OF),)
+    # Newly appearing brand is only covered from its earliest classified bucket onward.
+    assert result["cov-late"]["state"] == "partial"
+    assert result["cov-late"]["covered_intervals"] == ((middle, AS_OF),)
+    assert result["cov-late"]["missing_microseconds"] * 2 == result["cov-late"]["expected_microseconds"]
+    assert not result["cov-late"]["allows_window_direction"]
+    # Brand with zero classified posts anywhere stays mostly_missing.
+    assert result["cov-unseen"]["state"] == "insufficient"
+    assert result["cov-unseen"]["reason"] == "mostly_missing"
+    assert result["cov-unseen"]["covered_intervals"] == ()
 
-    alpha = result["alpha"]
-    assert alpha["state"] == "partial"
-    assert alpha["covered_intervals"] == ((start, middle),)
-    assert alpha["missing_microseconds"] * 2 == alpha["expected_microseconds"]
-    assert not alpha["allows_window_direction"]
-    beta = result["beta"]
-    assert beta["state"] == "insufficient"
-    assert beta["reason"] == "mostly_missing"
-    assert beta["missing_microseconds"] * 2 > beta["expected_microseconds"]
+    # Remove 3 hours of posts site-wide (a real harvest outage) -> partial for tracked brands.
+    gap_start = start + timedelta(hours=6)
+    gap_end = gap_start + timedelta(hours=3)
+    Post.objects.filter(created_at__gte=gap_start, created_at__lt=gap_end).delete()
+    outage = coverage.brand_window_coverage(
+        ["cov-alpha", "cov-quiet"],
+        facts_as_of=AS_OF,
+        observed_at=OBSERVED,
+        window_days=1,
+    )
+    assert outage["cov-alpha"]["state"] == "partial"
+    assert outage["cov-alpha"]["reason"] == "partial_coverage"
+    assert outage["cov-alpha"]["covered_intervals"] == ((start, gap_start), (gap_end, AS_OF))
+    assert outage["cov-alpha"]["missing_microseconds"] == 10_800_000_000
+    assert not outage["cov-alpha"]["allows_window_direction"]
+    assert outage["cov-quiet"]["covered_intervals"] == ((start, gap_start), (gap_end, AS_OF))
 
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db
-def test_monthly_coverage_unions_receipts_and_subtracts_overlapping_brand_debt(monkeypatch, routes):
-    start = AS_OF - timedelta(days=30)
-    middle = start + timedelta(days=15)
-    gap_start, gap_end = middle + timedelta(hours=1), middle + timedelta(hours=3)
-    _receipt(
-        monkeypatch, ALPHA | BETA, start=start - timedelta(hours=3),
-        end=middle + timedelta(hours=1), at=middle + timedelta(hours=1),
-    )
-    _receipt(monkeypatch, ALPHA | BETA, start=middle, end=AS_OF, at=AS_OF)
-    _backlog(monkeypatch, "alpha", start=gap_start, end=gap_end, call_id="brand-account", kind="account")
-    _backlog(
-        monkeypatch, "alpha", start=gap_start + timedelta(minutes=30), end=gap_end,
-        call_id="other-account", kind="account",
-    )
-    _backlog(
-        monkeypatch, "*", start=middle, end=gap_start,
-        call_id="A", kind="account", at=OBSERVED + timedelta(seconds=1),
-    )
+def test_half_window_stop_uses_unrounded_missing_share():
+    start = AS_OF - timedelta(days=1)
+    alpha = Brand.objects.create(nickname="half-alpha")
+    beta = Brand.objects.create(nickname="half-beta")
+    author = Account.objects.create(author_id="half-author")
+
+    # Site collected all 96 bins; alpha started at exactly 12h (50% missing),
+    # beta started 15m later (51.04% missing -> >50% stop).
+    all_bins = [start + timedelta(minutes=15 * i + 1) for i in range(96)]
+    site = Brand.objects.create(nickname="half-site")
+    _seed_bucket_posts(site, author, all_bins, fetched_at=AS_OF, prefix="s")
+    _seed_bucket_posts(alpha, author, [start + timedelta(hours=12, minutes=1)], fetched_at=AS_OF, prefix="ha")
+    _seed_bucket_posts(beta, author, [start + timedelta(hours=12, minutes=16)], fetched_at=AS_OF, prefix="hb")
 
     result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=30,
+        ["half-site", "half-alpha", "half-beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
     )
-
-    assert result["alpha"]["covered_intervals"] == ((start, gap_start), (gap_end, AS_OF))
-    assert result["alpha"]["missing_microseconds"] == 7_200_000_000
-    assert result["alpha"]["allows_window_direction"]
-    assert result["beta"]["covered_intervals"] == ((start, AS_OF),)
-    assert result["beta"]["state"] == "sufficient"
+    assert result["half-alpha"]["state"] == "partial"
+    assert result["half-alpha"]["missing_microseconds"] * 2 == result["half-alpha"]["expected_microseconds"]
+    assert result["half-beta"]["state"] == "insufficient"
+    assert result["half-beta"]["reason"] == "mostly_missing"
+    assert result["half-beta"]["missing_microseconds"] * 2 > result["half-beta"]["expected_microseconds"]
 
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db
-def test_reconciled_exact_replay_widens_coverage_at_same_cutoff(monkeypatch, routes):
+def test_observed_at_cutoff_excludes_future_fetches_until_reconciled():
     start = AS_OF - timedelta(days=1)
     gap_start = start + timedelta(hours=7)
     gap_end = gap_start + timedelta(hours=1)
-    _receipt(monkeypatch, ALPHA, start=start, end=gap_start, at=gap_start)
-    _receipt(monkeypatch, ALPHA, start=gap_end, end=AS_OF, at=AS_OF)
-    debt = _backlog(monkeypatch, "alpha", start=gap_start, end=gap_end, call_id="B1", kind="brand_wide")
+    alpha = Brand.objects.create(nickname="obs-alpha")
+    author = Account.objects.create(author_id="obs-author")
+
+    before_and_after = [
+        start + timedelta(minutes=15 * i + 1)
+        for i in range(96)
+        if not (gap_start <= start + timedelta(minutes=15 * i) < gap_end)
+    ]
+    in_gap = [gap_start + timedelta(minutes=15 * i + 1) for i in range(4)]
+    _seed_bucket_posts(alpha, author, [start - timedelta(hours=1), *before_and_after], fetched_at=AS_OF, prefix="oa")
     settled = OBSERVED + timedelta(minutes=1)
-    _receipt(
-        monkeypatch, {("B1", "alpha query")}, start=gap_start, end=gap_end,
-        at=settled, replay_window_id=debt.pk,
-    )
-    _receipt(
-        monkeypatch, {("A", "shared")}, start=gap_start, end=gap_end,
-        at=settled, replay_window_id=debt.pk + 1,
-    )
+    _seed_bucket_posts(alpha, author, in_gap, fetched_at=settled, prefix="og")
 
-    def result(observed_at):
-        return coverage.brand_window_coverage(
-            ["alpha"], facts_as_of=AS_OF, observed_at=observed_at, window_days=1,
-        )["alpha"]
+    at_observed = coverage.brand_window_coverage(
+        ["obs-alpha"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1
+    )["obs-alpha"]
+    at_settled = coverage.brand_window_coverage(
+        ["obs-alpha"], facts_as_of=AS_OF, observed_at=settled, window_days=1
+    )["obs-alpha"]
 
-    assert result(settled)["state"] == "partial"
-    debt.delete()
-    assert result(OBSERVED)["state"] == "partial"
-    assert result(settled)["state"] == "sufficient"
+    assert at_observed["state"] == "partial"
+    assert at_observed["covered_intervals"] == ((start, gap_start), (gap_end, AS_OF))
+    assert at_settled["state"] == "sufficient"
+    assert at_settled["covered_intervals"] == ((start, AS_OF),)
 
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db
-def test_monthly_direction_allowance_is_inclusive(monkeypatch, routes):
-    start = AS_OF - timedelta(days=30)
-    allowed_end = AS_OF - timedelta(hours=36)
-    _receipt(monkeypatch, {("A", "shared")}, start=start, end=AS_OF, at=AS_OF)
-    _receipt(monkeypatch, {("B1", "alpha query")}, start=start, end=allowed_end, at=AS_OF)
-    _receipt(
-        monkeypatch, {("C1", "beta query")}, start=start, end=allowed_end - timedelta(seconds=1),
-        at=AS_OF,
-    )
+def test_latest_trend_facts_cutoff_ignores_sentinel_and_future_fetches():
+    assert coverage.latest_trend_facts_cutoff(OBSERVED) is None
 
-    result = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=30,
-    )
+    alpha = Brand.objects.create(nickname="cut-alpha")
+    sentinel = Brand.objects.create(nickname="cut-sentinel", is_sentinel=True)
+    author = Account.objects.create(author_id="cut-author")
 
-    assert {item["state"] for item in result.values()} == {"partial"}
-    assert result["alpha"]["allows_window_direction"]
-    assert not result["beta"]["allows_window_direction"]
+    # Sentinel post alone must not establish a cutoff.
+    _seed_bucket_posts(sentinel, author, [AS_OF + timedelta(minutes=2)], fetched_at=OBSERVED, prefix="cs")
+    assert coverage.latest_trend_facts_cutoff(OBSERVED) is None
+
+    # Non-sentinel post at AS_OF + 4m establishes 12:00 UTC; later 12:17 post fetched after OBSERVED waits.
+    _seed_bucket_posts(alpha, author, [AS_OF + timedelta(minutes=4)], fetched_at=OBSERVED, prefix="ca1")
+    later_obs = OBSERVED + timedelta(minutes=10)
+    _seed_bucket_posts(alpha, author, [AS_OF + timedelta(minutes=17)], fetched_at=later_obs, prefix="ca2")
+
+    assert coverage.latest_trend_facts_cutoff(OBSERVED) == AS_OF
+    assert coverage.latest_trend_facts_cutoff(later_obs) == AS_OF + timedelta(minutes=15)
 
 
 @pytest.mark.requires_postgres
 @pytest.mark.django_db
-def test_interrupted_run_counts_completed_scopes_only_once_settled(monkeypatch, routes):
-    from core.models import CollectionRun
+def test_monthly_direction_allowance_is_inclusive_and_annual_sporadic_posts_stay_missing():
+    # Monthly 30d allowance is 36 hours (144 x 15m bins).
+    start_30 = AS_OF - timedelta(days=30)
+    alpha = Brand.objects.create(nickname="mo-alpha")
+    beta = Brand.objects.create(nickname="mo-beta")
+    site = Brand.objects.create(nickname="mo-site")
+    author = Account.objects.create(author_id="mo-author")
 
-    start = AS_OF - timedelta(days=1)
-    middle = AS_OF - timedelta(hours=12)
-    _receipt(monkeypatch, ALPHA | BETA, start=start, end=middle, at=middle)
+    # Seed one post per 15m bucket for the last 30 days on site (2,880 bins).
+    bins_30 = [start_30 + timedelta(minutes=15 * i + 1) for i in range(30 * 96)]
+    _seed_bucket_posts(site, author, bins_30, fetched_at=AS_OF, prefix="m30")
+    # Alpha starts exactly 36h into the 30d window -> within inclusive 5% allowance.
+    _seed_bucket_posts(alpha, author, [start_30 + timedelta(hours=36, minutes=1)], fetched_at=AS_OF, prefix="ma")
+    # Beta starts 36h 15m into the 30d window -> exceeds 5% allowance.
+    _seed_bucket_posts(beta, author, [start_30 + timedelta(hours=36, minutes=16)], fetched_at=AS_OF, prefix="mb")
 
-    # Simulate a cycle that completed A and B1, left C1 incomplete, and then expired
-    # its lease (status='interrupted', completed_at=None, attempt.finished_at=None).
-    calls = [SimpleNamespace(call_id=key, query_string=query) for key, query in sorted(ALPHA | BETA)]
-    with monkeypatch.context() as patch:
-        patch.setattr("django.utils.timezone.now", lambda: AS_OF - timedelta(minutes=1))
-        lineage = ScheduledCycleLineage.start(
-            calls,
-            limits={"requests": 10, "bytes": 10000, "seconds": 300, "items": 100},
-            invocation_id=str(uuid4()),
-        )
-        for call in calls:
-            scope = lineage.begin_call(
-                call, since_epoch=int(middle.timestamp()), until_epoch=int(AS_OF.timestamp()),
-            )
-            complete = call.call_id != "C1"
-            lineage.finish_call(
-                scope, post_ids=[], raw_count=0,
-                outcome="ok" if complete else "truncated", complete=complete,
-            )
-        run = CollectionRun.objects.get(pk=lineage.claim.run_id)
-
-        # While still running, completed scopes must not be counted yet.
-        running_res = coverage.brand_window_coverage(
-            ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1,
-        )
-        assert running_res["alpha"]["covered_intervals"] == ((start, middle),)
-
-        # Mark interrupted via expired lease (no run.completed_at, no attempt.finished_at)
-        # settling AFTER OBSERVED -> must remain excluded at OBSERVED, included once settled.
-        settled_at = OBSERVED + timedelta(minutes=1)
-        CollectionRun.objects.filter(pk=run.pk).update(
-            status="interrupted",
-            completed_at=None,
-            execution_state="interrupted",
-            error_code="expired_lease",
-            lease_expires_at=settled_at,
-            updated_at=settled_at,
-        )
-        run.attempts.filter(outcome="running").update(
-            outcome="interrupted", stop_reason="expired_lease", finished_at=None,
-        )
-
-    before_settled = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=1,
+    monthly = coverage.brand_window_coverage(
+        ["mo-site", "mo-alpha", "mo-beta"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=30
     )
-    assert before_settled["alpha"]["covered_intervals"] == ((start, middle),)
+    assert monthly["mo-alpha"]["state"] == "partial"
+    assert monthly["mo-alpha"]["allows_window_direction"]
+    assert monthly["mo-beta"]["state"] == "partial"
+    assert not monthly["mo-beta"]["allows_window_direction"]
 
-    after_settled = coverage.brand_window_coverage(
-        ["alpha", "beta"], facts_as_of=AS_OF, observed_at=settled_at, window_days=1,
-    )
-    assert after_settled["alpha"]["state"] == "sufficient"
-    assert after_settled["alpha"]["covered_intervals"] == ((start, AS_OF),)
-    # C1 was incomplete in the interrupted run, so beta must stay partial at (start, middle).
-    assert after_settled["beta"]["state"] == "partial"
-    assert after_settled["beta"]["covered_intervals"] == ((start, middle),)
-    assert coverage.latest_trend_facts_cutoff(settled_at) == AS_OF
+    # On 365d, 30 days of dense posts + 200 sporadic single posts across earlier days
+    # still leaves >50% of 15-minute bins missing (never inflated to full calendar days).
+    sporadic = [AS_OF - timedelta(days=35 + d) for d in range(200)]
+    _seed_bucket_posts(site, author, sporadic, fetched_at=AS_OF, prefix="sp")
+    _seed_bucket_posts(alpha, author, [AS_OF - timedelta(days=364)], fetched_at=AS_OF, prefix="aa")
+    annual = coverage.brand_window_coverage(
+        ["mo-site", "mo-alpha"], facts_as_of=AS_OF, observed_at=OBSERVED, window_days=365
+    )["mo-alpha"]
+    assert annual["state"] == "insufficient"
+    assert annual["reason"] == "mostly_missing"
+    assert not annual["allows_window_direction"]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_home_brand_time_counts_coverage_matches_raw_posts_and_respects_observed_at():
+    from monitor.home_count_summary import refresh_home_counts
+
+    as_of = datetime(2026, 12, 8, 6, 0, tzinfo=UTC)
+    observed = as_of + timedelta(minutes=10)
+    start = as_of - timedelta(days=1)
+    gap_start = start + timedelta(hours=4)
+    gap_end = gap_start + timedelta(hours=2)
+
+    alpha = Brand.objects.create(nickname="mv-cov-alpha")
+    author = Account.objects.create(author_id="mv-cov-author")
+    timestamps = [
+        start + timedelta(minutes=15 * i + 2)
+        for i in range(96)
+        if not (gap_start <= start + timedelta(minutes=15 * i) < gap_end)
+    ]
+    _seed_bucket_posts(alpha, author, [start - timedelta(hours=2), *timestamps], fetched_at=as_of, prefix="mvc")
+    # Also add a post inside the gap fetched AFTER observed_at -> must stay excluded even after MV refresh.
+    late_in_gap = [gap_start + timedelta(minutes=15 * i + 2) for i in range(8)]
+    _seed_bucket_posts(alpha, author, late_in_gap, fetched_at=observed + timedelta(minutes=5), prefix="mvg")
+
+    raw_result = coverage.brand_window_coverage(
+        ["mv-cov-alpha"], facts_as_of=as_of, observed_at=observed, window_days=1
+    )["mv-cov-alpha"]
+    refresh_home_counts()
+    mv_result = coverage.brand_window_coverage(
+        ["mv-cov-alpha"], facts_as_of=as_of, observed_at=observed, window_days=1
+    )["mv-cov-alpha"]
+
+    assert mv_result == raw_result
+    assert mv_result["state"] == "partial"
+    assert mv_result["covered_intervals"] == ((start, gap_start), (gap_end, as_of))
+
+    after_reconciled = coverage.brand_window_coverage(
+        ["mv-cov-alpha"],
+        facts_as_of=as_of,
+        observed_at=observed + timedelta(minutes=5),
+        window_days=1,
+    )["mv-cov-alpha"]
+    assert after_reconciled["state"] == "sufficient"
+    assert after_reconciled["covered_intervals"] == ((start, as_of),)

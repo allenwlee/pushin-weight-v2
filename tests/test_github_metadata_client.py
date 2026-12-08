@@ -1,5 +1,7 @@
 """GitHub requests stay public, bounded and on the admitted endpoint."""
 
+import base64
+
 import httpx
 import pytest
 
@@ -83,6 +85,19 @@ def test_file_reads_require_pinned_revision_and_allowlisted_small_metadata():
         reader.file("publisher/model", "README.md", "main")
     with pytest.raises(ValueError, match="metadata"):
         reader.file("publisher/model", "weights.safetensors", "a" * 40)
+
+
+@pytest.mark.parametrize("filename,size", [
+    ("README.md", 256 * 1024 + 1),
+    ("config.json", 128 * 1024 + 1),
+])
+def test_metadata_file_byte_limits_reject_oversized_documents(filename, size):
+    body = base64.b64encode(b"x" * size).decode()
+    reader = client(lambda _: httpx.Response(200, json={
+        "type": "file", "encoding": "base64", "size": size, "content": body,
+    }))
+    with pytest.raises(ValueError, match="small metadata response"):
+        reader.file("publisher/model", filename, "a" * 40)
 
 
 @pytest.mark.parametrize("kind", ["commits", "releases", "tags"])

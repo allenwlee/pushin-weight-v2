@@ -1255,6 +1255,7 @@ def _feed_axes_complete_post_ids(post_ids: list[str], *, brand_pairs=None, state
         COMPRESSED_CLASSIFIER_PREVIOUS_REVISIONS,
         COMPRESSED_CLASSIFIER_REVISIONS,
         COMPRESSED_CLASSIFIER_IDENTITY_REVISIONS,
+        COMPRESSED_CLASSIFIER_PROMOTION_REVISIONS,
     )
 
     expected: dict[str, set[str]] = defaultdict(set)
@@ -1283,7 +1284,7 @@ def _feed_axes_complete_post_ids(post_ids: list[str], *, brand_pairs=None, state
         earlier_feed_only = (
             row["selected_final_judgment__prompt_version"] in {
                 COMPRESSED_CLASSIFIER_PREVIOUS_REVISIONS[2], COMPRESSED_CLASSIFIER_IDENTITY_REVISIONS[2],
-                COMPRESSED_CLASSIFIER_REVISIONS[2],
+                COMPRESSED_CLASSIFIER_PROMOTION_REVISIONS[2], COMPRESSED_CLASSIFIER_REVISIONS[2],
             }
             and row["selected_final_judgment__validation_state"] == "validated"
             and "release_output" not in changes

@@ -5,6 +5,7 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
+from core.event_dossiers import binding_review
 from core import models
 
 
@@ -40,7 +41,7 @@ def release_rows(dossier_ids):
         "event_kind_reference",
         "current_review__product_release__release_issuer_company",
     ):
-        review = event.current_review
+        review = binding_review(event)
         detail = getattr(review, "product_release", None) if review else None
         latest = event.intake_decisions.order_by("-recorded_at", "-pk").first()
         claim_query = models.EventDossierClaim.objects.filter(

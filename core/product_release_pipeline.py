@@ -13,6 +13,9 @@ from django.db import connection, transaction
 
 from core import models
 from core.event_dossiers import (
+    binding_review,
+    binding_review_id,
+    binding_reviews,
     ClaimDecision,
     ProductReleaseInput,
     _digest,
@@ -32,6 +35,20 @@ METHOD = "product-release-persistence-v1"
 
 class ReleaseIdentityBusy(ValueError):
     """Another detector is reconciling the same native release."""
+
+
+def retain_github_lead(source, repository, url, *, enqueue):
+    """Keep a cited repository for lookup without assigning ownership."""
+    from core.product_release_acquisition import queue_after_commit
+
+    lead = add_claim(
+        source.pk, claim_kind="release_context",
+        scope_key="github_repo_lead:" + _digest(repository.casefold()),
+        assertion_text=f"Source references GitHub repository {repository}; its role is unresolved",
+        source_excerpt=url, source_locator=url, extraction_version=METHOD,
+    )
+    if enqueue:
+        queue_after_commit(lead.pk, provider="github")
 
 
 def canonical_dossier(dossier_id):
@@ -174,22 +191,101 @@ def _named_announcement_dossier(source, candidate):
     target = models.EventDossier.objects.get(pk=target_id)
     matching_claims = [claim_id for pk, scope, claim_id in claims
                        if canonical[pk] == target_id and scope.rsplit("/", 1)[-1].casefold() == normalized]
-    if not matching_claims and target.current_review_id:
+    target_review = binding_review(target)
+    if not matching_claims and target_review:
         # A reviewed Product's exact repository name can retain punctuation
         # lost by an older release-identity slug. It is still only an identity
         # match; the review must have accepted this source's announcement.
         repo = models.ProductReleaseDetail.objects.filter(
-            review_id=target.current_review_id
+            review_id=target_review.pk
         ).values_list("product__repo_id", flat=True).first()
         if repo and repo.rsplit("/", 1)[-1].casefold() == normalized:
             matching_claims = [claim_id for pk, _, claim_id in claims if canonical[pk] == target_id]
     if not matching_claims:
         return None
-    if target.current_review_id and not models.EventDossierReviewClaim.objects.filter(
-        review_id=target.current_review_id, claim_id__in=matching_claims, disposition="accepted"
+    if target_review and not models.EventDossierReviewClaim.objects.filter(
+        review_id=target_review.pk, claim_id__in=matching_claims, disposition="accepted"
     ).exists():
         return None
-    return target_id, target.current_review_id
+    return target_id, target_review.pk if target_review else None
+
+
+@transaction.atomic
+def recover_prior_publisher_announcement(*, dossier, product, finding, post, original_post_id=None):
+    """Find a dated publisher announcement in saved posts, including unclassified ones."""
+    from django.db.models import Exists, Func, OuterRef, Q, TextField, Value
+    from django.db.models.functions import Length, Trim
+
+    from core.product_identity_locks import hf_offering_key
+    from core.product_release_intake import _FUTURE, _NEGATED
+    from core.release_publisher_recovery import PUBLISHER_IS_HERE
+
+    name = (finding.get("observed_name") or "").strip()
+    if not (post and post.created_at and product.brand_id and len(name) >= 3
+            and (name.casefold() == (product.display_name or "").casefold()
+                 or product.repo_id and hf_offering_key(name) == hf_offering_key(product.repo_id.rsplit("/", 1)[-1]))):
+        return
+    # A bare family name cannot pick a version or a variant.
+    if any(value and value.casefold() not in name.casefold()
+           for value in (finding.get("version"), finding.get("variant"))):
+        return
+    dossier = models.EventDossier.objects.select_for_update().get(pk=dossier.pk)
+    if binding_review(dossier) or dossier.merged_into_id:
+        return
+    official = models.BrandAccount.objects.filter(brand_id=product.brand_id, role_id="official").values("account_id")
+    candidates = (models.Post.objects.filter(author_id__in=official, created_at__lte=post.created_at,
+                                              text__icontains=name, quoted_status_id__isnull=True)
+                  .exclude(Q(is_retweet=True) | Q(is_quote=True)).order_by("created_at", "pk"))
+    if original_post_id:
+        candidates = candidates.filter(pk=original_post_id)
+    if finding["novelty"] not in {"new_release", "historical_release"}:
+        candidates = candidates.exclude(pk=post.pk)
+    # Bind the product directly to the announcement verb. Text elsewhere in
+    # the post (e.g. a training base, a ranking, or a sibling model) is not a
+    # launch assertion. Punctuation separates the name from the description.
+    exact_name = re.escape(name)
+    before_name = (
+        r"(?:(?:introducing|meet|announcing|"
+        r"(?:we|i)\s+(?:are\s+|am\s+|have\s+|today\s+|just\s+)?(?:announce|introduce|release|released|launch|launched|releasing))"
+        r"\s+(?:our\s+)?|(?:我们|我們)?正式(?:发布|發布)了?\s*)"
+    )
+    boundary = r"(?=$|[,:!—，：。！]|\.(?:\s|$)|\s+(?:today|on \d{4}-\d{2}-\d{2})(?:\s|[.!]|$))"
+    statement = (r"^[^\w\s]*\s*(?:" + before_name + exact_name + boundary
+                 + "|" + exact_name + PUBLISHER_IS_HERE
+                 + "|" + exact_name + r"\s*を(?:正式に)?(?:リリース|公開)しました(?=$|[。！]))")
+    # Restrict the indexed name/author search to actual announcement subjects
+    # before applying the row budget. PostgreSQL spells a word boundary `\y`.
+    excluded = (rf"{_FUTURE.pattern}|{_NEGATED.pattern}|[?？]|"
+                r"\b(?:now (?:available|live) on|integration with|price (?:cut|drop))\b")
+    source_links = models.EventDossierSource.objects.filter(
+        post_id=OuterRef("pk"), event_dossier__merged_into__isnull=True,
+    )
+    # A multi-offering post can support the launch of one Product and an
+    # earlier-release reference for another. Retain the existing source link.
+    assigned_elsewhere = source_links.exclude(event_dossier=dossier)
+    assigned_here = source_links.filter(event_dossier=dossier)
+    candidates = (candidates.alias(first_line=Func(Trim("text"), Value("\n"), Value(1),
+                                                    function="SPLIT_PART", output_field=TextField()))
+                  .alias(line_length=Length("first_line"))
+                  .filter(first_line__iregex=statement, line_length__lte=512)
+                  .exclude(first_line__iregex=excluded.replace(r"\b", r"\y"))
+                  .filter(Exists(assigned_here) | ~Exists(assigned_elsewhere)))
+    for prior in candidates.only("tweet_id", "created_at", "text", "tweet_url")[:16]:
+        line = prior.text.strip().splitlines()[0]
+        observed = extract_milestones(line, published_at=prior.created_at)
+        if any(m.kind == "rumor" for m in observed):
+            continue
+        linked = attach_source(dossier.pk, post_id=prior.pk)
+        dated = next((m for m in observed if m.kind == "source_stated_release" and m.effective_date), None)
+        add_claim(linked.pk, claim_kind="source_stated_release" if dated else "announcement",
+                  scope_key=f"pulse-history-v1:{product.product_key}", assertion_text=line,
+                  source_excerpt=line, source_locator=prior.tweet_url or None,
+                  reported_product_id=product.pk, reported_brand_id=product.brand_id,
+                  extraction_version="pulse-historical-announcement-v1",
+                  effective_precision="day" if dated else "datetime",
+                  effective_date=dated.effective_date if dated else None,
+                  effective_at=None if dated else prior.created_at)
+        return True
 
 
 def _observed_publisher(source, linked, candidate):
@@ -448,17 +544,10 @@ def persist_source(source: StoredSource):
                 if reference.provider == "github" and reference.repository_type == "repository":
                     github_repos.setdefault(reference.native_identifier.casefold(), reference)
             for reference in sorted(github_repos.values(), key=lambda item: item.native_identifier.casefold())[:3]:
-                lead = add_claim(
-                    linked.pk,
-                    claim_kind="release_context",
-                    scope_key="github_repo_lead:" + _digest(reference.native_identifier.casefold()),
-                    assertion_text=f"Source references GitHub repository {reference.native_identifier}; its role is unresolved",
-                    source_excerpt=reference.url,
-                    source_locator=reference.url,
-                    extraction_version=METHOD,
+                retain_github_lead(
+                    linked, reference.native_identifier, reference.url,
+                    enqueue=not latest or latest.outcome not in {"non_release", "scam"},
                 )
-                if not latest or latest.outcome not in {"non_release", "scam"}:
-                    queue_after_commit(lead.pk, provider="github")
             repos = {}
             for reference in candidate.references:
                 if reference.provider != "huggingface" or reference.repository_type != "model":
@@ -566,6 +655,8 @@ def _copy_claim(claim, source_id):
         reported_brand_id=claim.reported_brand_id,
         reported_candidate_id=claim.reported_brand_discovery_candidate_id,
         reported_product_id=claim.reported_product_id,
+        reported_relationship_type_id=claim.reported_relationship_type_id,
+        related_offering_name=claim.related_offering_name,
         source_archive_id=claim.source_archive_id,
         release_maturity_id=claim.release_maturity_reference_id,
     )
@@ -573,7 +664,7 @@ def _copy_claim(claim, source_id):
 
 @transaction.atomic
 def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post=None,
-                   guard_target_review_id=None):
+                   guard_target_review_id=None, guard_consolidated_update_posts=None):
     # A shared advisory lock serializes merge-graph changes before row locks;
     # immutable evidence is copied by semantic identity, never moved or deleted.
     with connection.cursor() as cursor:
@@ -593,12 +684,21 @@ def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post
         if canonical_dossier(source.pk).pk == target.pk:
             return target
         raise ValueError("A dossier merge cannot be reassigned")
-    if guard_unreviewed_post is not None:
+    if guard_unreviewed_post is not None or guard_consolidated_update_posts is not None:
         latest = source.intake_decisions.order_by("-recorded_at", "-pk").first()
-        if (target.current_review_id != guard_target_review_id
-                or source.current_review_id or source.reviews.exists()
-                or latest and latest.outcome in {"non_release", "scam"}
-                or source.sources.filter(post__isnull=False).exclude(post_id=guard_unreviewed_post).exists()):
+        # The guard names the target's binding review; a machine provisional review is "none".
+        if (binding_review_id(target) != guard_target_review_id
+                or binding_review(source) or binding_reviews(source).exists()
+                or latest and latest.outcome in {"non_release", "scam"}):
+            raise ValueError("source dossier is not safe for automatic reconciliation")
+        post_sources = source.sources.filter(post_id__isnull=False)
+        if guard_consolidated_update_posts is not None:
+            post_ids = frozenset(post_sources.values_list("post_id", flat=True))
+            safe = (len(post_ids) > 1 and post_ids == guard_consolidated_update_posts
+                    and (latest is None or latest.outcome != "superseded"))
+        else:
+            safe = not post_sources.exclude(post_id=guard_unreviewed_post).exists()
+        if not safe:
             raise ValueError("source dossier is not safe for automatic reconciliation")
     if source.event_kind_reference_id != target.event_kind_reference_id:
         raise ValueError("A dossier merge must preserve event kind")
@@ -638,8 +738,14 @@ def review_release(
     evidence_cutoff_at,
     state="provisional",
     significance_score=None,
+    method_version=METHOD,
 ):
-    """Complete an assessed release; strong claims need explicit ownership proof."""
+    """Complete an assessed release; strong claims need explicit ownership proof.
+
+    `method_version` names the writer. The study import keeps the default; ordinary
+    intake passes a value in `core.event_dossiers.MACHINE_REVIEW_METHOD_VERSIONS` so
+    its provisional reviews do not bind.
+    """
     event = canonical_dossier(dossier_id)
     event = models.EventDossier.objects.select_for_update().get(pk=event.pk)
     claims = list(
@@ -734,7 +840,7 @@ def review_release(
         review_state=state,
         evidence_cutoff_at=evidence_cutoff_at,
         reviewed_at=evidence_cutoff_at,
-        method_version=METHOD,
+        method_version=method_version,
         actor=actor,
         reason=reason,
         claims=[

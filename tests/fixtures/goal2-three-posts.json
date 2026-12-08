@@ -1,0 +1,559 @@
+{
+  "posts": {
+    "2127468215970271595": {
+      "post": {
+        "id": "2127468215970271595",
+        "author_handle": "ErrolLaiX",
+        "tweet_url": "https://x.com/ErrolLaiX/status/2127468215970271595",
+        "text": "想折腾 MiniMind 的话，先别急着一上来就从 0 开训。官方已经把训练好的 minimind-3（64M）权重放出来了，直接在本机跑起来，先看看这个体量的小模型实际能聊成什么样，心里更有底。\n\n按官方仓库的步骤，先把代码拉下来装好依赖：\n\ngit clone --depth 1 https://t.co/ZyiLqRDp1Y\ncd minimind && pip install -r requirements.txt -i https://t.co/JfzEQ40PAI\n\n接着在项目根目录把权重下下来，官方给了两种方式，挑一个顺手的就行：\n\nmodelscope download --model gongjy/minimind-3 --local_dir ./minimind-3\n\n或者：\n\ngit clone https://t.co/7wq51yJPY3\n\n下完就能直接跑推理：\n\npython eval_llm.py --load_from ./minimind-3\n\n跑起来之后会先让你选自动测试还是手动输入，按 0 或 1 就行。机器上如果没有 CUDA，官方脚本会默认切到 CPU 跑，就是速度会慢一点。\n\n如果习惯在网页里对话，官方写了可能需要 python>=3.10，并且装一下 pip install streamlit。这里有个容易漏掉的地方：必须先把模型文件夹复制到 ./scripts/ 目录下，不复制直接启动会报错：\n\ncp -r minimind-3 ./scripts/minimind-3\ncd scripts && streamlit run web_demo.py\n\n不想折腾上面这些环境的话，也可以直接用官方给的第三方方式，一条命令启动：\n\nollama run jingyaogong/minimind-3\n\n另外，关于这个项目有两件事最好提前分清楚，省得预期跑偏：\n\n一个是大家常提的「2 小时、3 块钱」。按官方 README 的口径，2 小时指的是单卡 NVIDIA 3090 上 SFT 阶段跑完 1 个 epoch 的实测耗时，3 块钱是对应时段的 GPU 租用成本；如果用轻量数据从 0 训出 minimind-3 Zero，在单卡 3090 上的经验估算大概是 2.31 小时、约 3.0 元。CPU 或者苹果的 MPS 虽然也能训，但速度和兼容性会差很多。\n\n另一个是效果预期。作者自己也说得很实在：Zero 对话已经有基础对话能力，但事实知识和泛化仍比较有限，更适合当作这条训练路线走得通的参考，别拿它当正式大模型用。\n\n先存着，回头想在本机看看 64M 模型跑起来是什么感觉，照着这几步就能直接试。可以把上面这几步复制给 Codex 或 DeepSeek Harness，让它帮你装好再跑一遍。\n\nhttps://t.co/ZyiLqRDp1Y",
+        "quoted_text": "",
+        "created_at": "2026-11-30T18:22:03+00:00",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/ZyiLqRDp1Y",
+              "indices": [
+                143,
+                166
+              ],
+              "display_url": "github.com/jingyaogong/mi…",
+              "expanded_url": "https://github.com/jingyaogong/minimind"
+            },
+            {
+              "url": "https://t.co/JfzEQ40PAI",
+              "indices": [
+                217,
+                240
+              ],
+              "display_url": "mirrors.aliyun.com/pypi/simple",
+              "expanded_url": "https://mirrors.aliyun.com/pypi/simple"
+            },
+            {
+              "url": "https://t.co/7wq51yJPY3",
+              "indices": [
+                364,
+                387
+              ],
+              "display_url": "huggingface.co/jingyaogong/mi…",
+              "expanded_url": "https://huggingface.co/jingyaogong/minimind-3"
+            },
+            {
+              "url": "https://t.co/ZyiLqRDp1Y",
+              "indices": [
+                1188,
+                1211
+              ],
+              "display_url": "github.com/jingyaogong/mi…",
+              "expanded_url": "https://github.com/jingyaogong/minimind"
+            }
+          ],
+          "symbols": [],
+          "hashtags": [],
+          "user_mentions": []
+        }
+      },
+      "findings": [
+        {
+          "observed_name": "minimind-3 Zero",
+          "version": "3",
+          "variant": "Zero",
+          "novelty": "historical_release",
+          "category": "model-llm",
+          "issuer_evidence": null,
+          "assertions": [
+            {
+              "access_channel": null,
+              "assertion_text": "minimind-3 Zero was trained from scratch using lightweight data, with an estimated training time of 2.31 hours on a single NVIDIA 3090 GPU and a cost of about 3.0 yuan.",
+              "claim_kind": "release_report",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "如果用轻量数据从 0 训出 minimind-3 Zero，在单卡 3090 上的经验估算大概是 2.31 小时、约 3.0 元",
+              "source_locator": "https://x.com/ErrolLaiX/status/2127468215970271595"
+            }
+          ],
+          "candidate_repo_id": null
+        },
+        {
+          "observed_name": "minimind-3",
+          "version": "3",
+          "variant": "64M",
+          "novelty": "availability_update",
+          "category": "model-llm",
+          "issuer_evidence": null,
+          "assertions": [
+            {
+              "access_channel": "weights",
+              "assertion_text": "Official pretrained minimind-3 (64M) weights are released and available for local inference via downloading from ModelScope or git clone.",
+              "claim_kind": "availability",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "官方已经把训练好的 minimind-3（64M）权重放出来了，直接在本机跑起来",
+              "source_locator": "https://x.com/ErrolLaiX/status/2127468215970271595"
+            }
+          ],
+          "candidate_repo_id": null
+        }
+      ],
+      "archived_intake": {
+        "call_id": "C2",
+        "post_fields": {
+          "lang": "zh",
+          "author_name": "Errol LE",
+          "author_description": "",
+          "author_id": "2106658381771812864",
+          "is_quote": false,
+          "is_retweet": false,
+          "is_reply": false,
+          "author_profile_bio": {
+            "entities": {
+              "description": {}
+            },
+            "description": ""
+          },
+          "extended_entities": {}
+        }
+      }
+    },
+    "2127428761167470771": {
+      "post": {
+        "id": "2127428761167470771",
+        "author_handle": "AYi_AInotes",
+        "tweet_url": "https://x.com/AYi_AInotes/status/2127428761167470771",
+        "text": "兄弟们这个开源有点牛逼！！处理上万份 PDF 根本不用烧显卡，\nLlamaIndex 刚开源了一款仅 810 万参数的轻量模型 OCRia-nano-1，离线就能把复杂 PDF 拆得明明白白，连显卡都省了，\n\n参数的文档解析模型 OCRia-nano-1，普通电脑纯 CPU 就能直接跑飞。\n\n以前手里攒了一大堆扫描件、合同和财务报表，想把里面的文字和表格干净地扒出来，只能二选一，要么花大价钱调云端大模型，既肉疼又担心敏感文件出内网，要么用老式本地工具硬扛，慢不说，遇到跨页表格直接给你拆成一锅粥。\n\n这次开源的 OCRia-nano-1 把体积压到了极致，别看只有 810 万参数，却能同时干好读文字、还原表格结构和恢复原始排版三件事，单核 CPU 跑一页只要 426 毫秒，换成 16 核并行直接飙到每秒 27.8 页，在五个权威质量基准上把其他本地 CPU 解析器全甩在了身后。\n\n更省心的是官方顺手把配套工具 LiteParse 也一起开源了，不用配显卡，也不用一直联网，直接把权重下到本地笔记本里，积压了几个月的文档库扔进去就能自己消化。\n\n这件事真正让人兴奋的地方，不是又刷了一项跑分纪录，而是把高精度文档理解从云端算力的特权，拉回到了每一台普通办公电脑的桌面上，对法务、财务和做知识库的中小团队来说，处理历史档案的边际成本几乎归零了。\n\n当然，小模型也有自己的物理边界，遇到字迹潦草的手写体、模糊到发黑的古早扫描件，或者极度畸形的非标准报表，它的准确率依然比不上动辄千亿参数的云端多模态大模型。\n\n最聪明的落地姿势根本不是非此即彼，而是搭一套本地优先加云端兜底的流水线，先用本地免费的 LiteParse 配上 OCRia-nano-1 把绝大部分标准文档瞬间洗干净，只把极少数疑难杂症分流给云端模型处理，隐私、速度和钱包一次全保住。\n\n真正的工程优雅从不是拿大炮打蚊子，而是用八百万参数的手术刀，把原本必须上云的脏活全留在了本地。 https://t.co/ZjNNYxw7iX",
+        "quoted_text": "",
+        "created_at": "2026-11-30T15:45:17+00:00",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/ZjNNYxw7iX",
+              "expanded_url": "https://x.com/llama_index/status/2124952874316632394/video/1?a=ooLS8K7mPxSMY8Or-uw&s=46"
+            }
+          ]
+        }
+      },
+      "findings": [
+        {
+          "observed_name": "OCRia-nano-1",
+          "version": null,
+          "variant": null,
+          "novelty": "new_release",
+          "category": "model-llm",
+          "issuer_evidence": {
+            "observed_name": "LlamaIndex",
+            "relation": "attributed_party",
+            "source_excerpt": "LlamaIndex 刚开源了一款仅 810 万参数的轻量模型 OCRia-nano-1",
+            "source_locator": "https://x.com/AYi_AInotes/status/2127428761167470771"
+          },
+          "assertions": [
+            {
+              "access_channel": "weights",
+              "assertion_text": "LlamaIndex has open-sourced a new lightweight model OCRia-nano-1 with 8.1 million parameters.",
+              "claim_kind": "announcement",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "LlamaIndex 刚开源了一款仅 810 万参数的轻量模型 OCRia-nano-1",
+              "source_locator": "https://x.com/AYi_AInotes/status/2127428761167470771"
+            }
+          ],
+          "candidate_repo_id": null
+        },
+        {
+          "observed_name": "Gemini 4 Neon",
+          "version": null,
+          "variant": null,
+          "novelty": "availability_update",
+          "category": "model-llm",
+          "issuer_evidence": null,
+          "assertions": [
+            {
+              "access_channel": null,
+              "assertion_text": "Gemini 4 Neon is mentioned as part of Google Antigravity's latest update, with multiple versions released.",
+              "claim_kind": "availability",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "Google Antigravity 配合 Gemini 4 Neon 的最新更新拆了个底朝天",
+              "source_locator": null
+            }
+          ],
+          "candidate_repo_id": null
+        },
+        {
+          "observed_name": "LiteParse",
+          "version": null,
+          "variant": null,
+          "novelty": "new_release",
+          "category": "harness",
+          "issuer_evidence": null,
+          "assertions": [
+            {
+              "access_channel": "weights",
+              "assertion_text": "LlamaIndex has also open-sourced the companion tool LiteParse.",
+              "claim_kind": "announcement",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "官方顺手把配套工具 LiteParse 也一起开源了",
+              "source_locator": "https://x.com/AYi_AInotes/status/2127428761167470771"
+            }
+          ],
+          "candidate_repo_id": null
+        }
+      ],
+      "archived_intake": {
+        "call_id": "B8",
+        "post_fields": {
+          "quoted_text": "兄弟们，别再天天纠结 Claude Code、Codex 和 Gemini 到底谁更强了，\n@ai_edisonZ 刚把 Google Antigravity 配合 Gemini 4 Neon 的最新更新拆了个底朝天，\n连更 15 个版本之后，它已经把过去那种单模型硬扛的干法，升级成了能自动分工、省额度还能交叉质检的多模型协作流水线，\n以前我们用 AI 写代码，习惯全程挂一个最贵的旗舰模型，\n就像让一位米其林主厨从切菜、炒菜到端盘子全包，不仅慢，额度烧得还特别肉痛，\n有意思的是，Google 这次直接把后台拆成了三套配合机制，\n先看 Orchestrator 总控调度，它让强模型 Neon 只负责想架构和拆任务，把具体写代码的体力活甩给更便宜的 Hydrogen 去干，遇到卡壳再切回来兜底，实测平均能省下 24% 的额度，速度还快了 19%，\n再看 Subagent 独立侦查，以前让主对话去翻代码、查日志，没几轮上下文就被一堆中间废料塞爆了，现在直接派侦查兵进独立小房间干活，只把干净结论带回来，主线程清爽得离谱，\n最实用的是 /swarm 项目小组，直接拉起几个独立工位并行干活，大家共用一块公告板同步进度，最关键的是里面还配了一个只读质检员，专门盯着行号和逻辑核对，专治 AI 一本正经胡说八道，\n说实话，这套玩法看着很香，但真上手有几个坑我得提前提醒大家，\n/swarm 一旦跑起来，单次消耗大概是普通单 Agent 的 4 到 5 倍，而且频繁跨模型切换会触发缓存重建，算下来其实不便宜，\n如果一上来就让好几个智能体同时改代码，大概率会把仓库改乱，\n所以最稳妥的切入方式，是先花 30 分钟在仓库里配好 AGENTS.md 和 verifier.md，跑一次纯只读的体检 Swarm，\n先让它们帮你查隐患、核对逻辑、跑通交接流程，别急着让它们直接动手改核心文件，\n往后写代码真正拉开差距的，真不在于你订阅了哪一个最贵的旗舰模型，关键在于你能不能把不同模型编排成一支会自己交叉质检的靠谱团队。",
+          "entities": {
+            "urls": [
+              {
+                "url": "https://t.co/ZjNNYxw7iX",
+                "indices": [
+                  825,
+                  848
+                ],
+                "display_url": "x.com/llama_index/st…",
+                "expanded_url": "https://x.com/llama_index/status/2124952874316632394/video/1?a=ooLS8K7mPxSMY8Or-uw&s=46"
+              }
+            ],
+            "symbols": [],
+            "hashtags": [],
+            "user_mentions": []
+          },
+          "lang": "zh",
+          "quoted_author_handle": "AYi_AInotes",
+          "author_name": "AYi",
+          "author_description": "AI 实用主义，AI创作者，专注AI落地的组织和业务know how，半年自媒体副业变现6位数，关注商业，职场，美股，web3，\n大厂组织发展专家 × 组织心理学，分享有用的 AI 实践，也分享工具之外的深度认知\nAI实践和x 增长社群 ：没有年费，399一次门槛\n合作/交流：DM/TG @AYi_AInotes",
+          "author_id": "1974653328274714624",
+          "is_quote": true,
+          "is_retweet": false,
+          "is_reply": false,
+          "author_profile_bio": {
+            "entities": {
+              "description": {}
+            },
+            "description": "AI 实用主义，AI创作者，专注AI落地的组织和业务know how，半年自媒体副业变现6位数，关注商业，职场，美股，web3，\n大厂组织发展专家 × 组织心理学，分享有用的 AI 实践，也分享工具之外的深度认知\nAI实践和x 增长社群 ：没有年费，399一次门槛\n合作/交流：DM/TG @AYi_AInotes"
+          },
+          "extended_entities": {
+            "media": [
+              {
+                "url": "https://t.co/ZjNNYxw7iX",
+                "type": "video",
+                "sizes": {
+                  "large": {
+                    "h": 1080,
+                    "w": 1920,
+                    "resize": "fit"
+                  },
+                  "small": {
+                    "h": 383,
+                    "w": 680,
+                    "resize": "fit"
+                  },
+                  "thumb": {
+                    "h": 150,
+                    "w": 150,
+                    "resize": "crop"
+                  },
+                  "medium": {
+                    "h": 675,
+                    "w": 1200,
+                    "resize": "fit"
+                  }
+                },
+                "id_str": "2124952845464076288",
+                "indices": [
+                  825,
+                  848
+                ],
+                "media_key": "7_2124952845464076288",
+                "video_info": {
+                  "variants": [
+                    {
+                      "url": "https://video.twimg.com/ext_tw_video/2124952845464076288/pu/pl/pV7XlOJezx3WMsTo.m3u8?tag=12",
+                      "content_type": "application/x-mpegURL"
+                    },
+                    {
+                      "url": "https://video.twimg.com/ext_tw_video/2124952845464076288/pu/vid/avc1/480x270/xsZ9pTVrpbaBmrf8.mp4?tag=12",
+                      "bitrate": 256000,
+                      "content_type": "video/mp4"
+                    },
+                    {
+                      "url": "https://video.twimg.com/ext_tw_video/2124952845464076288/pu/vid/avc1/640x360/xorALEmP_Cg5Rs-B.mp4?tag=12",
+                      "bitrate": 832000,
+                      "content_type": "video/mp4"
+                    },
+                    {
+                      "url": "https://video.twimg.com/ext_tw_video/2124952845464076288/pu/vid/avc1/1280x720/5dqWUUgM9AP79zIi.mp4?tag=12",
+                      "bitrate": 2176000,
+                      "content_type": "video/mp4"
+                    }
+                  ],
+                  "aspect_ratio": [
+                    16,
+                    9
+                  ],
+                  "duration_millis": 27400
+                },
+                "display_url": "pic.x.com/ZjNNYxw7iX",
+                "expanded_url": "https://x.com/llama_index/status/2124952874316632394/video/1?a=ooLS8K7mPxSMY8Or-uw&s=46",
+                "media_results": {
+                  "result": {
+                    "media_key": "7_2124952845464076288"
+                  }
+                },
+                "original_info": {
+                  "width": 1920,
+                  "height": 1080,
+                  "focus_rects": []
+                },
+                "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/2124952845464076288/pu/img/ADc1qUUN0_4kdazl.jpg",
+                "source_user_id_str": "1604278358296055808",
+                "source_status_id_str": "2124952874316632394",
+                "additional_media_info": {
+                  "monetizable": false,
+                  "source_user": {
+                    "user_results": {
+                      "result": {
+                        "id": "VXNlcjoxNjA0Mjc4MzU4Mjk2MDU1ODA4",
+                        "core": {
+                          "name": "LlamaIndex 🦙",
+                          "created_at": "Sun Dec 18 00:52:44 +0000 2022",
+                          "screen_name": "llama_index"
+                        },
+                        "avatar": {
+                          "image_url": "https://pbs.twimg.com/profile_images/2124958695284981762/eV5l-LTe_normal.jpg"
+                        },
+                        "legacy": {
+                          "url": "https://t.co/epzefqPT9Z",
+                          "entities": {
+                            "url": {
+                              "urls": [
+                                {
+                                  "url": "https://t.co/epzefqPT9Z",
+                                  "indices": [
+                                    0,
+                                    23
+                                  ],
+                                  "display_url": "llamaindex.ai",
+                                  "expanded_url": "https://www.llamaindex.ai/"
+                                }
+                              ]
+                            },
+                            "description": {
+                              "urls": [
+                                {
+                                  "url": "https://t.co/yQGTiRSfFL",
+                                  "indices": [
+                                    127,
+                                    150
+                                  ],
+                                  "display_url": "cloud.llamaindex.ai",
+                                  "expanded_url": "https://cloud.llamaindex.ai/"
+                                }
+                              ]
+                            }
+                          },
+                          "time_zone": "",
+                          "utc_offset": 0,
+                          "description": "The AI research lab for document parsing and extraction. Pioneering the frontier in cost, accuracy, and latency. \n\nLlamaParse: https://t.co/yQGTiRSfFL",
+                          "media_count": 2023,
+                          "listed_count": 1970,
+                          "friends_count": 40,
+                          "is_translator": false,
+                          "notifications": false,
+                          "want_retweets": false,
+                          "statuses_count": 4148,
+                          "withheld_scope": "",
+                          "default_profile": true,
+                          "followers_count": 124715,
+                          "translator_type": "none",
+                          "favourites_count": 1711,
+                          "possibly_sensitive": false,
+                          "profile_banner_url": "https://pbs.twimg.com/profile_banners/1604278358296055808/1795443224",
+                          "follow_request_sent": false,
+                          "fast_followers_count": 0,
+                          "has_custom_timelines": false,
+                          "withheld_description": "",
+                          "default_profile_image": false,
+                          "normal_followers_count": 124715,
+                          "needs_phone_verification": false,
+                          "profile_interstitial_type": ""
+                        },
+                        "privacy": {
+                          "protected": false
+                        },
+                        "rest_id": "1604278358296055808",
+                        "location": {
+                          "location": ""
+                        },
+                        "__typename": "User",
+                        "profile_bio": {
+                          "description": "The AI research lab for document parsing and extraction. Pioneering the frontier in cost, accuracy, and latency. \n\nLlamaParse: https://t.co/yQGTiRSfFL"
+                        },
+                        "verification": {
+                          "verified": false,
+                          "verified_type": "Business"
+                        },
+                        "dm_permissions": {
+                          "can_dm": false
+                        },
+                        "super_following": false,
+                        "is_blue_verified": true,
+                        "media_permissions": {
+                          "can_media_tag": true
+                        },
+                        "super_followed_by": false,
+                        "follow_request_sent": false,
+                        "profile_image_shape": "Square",
+                        "has_graduated_access": true,
+                        "super_follow_eligible": false,
+                        "relationship_perspectives": {
+                          "muting": false,
+                          "blocking": false,
+                          "following": false,
+                          "blocked_by": false,
+                          "followed_by": false
+                        },
+                        "parody_commentary_fan_label": "None",
+                        "affiliates_highlighted_label": {},
+                        "profile_description_language": "en"
+                      }
+                    }
+                  }
+                },
+                "ext_media_availability": {
+                  "status": "Available"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "2127385288611946560": {
+      "post": {
+        "id": "2127385288611946560",
+        "author_handle": "joacoperezcoria",
+        "tweet_url": "https://x.com/joacoperezcoria/status/2127385288611946560",
+        "text": "Ant Group liberó Ming-Image-0.2-Design, un modelo abierto (MIT) para generar pósters y pantallas de apps con texto legible.\n\nLo malo: lo probaron con una placa de 80 GB. Mi GTX 1660 Ti mira desde lejos 😅\n\nUstedes con qué generan imágenes?\n\nhttps://t.co/s3UhmQEeZR",
+        "quoted_text": "",
+        "created_at": "2026-11-30T12:52:32+00:00",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/s3UhmQEeZR",
+              "expanded_url": "https://huggingface.co/inclusionAI/Ming-Image-0.2-Design"
+            }
+          ]
+        }
+      },
+      "findings": [
+        {
+          "observed_name": "Ming-Image-0.2-Design",
+          "version": "0.2-Design",
+          "variant": null,
+          "novelty": "new_release",
+          "category": "model-other",
+          "issuer_evidence": {
+            "observed_name": "Ant Group",
+            "relation": "attributed_party",
+            "source_excerpt": "Ant Group liberó Ming-Image-0.2-Design",
+            "source_locator": "https://x.com/joacoperezcoria/status/2127385288611946560"
+          },
+          "assertions": [
+            {
+              "access_channel": "weights",
+              "assertion_text": "Ant Group released Ming-Image-0.2-Design, an open model (MIT) for generating posters and app screens with readable text.",
+              "claim_kind": "announcement",
+              "effective_at": null,
+              "effective_date": null,
+              "effective_month": null,
+              "effective_precision": "unknown",
+              "effective_year": null,
+              "event_timezone": null,
+              "not_after": null,
+              "not_before": null,
+              "source_excerpt": "Ant Group liberó Ming-Image-0.2-Design, un modelo abierto (MIT) para generar pósters y pantallas de apps con texto legible.",
+              "source_locator": "https://x.com/joacoperezcoria/status/2127385288611946560"
+            }
+          ],
+          "candidate_repo_id": null
+        }
+      ],
+      "archived_intake": {
+        "call_id": "B5",
+        "post_fields": {
+          "entities": {
+            "urls": [
+              {
+                "url": "https://t.co/s3UhmQEeZR",
+                "indices": [
+                  240,
+                  263
+                ],
+                "display_url": "huggingface.co/inclusionAI/Mi…",
+                "expanded_url": "https://huggingface.co/inclusionAI/Ming-Image-0.2-Design"
+              }
+            ]
+          },
+          "lang": "es",
+          "author_name": "JPC",
+          "author_description": "Desarrollo Open Source | Autodidacta",
+          "author_id": "303521942",
+          "is_quote": false,
+          "is_retweet": false,
+          "is_reply": false,
+          "author_profile_bio": {
+            "entities": {
+              "url": {
+                "urls": [
+                  {
+                    "url": "https://t.co/GzzysCcHol",
+                    "indices": [
+                      0,
+                      23
+                    ],
+                    "display_url": "jpc-dev.uy",
+                    "expanded_url": "http://jpc-dev.uy"
+                  }
+                ]
+              },
+              "description": {}
+            },
+            "description": "Desarrollo Open Source | Autodidacta"
+          },
+          "extended_entities": {}
+        }
+      }
+    }
+  }
+}

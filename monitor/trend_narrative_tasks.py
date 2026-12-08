@@ -227,18 +227,25 @@ def run_hourly_finance_summary(
     slot: datetime, *, now: datetime | None = None, max_steps: int = 500
 ) -> dict[str, Any]:
     """Run one hourly Finance Trend Summary slot end-to-end in-process without Celery."""
-    pending: list[tuple[str, dict[str, Any]]] = []
+    snapshots: list[dict[str, Any]] = []
+    work: list[tuple[str, dict[str, Any]]] = []
 
     def local_enqueue(kind: str, **kwargs: Any) -> None:
-        pending.append((kind, kwargs))
+        if kind == "snapshot":
+            snapshots.append(kwargs)
+        else:
+            work.append((kind, kwargs))
 
     reconcile = reconcile_hourly_finance_summary(slot, now=now, enqueue=local_enqueue)
     errors: list[dict[str, Any]] = list(reconcile.get("errors") or [])
     counts = {"snapshots": 0, "stages": 0, "finalized": 0}
     steps = 0
-    while pending and steps < max_steps:
+    while (work or snapshots) and steps < max_steps:
         _refresh_idle_db_connections()
-        kind, kwargs = pending.pop(0)
+        if work:
+            kind, kwargs = work.pop(0)
+        else:
+            kind, kwargs = "snapshot", snapshots.pop(0)
         steps += 1
         try:
             if kind == "snapshot":
@@ -284,12 +291,13 @@ def run_hourly_finance_summary(
                     "message": str(exc),
                 }
             )
-    if pending:
+    remaining = len(work) + len(snapshots)
+    if remaining:
         errors.append(
             {
                 "kind": "drain",
                 "error_type": "StepLimitExceeded",
-                "message": f"max_steps={max_steps} reached with {len(pending)} pending items",
+                "message": f"max_steps={max_steps} reached with {remaining} pending items",
             }
         )
     return {

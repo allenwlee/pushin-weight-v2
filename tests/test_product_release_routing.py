@@ -400,6 +400,82 @@ def test_existing_harvest_wakeup_recovers_broker_failure_and_delayed_release(set
     assert CollectionJob.objects.filter(targets__target_role="exact_model", state="ready").exists()
 
 
+@pytest.mark.parametrize(("elapsed", "planning"), [
+    (98.5, "skipped"),
+    (97.5, "timed_out"),
+    (97.5, "subsecond"),
+])
+def test_ordinary_recovery_wakes_once_for_simulated_fresh_capture_at_chart_deadline(
+    enabled_release_background, monkeypatch, settings, elapsed, planning,
+):
+    import time
+
+    import httpx
+
+    from core import product_release_acquisition, release_chart_collection
+    from core.collection_budgets import PlanningDeadline
+    from monitor import tasks
+
+    settings.BENCHMARK_COLLECTION_ENABLED = True
+    clock = time.monotonic
+    offset = 0
+    planning_elapsed = 0
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + offset)
+    capture = {
+        "provider_calls": 0,
+        "jobs": [{"job_id": "simulated-exact", "run_id": 1, "integration": {"status": "complete"}}],
+    }
+    acquisitions = iter([capture, {"provider_calls": 0, "jobs": []}])
+
+    def drain(**kwargs):
+        nonlocal offset, planning_elapsed
+        assert "job_ids" not in kwargs  # Ordinary unscoped recovery.
+        planning_elapsed = 0
+        offset += elapsed
+        return next(acquisitions)
+
+    def check_selection(*args, **kwargs):
+        nonlocal planning_elapsed
+        if planning == "skipped":
+            pytest.fail("One second cannot cover both planning and chart work")
+        if planning == "timed_out":
+            raise PlanningDeadline
+        planning_elapsed = 1.25
+        return [1]
+
+    invocation_budget = release_chart_collection.invocation_budget
+
+    def budget_for_planning(*args, **kwargs):
+        budget = invocation_budget(*args, **kwargs)
+        budget.clock = lambda: clock() + planning_elapsed
+        return budget
+
+    def unexpected_request(request):
+        pytest.fail(f"Unexpected provider request: {request.url}")
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(
+        transport=httpx.MockTransport(unexpected_request), **kwargs,
+    ))
+    monkeypatch.setattr(product_release_acquisition, "drain_due_hf_acquisitions", drain)
+    # Substitute capture validation here so the test isolates scheduling and collector deadlines.
+    monkeypatch.setattr(tasks, "_fresh_exact_release_capture", lambda result: result is capture)
+    monkeypatch.setattr(release_chart_collection, "_recent_publisher_findings", check_selection)
+    monkeypatch.setattr(release_chart_collection, "invocation_budget", budget_for_planning)
+    wakes = []
+    monkeypatch.setattr(tasks.recover_due_product_releases, "apply_async", lambda **options: wakes.append(options))
+
+    result = tasks.recover_due_product_releases.run()
+    assert result["chart_metrics"]["status"] == "deferred"
+    assert result["chart_metrics"]["requests"] == 0
+    [wake] = wakes
+    assert wake == {"queue": "trend-narratives", "retry": False, "countdown": None}
+    wakes.clear()
+    result = tasks.recover_due_product_releases.run()
+    assert result["chart_metrics"]["status"] == "deferred"
+    assert wakes == []
+
+
 @pytest.mark.parametrize("stop", ["disabled", "budget", "deadline", "unclassified"])
 def test_release_replay_respects_existing_dispatch_guards(stop):
     from unittest.mock import Mock

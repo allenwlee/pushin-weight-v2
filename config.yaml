@@ -392,7 +392,7 @@ headline_narrative:
   evidence_provider_packet_bytes: 131072
   call_cap: 4
   per_brand_batch_size: 2
-  per_brand_call_cap: 51
+  per_brand_call_cap: 100
   per_brand_input_token_cap: 2000000
   per_brand_output_token_cap: 420000
   per_brand_cost_cap_usd: "0.30"

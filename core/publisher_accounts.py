@@ -1,10 +1,32 @@
 """Publisher identity and ownership use the shared account/company relationship."""
 
+import re
+import unicodedata
+
 from django.db import transaction
 from django.db.models import Q
 
 from core.account_identity import upsert_account
 from core.models import Account, Brand, BrandCompany, CompanyAccount, Role
+from core.smart_identifier import brand_label_candidates, lookup_identifier
+
+
+def saved_self_replies(post, *, through=None):
+    """Return a small direct thread from one native X author, in posting order."""
+    from core.models import Post
+
+    if not post.author_id or not post.created_at:
+        return []
+    # The insert trigger sets the native ID before it is visible on the returned ORM instance.
+    original_native_id = Post.objects.filter(pk=post.pk).values("native_author_id")[:1]
+    replies = Post.objects.filter(
+        in_reply_to_id=post.pk, author_id=post.author_id, native_author_id=original_native_id,
+        created_at__gte=post.created_at,
+    )
+    if through is not None:
+        replies = replies.filter(created_at__lte=through)
+    rows = list(replies.select_related("author").order_by("created_at", "pk")[:6])
+    return rows if len(rows) <= 5 else []
 
 
 def brand_name_candidates(name, *, nickname=None, include_sentinel=True):
@@ -104,3 +126,259 @@ def register_publisher(
 def link_brand_company(*, brand, company):
     """Reuse the established Brand–Company relationship for qualified callers."""
     return BrandCompany.objects.get_or_create(brand=brand, company=company)
+
+
+def _link_confirmed_publisher_company(brand, companies):
+    """Use a clear CompanyAccount attestation for an already official Brand."""
+    if len(companies) != 1 or not companies[0].ownership_confirmed:
+        return
+    brand = Brand.objects.select_for_update().get(pk=brand.pk)
+    company = companies[0].company
+    if not BrandCompany.objects.filter(brand=brand).exclude(company=company).exists():
+        link_brand_company(brand=brand, company=company)
+
+
+def cited_x_account(post, handle, *, lock=False):
+    """Resolve an exact indexed X handle; a saved native mention ID must agree."""
+    handle = handle.lstrip("@").casefold()
+    if not handle:
+        return None
+    accounts = Account.objects.filter(data_source_id="x", normalized_handle=handle)
+    if lock:
+        accounts = accounts.select_for_update()
+    entities = post.entities if isinstance(post.entities, dict) else {}
+    native_ids = {
+        str(entity.get("id_str") or entity.get("id"))
+        for entity in entities.get("user_mentions") or []
+        if isinstance(entity, dict) and str(entity.get("screen_name", "")).casefold() == handle
+        and str(entity.get("id_str") or entity.get("id") or "").isascii()
+        and str(entity.get("id_str") or entity.get("id") or "").isdecimal()
+    }
+    if len(native_ids) > 1:
+        return None
+    if native_ids:
+        accounts = accounts.filter(normalized_identifier=native_ids.pop())
+    return accounts.first()
+
+
+def cited_company_lines(post, offering, company, excerpt):
+    """Find an existing line explicitly named by this offering under its cited Company."""
+    if not offering or not company or not excerpt or offering not in excerpt or company not in excerpt or excerpt not in (getattr(post, "text", None) or ""):
+        return set()
+    team = re.fullmatch(r"(.+?)['’]s\s+(.+?)\s+team", company, re.IGNORECASE)
+    company_name = team.group(1) if team else company
+    identified = lookup_identifier("company", company_name)
+    if identified.status != "matched":
+        return set()
+    if team:
+        line = team.group(2)
+        return {
+            brand_id
+            for label in (line, f"{company_name} {line}")
+            for brand_id in brand_label_candidates(label).filter(companies__company_id=identified.record_id)
+            .values_list("pk", flat=True)
+        }
+    rows = Brand.objects.filter(companies__company_id=identified.record_id, is_sentinel=False)
+    result = set()
+    for brand in rows.only("nickname", "display_name", "display_name_en", "display_name_zh_cn"):
+        for label in (brand.display_name, brand.display_name_en, brand.display_name_zh_cn):
+            if label and (offering.casefold() == label.casefold() or offering.casefold().startswith(label.casefold() + " ")):
+                result.add(brand.pk)
+    return result
+
+
+def company_attribution_needs_brand_evidence(post, offering, issuer, brand_id):
+    """A named parent company alone cannot identify one of its Brands."""
+    name = issuer["observed_name"]
+    company_matches = Q(company__nickname__iexact=name) | Q(company__labels__label__iexact=name)
+    if not BrandCompany.objects.filter(company_matches, brand_id=brand_id).exists():
+        return False
+    if brand_label_candidates(name).filter(pk=brand_id).exists():
+        return False
+    return brand_id not in cited_company_lines(post, offering, name, issuer["source_excerpt"])
+
+
+def only_official_x_handle(brand_id):
+    from core.models import BrandAccount
+
+    handles = list(BrandAccount.objects.filter(brand_id=brand_id, role_id="official", account__data_source_id="x")
+                   .exclude(account__normalized_handle__isnull=True).exclude(account__normalized_handle="")
+                   .values_list("account__normalized_handle", flat=True).distinct()[:2])
+    return handles[0] if len(handles) == 1 else None
+
+
+@transaction.atomic
+def resolve_release_publisher(*, post, finding, verified_account=None):
+    """Resolve the selected P1 issuer. A verified account must come from publisher-owned evidence."""
+    from core.models import (
+        BrandAccount,
+        BrandKeyword,
+        OfficialCompanyAccountState,
+        Product,
+        ProductGroup,
+    )
+    from core.official_company_accounts import (
+        official_organization_links,
+        registration_slug,
+    )
+    from core.organization_identity_locks import (
+        acquire_writer_identity_locks,
+        organization_lock_keys,
+    )
+
+    issuer = finding.get("issuer_evidence") or {}
+    name = (issuer.get("observed_name") or "").strip()
+    selected = finding.get("brand_id")
+    relation = issuer.get("relation")
+    if relation not in ("source_author", "attributed_party"):
+        return None
+
+    account = None
+    profile_supported = False
+    accounts = Account.objects.select_for_update().filter(data_source_id="x")
+    if relation == "source_author" and post.author_id:
+        account = accounts.filter(pk=post.author_id).first()
+        profile = finding.get("publisher_profile") or {}
+        if profile and account:
+            binding = profile.get("external_identifier")
+            handle = (profile.get("handle") or "").casefold()
+            if (binding and str(binding) != str(account.author_id)) or (
+                not binding and (not handle or handle != (account.handle or "").casefold())
+            ):
+                return None
+            if not name or (profile.get("display_name") or "").casefold() != name.casefold():
+                return None
+            # The source's stable account, own launch and corroborating profile
+            # identify its line. An account display name by itself is only a lead.
+            def identifier(value):
+                return "".join(char for char in unicodedata.normalize("NFKC", value).casefold() if char.isalnum())
+
+            organization = identifier(name)
+            domain_labels = {
+                identifier(label) for domain in profile.get("domains", ()) for label in domain.split(".")[:-1]
+            }
+            has_profile_context = bool(domain_labels) or any(
+                src.get("text") and not src.get("id", "").endswith(":display_name")
+                for src in profile.get("sources", ())
+            )
+            profile_supported = bool(organization and has_profile_context and (
+                organization == identifier(account.handle or "") or organization in domain_labels
+            ))
+    elif relation == "attributed_party" and issuer.get("observed_handle"):
+        account = cited_x_account(post, issuer["observed_handle"], lock=True)
+
+    if verified_account is not None and (not account or account.pk != verified_account.pk):
+        return None
+    if name:
+        from django.utils.text import slugify
+
+        stable_account = account if account and str(account.author_id or "").isdecimal() else None
+        slug = registration_slug(name, stable_account) if stable_account else slugify(name)[:64] or None
+        # Ingestion may be publishing this exact organization while P2 has only
+        # a reporter's name. Read current official links and aliases after it commits.
+        acquire_writer_identity_locks(organization_lock_keys(
+            name=name, nickname=slug, account=stable_account.pk if stable_account else None,
+        ))
+    owners, companies = official_organization_links(account) if account else ([], [])
+    owner_ids = {link.brand_id for link in owners if not link.brand.is_sentinel}
+    matches = set(brand_label_candidates(name).values_list("pk", flat=True)[:2]) if name else set()
+    if name and relation == "attributed_party" and not matches and not owner_ids:
+        matches = cited_company_lines(post, finding.get("observed_name"), name, issuer.get("source_excerpt"))
+    # One publisher account can officially represent several catalog lines.
+    # P1 may select a specific, already verified member of that set.
+    if selected in owner_ids:
+        if matches and selected not in matches:
+            return None
+        _link_confirmed_publisher_company(next(link.brand for link in owners if link.brand_id == selected), companies)
+        return selected
+    if len(owner_ids) > 1 or len(companies) > 1:
+        return None
+    owner = next(iter(owner_ids), None)
+    if selected:
+        if not Brand.objects.filter(pk=selected, is_sentinel=False).exists():
+            return None
+        if (owner and selected != owner) or (name and owner != selected and matches != {selected}):
+            return None
+    if owner:
+        if matches and owner not in matches:
+            return None
+        _link_confirmed_publisher_company(next(link.brand for link in owners if link.brand_id == owner), companies)
+        return owner
+    if len(matches) > 1:
+        return None
+    known = selected or next(iter(matches), None)
+    if account and (BrandAccount.objects.filter(account=account).exclude(role_id="official").exists()
+                    or CompanyAccount.objects.filter(account=account).exclude(role_id="official").exists()):
+        return None
+
+    # Historical packets without a publisher profile may reuse P1's known
+    # catalog attribution. They cannot qualify a new official affiliation.
+    state = (OfficialCompanyAccountState.objects.filter(account=account).first() if account else None)
+    approved_name = (state.decision or {}).get("organization_name") if state else None
+    if state and state.status in {"rejected", "suppressed"}:
+        return None
+    attested = (verified_account is not None or profile_supported or (
+        state and state.status in {"accepted", "registered"} and approved_name and name
+        and approved_name.casefold() == name.casefold()
+    ))
+    if not attested and relation == "attributed_party" and account and name and not owner_ids:
+        from core.classified_product_releases import cited_release_sentence
+        from core.models import Post
+        from core.official_company_accounts import build_evidence
+
+        excerpt = issuer.get("source_excerpt") or ""
+        if (excerpt and name.casefold() == (account.display_name or "").strip().casefold()
+                and cited_release_sentence(post.text, finding.get("observed_name"), name,
+                                           account.normalized_handle, finding.get("version")) == excerpt):
+            # Read the publisher's own website from its saved profile, independently
+            # of the reporter. Only read the
+            # bounded profile columns already available to the enrichment role.
+            profiles = Post.objects.filter(author=account, author_profile_bio__isnull=False).order_by(
+                "-fetched_at", "-pk",
+            ).values_list("pk", "author_profile_bio")[:5]
+            evidence = build_evidence(account, [{"id": pk, "profile_bio": bio} for pk, bio in profiles])
+            label = "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if c.isalnum())
+            attested = bool(label and any(
+                domain.count(".") == 1 and domain.partition(".")[0] == label
+                for domain in evidence["domains"]
+            ))
+    # Search terms, Products and families locate plausible existing identities.
+    # They cannot certify the publisher of a new Brand.
+    if not known and name and (
+        BrandKeyword.objects.filter(pattern__iexact=name, is_regex=False).exists()
+        or Product.objects.filter(display_name__iexact=name).exists()
+        or ProductGroup.objects.filter(group_kind="family", name__iexact=name).exists()
+    ):
+        return None
+    if not (account and attested and name and str(account.author_id or "").isdecimal()):
+        if name and (finding.get("observed_name") or "").casefold() == name.casefold():
+            return None
+        return known
+    company_link = companies[0] if companies and companies[0].ownership_confirmed else None
+    if not known and company_link:
+        linked = list(BrandCompany.objects.filter(company_id=company_link.company_id)
+                      .values_list("brand_id", flat=True)[:2])
+        if len(linked) > 1:
+            return None
+        known = linked[0] if linked else None
+    created = False
+    if known:
+        brand = Brand.objects.select_for_update().get(pk=known)
+    else:
+        brand, created = Brand.objects.get_or_create(pk=slug, defaults={"display_name": name})
+        if not created and (brand.is_sentinel or (brand.display_name or "").casefold() != name.casefold()):
+            return None
+    # A different official account for a name-only match can be a namesake.
+    if BrandAccount.objects.filter(brand=brand, role_id="official").exclude(account=account).exists():
+        return None
+    if company_link and BrandCompany.objects.filter(brand=brand).exclude(company_id=company_link.company_id).exists():
+        return None
+    role, _ = Role.objects.get_or_create(pk="official")
+    BrandAccount.objects.get_or_create(brand=brand, account=account, defaults={"role": role})
+    if company_link:
+        link_brand_company(brand=brand, company=company_link.company)
+    if created:
+        from core.smart_connector import schedule_identified_entity
+
+        schedule_identified_entity(brand)
+    return brand.pk

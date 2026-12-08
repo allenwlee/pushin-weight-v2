@@ -1,0 +1,401 @@
+{
+  "viggle": {
+    "post": {
+      "tweet_id": "2118282188626252267",
+      "text": "🎬 Viggle just released open weights for AI-powered video remaking. And it can work on entire films, not just short clips.\n\nMeet Viggle Remake, a video-to-video editing system built on MiniMax H3 that lets you replace characters, redesign scenes, change outfits, remove objects, or completely transform the visual style of existing footage.\n\nThe goal is to preserve the original motion, camera movements, timing, and soundtrack while changing what appears on screen.\n\nAnd the most interesting part? An AI agent can manage the entire process through MCP.\n\n🎥 What can Viggle Remake do?\n\n▪️ Replace one or multiple actors with entirely different characters.\n\n▪️ Change clothing, hairstyles, and character appearances.\n\n▪️ Add, replace, or remove objects from existing footage.\n\n▪️ Transform backgrounds, weather, lighting, and environments.\n\n▪️ Recreate scenes in completely different visual styles.\n\n▪️ Process longer videos by automatically splitting them into manageable segments.\n\nThe team demonstrated a 116-second music video containing 69 cuts, along with a 101-second action sequence featuring character replacements.\n\n🤖 Agent-first video editing\n\nViggle Remake includes an MCP server compatible with Claude Code, Codex, and other MCP-capable agents.\n\nYou can describe the desired transformation in natural language, such as \"turn everyone into cats.\"\n\nThe agent then:\n\n▪️ Analyzes the original video and detects scene cuts.\n\n▪️ Divides the footage into rendering windows.\n\n▪️ Creates reference keyframes showing the desired changes.\n\n▪️ Generates structured prompts for each segment.\n\n▪️ Renders and reviews the results.\n\n▪️ Assembles the finished video with the original soundtrack.\n\nThe MCP server provides 27 tools for orchestrating this pipeline.\n\n🧠 Under the hood\n\nViggle Remake uses two rank-256 LoRA adapters on MiniMax H3:\n\n▪️ Swap: Replaces people and characters, including multiple subjects in one scene.\n\n▪️ Edit: Changes objects, backgrounds, weather, lighting, and other visual elements.\n\nThe two LoRAs and reference sampler require approximately 5.5 GB to download, but the underlying model is much larger.\n\nThe standard setup needs approximately 144 GB of base-model files and a high-memory GPU.\n\n💻 What about consumer GPUs?\n\nThe team also released:\n\n▪️ ComfyUI custom nodes and ready-to-use workflows.\n\n▪️ Optimized INT8 and GGUF model files.\n\n▪️ Q4_K_M, Q6_K, and Q8_0 quantizations.\n\n▪️ Configurations tested on GPUs with as little as 12 GB VRAM, using memory offloading and constrained rendering settings.\n\n▪️ Smaller rank-128 and rank-64 LoRAs, approximately 1.34 GB and 0.67 GB respectively, with reportedly near-identical results.\n\n⚠️ Important limitations\n\nIndividual rendering windows are limited to roughly 12–14 seconds. Longer videos require segmentation and stitching.\n\nManual editing also needs 1–4 prepared reference frames and a carefully structured six-section prompt. This is more demanding than Viggle Animate.\n\nThe model can struggle with fine details, unusual non-human characters, and timing consistency across complex shots.\n\nThe weights are available under the MiniMax H3 Community License, while the accompanying code uses Apache 2.0.\n\nThere's also a hosted Viggle app for users who don't want to configure local inference.\n\nThe bigger idea: video editing is becoming an agent-controlled workflow, where you describe the transformation and an AI system handles the technical production steps.\n\n🔗 Try it: https://t.co/Jdy81nzkSu\n\n🔗 Open weights: https://t.co/ECasvdG6EE\n\n#Viggle #VideoAI #OpenWeights #ComfyUI",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/Jdy81nzkSu",
+            "indices": [
+              3449,
+              3472
+            ],
+            "display_url": "viggle.ai/meme/app/home?…",
+            "expanded_url": "https://viggle.ai/meme/app/home?ui=v2"
+          },
+          {
+            "url": "https://t.co/ECasvdG6EE",
+            "indices": [
+              3490,
+              3513
+            ],
+            "display_url": "huggingface.co/Viggle/Viggle-…",
+            "expanded_url": "https://huggingface.co/Viggle/Viggle-Remake"
+          }
+        ],
+        "symbols": [],
+        "hashtags": [
+          {
+            "text": "Viggle",
+            "indices": [
+              3515,
+              3522
+            ]
+          },
+          {
+            "text": "VideoAI",
+            "indices": [
+              3523,
+              3531
+            ]
+          },
+          {
+            "text": "OpenWeights",
+            "indices": [
+              3532,
+              3544
+            ]
+          },
+          {
+            "text": "ComfyUI",
+            "indices": [
+              3545,
+              3553
+            ]
+          }
+        ],
+        "user_mentions": []
+      },
+      "author_handle": "cutetoxicguy",
+      "created_at": "2026-11-05T10:00:04+00:00",
+      "brand_ids": [
+        "minimax"
+      ]
+    },
+    "receipt": {
+      "action": "classify",
+      "at": "2026-11-30T14:36:42.659959+09:00",
+      "post_id": "2118282188626252267",
+      "release_records": [
+        {
+          "model_name": "Viggle Remake",
+          "source_excerpt": "Meet Viggle Remake, a video-to-video editing system built on MiniMax H3 that lets you replace characters, redesign scenes, change outfits, remove objects, or completely transform the visual style of existing footage.",
+          "brand_id": "minimax",
+          "organization_name": "Viggle",
+          "organization_handle": null,
+          "candidate_repo_id": "Viggle/Viggle-Remake",
+          "version": null,
+          "release_channel": "stable",
+          "release_value": null,
+          "release_precision": "unknown",
+          "source_url": "https://huggingface.co/Viggle/Viggle-Remake",
+          "categories": [
+            "model-other"
+          ],
+          "confidence": 0.9,
+          "publisher_relation": "attributed_party",
+          "attributed_party": "Viggle",
+          "novelty": "new_release",
+          "claim_kind": "availability",
+          "access_channel": "weights",
+          "milestones": [
+            {
+              "claim_kind": "availability",
+              "source_excerpt": "Viggle just released open weights for AI-powered video remaking.",
+              "access_channel": "weights",
+              "release_precision": "unknown",
+              "release_value": null
+            }
+          ],
+          "family_name": "Viggle Remake",
+          "family_excerpt": "Meet Viggle Remake, a video-to-video editing system built on MiniMax H3",
+          "lineage_evidence": [
+            {
+              "relationship_kind": "new_version",
+              "parent_observed_name": "MiniMax H3",
+              "source_excerpt": "built on MiniMax H3"
+            }
+          ]
+        },
+        {
+          "model_name": "Viggle Remake MCP Server",
+          "source_excerpt": "Viggle Remake includes an MCP server compatible with Claude Code, Codex, and other MCP-capable agents.",
+          "brand_id": "minimax",
+          "organization_name": "Viggle",
+          "organization_handle": null,
+          "candidate_repo_id": null,
+          "version": null,
+          "release_channel": "stable",
+          "release_value": null,
+          "release_precision": "unknown",
+          "source_url": "https://huggingface.co/Viggle/Viggle-Remake",
+          "categories": [
+            "agent"
+          ],
+          "confidence": 0.8,
+          "publisher_relation": "attributed_party",
+          "attributed_party": "Viggle",
+          "novelty": "new_release",
+          "claim_kind": "availability",
+          "access_channel": "software_download",
+          "milestones": [
+            {
+              "claim_kind": "availability",
+              "source_excerpt": "Viggle Remake includes an MCP server compatible with Claude Code, Codex, and other MCP-capable agents.",
+              "access_channel": "software_download",
+              "release_precision": "unknown",
+              "release_value": null
+            }
+          ],
+          "family_name": null,
+          "family_excerpt": null,
+          "lineage_evidence": []
+        },
+        {
+          "model_name": "Viggle Remake ComfyUI Nodes",
+          "source_excerpt": "ComfyUI custom nodes and ready-to-use workflows.",
+          "brand_id": "minimax",
+          "organization_name": "Viggle",
+          "organization_handle": null,
+          "candidate_repo_id": null,
+          "version": null,
+          "release_channel": "stable",
+          "release_value": null,
+          "release_precision": "unknown",
+          "source_url": "https://huggingface.co/Viggle/Viggle-Remake",
+          "categories": [
+            "other"
+          ],
+          "confidence": 0.7,
+          "publisher_relation": "attributed_party",
+          "attributed_party": "Viggle",
+          "novelty": "new_release",
+          "claim_kind": "availability",
+          "access_channel": "software_download",
+          "milestones": [
+            {
+              "claim_kind": "availability",
+              "source_excerpt": "ComfyUI custom nodes and ready-to-use workflows.",
+              "access_channel": "software_download",
+              "release_precision": "unknown",
+              "release_value": null
+            }
+          ],
+          "family_name": null,
+          "family_excerpt": null,
+          "lineage_evidence": []
+        }
+      ]
+    }
+  },
+  "chatr": {
+    "post": {
+      "tweet_id": "2122649361264132361",
+      "text": "🚨 An uncensored image model is out, weighing in at 4.4 GB\n\nQwen Image 2.1 Uncensored (Chatr Labs)\n\n→ 4.47 GB Q4_K_M GGUF\n→ Text-to-image generation\n→ Image editing\n→ ComfyUI support\n→ No access restrictions\n\nA compact and powerful option for local use.\n\n🔗 https://t.co/zivbfyiqLn",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/zivbfyiqLn",
+            "indices": [
+              256,
+              279
+            ],
+            "display_url": "huggingface.co/chatrlabs/Qwen…",
+            "expanded_url": "https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized"
+          }
+        ],
+        "symbols": [],
+        "hashtags": [],
+        "user_mentions": []
+      },
+      "author_handle": "itsawful911",
+      "created_at": "2026-11-17T11:13:39+00:00",
+      "brand_ids": [
+        "qwen"
+      ]
+    },
+    "receipt": {
+      "action": "classify",
+      "at": "2026-11-30T14:39:56.288208+09:00",
+      "post_id": "2122649361264132361",
+      "release_records": [
+        {
+          "model_name": "Qwen-Image-2.1-Uncensored-Omni-Quantized",
+          "source_excerpt": "Qwen Image 2.1 Uncensored (Chatr Labs)\n\n→ 4.47 GB Q4_K_M GGUF\n→ Text-to-image generation\n→ Image editing\n→ ComfyUI support\n→ No access restrictions\n\nA compact and powerful option for local use.\n\n🔗 https://t.co/zivbfyiqLn",
+          "brand_id": "qwen",
+          "organization_name": "Chatr Labs",
+          "organization_handle": null,
+          "candidate_repo_id": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+          "version": null,
+          "release_channel": "other",
+          "release_value": null,
+          "release_precision": "unknown",
+          "source_url": "https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+          "categories": [
+            "model-other"
+          ],
+          "confidence": 0.8,
+          "publisher_relation": "attributed_party",
+          "attributed_party": {
+            "organization_name": "Chatr Labs",
+            "organization_handle": null
+          },
+          "novelty": "new_release",
+          "claim_kind": "availability",
+          "access_channel": "weights",
+          "milestones": [],
+          "family_name": null,
+          "family_excerpt": null,
+          "lineage_evidence": [],
+          "source_excerpt_for_claim": "Qwen Image 2.1 Uncensored (Chatr Labs)\n\n→ 4.47 GB Q4_K_M GGUF",
+          "release_precision_for_claim": "unknown",
+          "release_value_for_claim": null
+        }
+      ]
+    }
+  },
+  "hy_nomas": {
+    "post": {
+      "tweet_id": "2113676827114053892",
+      "text": "🚀 Introducing Hy-Nomas: An Open Source Free-Form Interactive Video World Model\n\nKey Features:\n\n* Free-form interaction with text prompts and camera trajectories\n* Long-horizon generation with world memory\n* Lightweight LoRA adaptation for specialized domains such as robotics\n* Optimized for Inference on Consumer GPUs \n\nTest it and drop feedback anytime！\n\n🔗 Website:  https://t.co/5qYjoFhtQU \n💻 GitHub:https://t.co/uW5RiXbubG\n🤗 Hugging Face: https://t.co/okOLzAUGjR\n🎥 Demo:  https://t.co/0XgSfYccLa\n\n#Hy#WorldModels #VideoGeneration #GenerativeAI",
+      "entities": null,
+      "author_handle": "TencentHunyuan",
+      "created_at": "2026-10-23T17:00:00+00:00",
+      "brand_ids": [
+        "_unattributed",
+        "hunyuan"
+      ]
+    },
+    "receipt": null
+  },
+  "workforge": {
+    "post": {
+      "tweet_id": "2113196619667763211",
+      "text": "📢 Introducing WorkForge: a scalable framework that constructs verifiable training environments for long-horizon work agents from real-world resources.\n\nStarting from expert workflows, it builds authentic workspaces, extracts checkable facts, and derives tasks plus dual (programmatic + semantic) verifiers grounded in observable evidence.\n\n🚀 We scale to 16.7K environments across 40 professional domains covering 60 file types, enabling consistent gains on long-horizon work benchmarks as data volume and interaction horizon increase.\n\n📚Paper: https://t.co/HjswwiHhlv @zhang_leo54389 @ZoeyyyZhououou @Be1ong1 \n\n#Tencent Hy#AIAgents #WorkAgents #AgentTraining",
+      "entities": null,
+      "author_handle": "TencentHunyuan",
+      "created_at": "2026-10-22T09:11:50+00:00",
+      "brand_ids": [
+        "hunyuan"
+      ]
+    },
+    "receipt": {
+      "action": "classify",
+      "at": "2026-11-30T14:36:55.943175+09:00",
+      "post_id": "2113196619667763211",
+      "release_records": [
+        {
+          "model_name": "WorkForge",
+          "source_excerpt": "Introducing WorkForge: a scalable framework that constructs verifiable training environments for long-horizon work agents from real-world resources.",
+          "brand_id": "hunyuan",
+          "organization_name": "TencentHunyuan",
+          "organization_handle": "TencentHunyuan",
+          "candidate_repo_id": null,
+          "version": null,
+          "release_channel": "stable",
+          "release_value": null,
+          "release_precision": "unknown",
+          "source_url": "https://x.com/TencentHunyuan/status/2113196619667763211",
+          "categories": [
+            "other"
+          ],
+          "confidence": "high",
+          "publisher_relation": "source_author",
+          "attributed_party": null,
+          "novelty": "new_release",
+          "claim_kind": "release_report",
+          "access_channel": null,
+          "milestones": [],
+          "family_name": null,
+          "family_excerpt": null,
+          "lineage_evidence": []
+        }
+      ]
+    }
+  },
+  "gulliver": {
+    "post": {
+      "tweet_id": "2118346381815603386",
+      "text": "Today, we are releasing gulliver-1.0, a new experimental literary-prose LoRA adapter for Qwen/Qwen3.8-27B. This is not a standalone model, but a specialized layer designed to explore the texture and rhythm of historical prose.\n\nWe trained this adapter on a carefully curated dataset of 38.3 million tokens derived from 357 literary source records. The objective was author-conditioned prose continuation, not standard chat instruction tuning. This distinction is vital: gulliver-1.0 was built to mimic stylistic voice, not to answer questions or follow complex user prompts.\n\nThe corpus spans 21 distinct authors, ranging from the Victorian era to the early 20th century. You will find influences from Jane Austen, George Eliot, and Charles Dickens, alongside the distinct voices of Edgar Allan Poe, Herman Melville, and Oscar Wilde. By holding out 48 records, we ensured the model learned generalizable stylistic patterns rather than simply memorizing specific passages.\n\nWe are transparent about our limitations. gulliver-1.0 is an exploration, not a definitive solution. We have not established that it produces superior writing quality, nor do we guarantee reliable book-length generation or absolute originality. It is a tool for experimentation, intended to help writers and developers understand how specific stylistic nuances can be modeled and manipulated.\n\nThe adapter is released under the Apache-2.0 license, though you will need to provide the base Qwen weights separately. We encourage writers, researchers, and developers to download the model, test its boundaries, and share your findings. Your feedback is essential as we navigate this uncharted territory of creative machine learning.\n\nWe are excited to see what you create with gulliver-1.0. Please review the public model card for detailed information on data sources, training procedures, and loading instructions. This is our first step in understanding how artificial intelligence can engage with the literary tradition.\n\nTry it today at https://t.co/6dlkL3EZtN. We look forward to your thoughtful experiments and constructive critiques.",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/6dlkL3EZtN",
+            "indices": [
+              2011,
+              2034
+            ],
+            "display_url": "huggingface.co/metalloidlabs/…",
+            "expanded_url": "https://huggingface.co/metalloidlabs/gulliver-1.0"
+          }
+        ],
+        "symbols": [],
+        "hashtags": [],
+        "user_mentions": []
+      },
+      "author_handle": "prathamkode",
+      "created_at": "2026-11-05T14:15:09+00:00",
+      "brand_ids": [
+        "qwen"
+      ]
+    }
+  },
+  "ernie_base": {
+    "post": {
+      "tweet_id": "2118342822516437115",
+      "text": "Introducing ERNIE-5.5-Flash-Base, the pre-trained base of ERNIE 5.5 Flash before any mid- or post-training. The post-trained ERNIE 5.5 Flash is coming soon. \n• 280B total / 14B activated MoE \n• 33.5T pre-training tokens \n• 128K training context, 1M for fine-tuning and inference",
+      "entities": {
+        "urls": [],
+        "symbols": [],
+        "hashtags": [],
+        "user_mentions": []
+      },
+      "author_handle": "Baidu_ERNIE",
+      "created_at": "2026-11-05T14:01:00+00:00",
+      "brand_ids": [
+        "ernie",
+        "wenxin"
+      ]
+    }
+  },
+  "hyra": {
+    "post": {
+      "tweet_id": "2117198622022619399",
+      "text": "Introducing Hyra 2.0, the next evolution of Hunyuan Research Agent. 💡\n\nFrom solving problems to building reusable tools, models, and workflows that accelerate future discoveries.\n\nRead our perspective on the next chapter of AutoResearch:\n\nhttps://t.co/u2JSslKYai https://t.co/5oKmyK6R4c",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/u2JSslKYai",
+            "indices": [
+              239,
+              262
+            ],
+            "display_url": "hy.tencent.com/research/hyra2",
+            "expanded_url": "https://hy.tencent.com/research/hyra2"
+          }
+        ]
+      },
+      "author_handle": "TencentHunyuan",
+      "created_at": "2026-11-02T10:14:21+00:00",
+      "brand_ids": [
+        "hunyuan"
+      ]
+    }
+  },
+  "qwen_max": {
+    "post": {
+      "tweet_id": "2122623567674396990",
+      "text": "Qwen4-Max is now live on @LebrelAI. Come try agentic coding and show us what you build. 😎",
+      "entities": {
+        "user_mentions": [
+          {
+            "name": "LEBREL AI",
+            "id_str": "2093038029917036544",
+            "indices": [
+              25,
+              34
+            ],
+            "screen_name": "LebrelAI"
+          }
+        ]
+      },
+      "author_handle": "Alibaba_Qwen",
+      "created_at": "2026-11-17T09:31:09+00:00",
+      "brand_ids": [
+        "moonshot_kimi",
+        "qwen"
+      ]
+    }
+  }
+}

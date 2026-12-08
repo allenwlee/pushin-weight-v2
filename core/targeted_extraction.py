@@ -93,6 +93,26 @@ TargetedCall = Callable[[str, str, str, int], Mapping[str, Any] | str]
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 _MAX_RECORDS_PER_RESPONSE = 100
+_PULSE_RELEASE_CONTRACT = "model-release-extraction-v2"
+_PULSE_RELEASE_RECORDS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "records": {
+            "type": "array", "maxItems": _MAX_RECORDS_PER_RESPONSE,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "model_name": {"type": ["string", "null"]},
+                    "source_excerpt": {"type": "string"},
+                },
+                "required": ["model_name", "source_excerpt"],
+                # Categories, attribution and milestones are validated against the source by the writer.
+                "additionalProperties": True,
+            },
+        },
+    },
+    "required": ["records"], "additionalProperties": False,
+}
 PERSONNEL_FIELD_EVIDENCE_SCHEMA = "personnel-field-evidence/v1"
 _PERSONNEL_FIELD_EVIDENCE_VERSIONS = {
     "personnel-change-extraction-v3",
@@ -227,7 +247,7 @@ def build_targeted_extraction_calls(
         return {}
     telemetry_context = {"provider_host_class": provider_host_class(client)}
 
-    def build(role: str) -> TargetedCall:
+    def build(role: str, *, pulse_records: bool = False) -> TargetedCall:
         def call(system: str, user: str, model: str, max_tokens: int):
             started = time.monotonic()
             try:
@@ -237,6 +257,8 @@ def build_targeted_extraction_calls(
                     system=system,
                     messages=[{"role": "user", "content": user}],
                     timeout=timeout_seconds,
+                    **({"response_schema": _PULSE_RELEASE_RECORDS_SCHEMA,
+                        "response_schema_name": "product_release_records"} if pulse_records else {}),
                 )
             except LLMCallBudgetExhausted:
                 raise
@@ -290,7 +312,10 @@ def build_targeted_extraction_calls(
 
         return call
 
-    return {role: build(role) for role in roles}
+    calls = {role: build(role) for role in roles}
+    if "model_release_extraction" in roles and getattr(client, "request_profile", None) == "deepseek_0731":
+        calls[_PULSE_RELEASE_CONTRACT] = build("model_release_extraction", pulse_records=True)
+    return calls
 
 
 def _hash(value: Any) -> str:
@@ -1938,6 +1963,53 @@ def _persist_release_proposal(post, record, model_name, brand, candidate, dossie
         # every additional report as its own source claim.
 
 
+def _merge_corrected_version_dossier(post, current):
+    """A complete @handle + version in the same quotation supersedes its version-only reading."""
+    from core.classified_product_releases import _versioned_handle_name
+    from core.models import EventDossierClaim
+    from core.product_release_dossiers import _read_pulse_packet
+    from core.product_release_pipeline import merge_dossiers
+
+    finding = current["finding"]
+    name = finding.get("observed_name") or ""
+    handle, space, version = name.partition(" ")
+    if not space or not any(_versioned_handle_name(a["source_excerpt"], version, handle) == name
+                            for a in finding["assertions"]):
+        return
+    from core.event_dossiers import binding_reviews, unbound_review_q
+
+    previous = EventDossierClaim.objects.filter(
+        unbound_review_q("event_dossier_source__event_dossier__current_review"),
+        event_dossier_source__post=post,
+        event_dossier_source__event_dossier__merged_into__isnull=True,
+        scope_key__startswith="pulse-finding-v1:", source_archive__isnull=False,
+    ).exclude(event_dossier_source__event_dossier_id=current["dossier_id"]).select_related(
+        "source_archive", "event_dossier_source__event_dossier",
+    )
+    for anchor in previous:
+        prior = _read_pulse_packet(anchor)["finding"]
+        if prior["observed_name"] != version:
+            continue
+        def witness(row):
+            return {(a["source_locator"], a["source_excerpt"], a["claim_kind"], a.get("access_channel"))
+                    for a in row["assertions"]}
+        if (prior.get("observed_name") != version or witness(prior) != witness(finding)
+                or any(prior.get(k) != finding.get(k) for k in ("version", "variant", "category"))
+                or prior.get("brand_id") and finding.get("brand_id") and prior["brand_id"] != finding["brand_id"]):
+            continue
+        dossier = anchor.event_dossier_source.event_dossier
+        if (dossier.sources.exclude(post_id=post.pk).exists() or binding_reviews(dossier).exists()
+                or dossier.sources.filter(claims__reported_product__isnull=False).exists()
+                or dossier.sources.filter(claims__scope_key__startswith="pulse-finding-v1:").exclude(
+                    pk=anchor.event_dossier_source_id).exists()
+                or EventDossierClaim.objects.filter(event_dossier_source__event_dossier=dossier,
+                    scope_key__startswith="pulse-finding-v1:").exclude(scope_key=anchor.scope_key).exists()):
+            continue
+        merge_dossiers(dossier.pk, current["dossier_id"], actor="pulse-source-name",
+                       reason="Same release quotation includes the publisher handle immediately before this version.",
+                       guard_unreviewed_post=post.pk)
+
+
 def persist_pulse_release_projections(post, findings, version, *, reconcile=False):
     """Keep the existing rare-type and verification readers on the saved evidence."""
     from core.classified_product_releases import read_publication_findings
@@ -1945,6 +2017,10 @@ def persist_pulse_release_projections(post, findings, version, *, reconcile=Fals
 
     saved = {row["finding"]["finding_key"]: row for row in (read_publication_findings(post.pk, allow_pending=True) or [])}
     if reconcile:
+        for finding in findings:
+            current = saved.get(finding["finding_key"])
+            if current:
+                _merge_corrected_version_dossier(post, current)
         # These are projections of selected release claims. Keep the claims,
         # but retire projections that no longer represent the selected answer.
         keep_categories = {(f.get("brand_id"), f.get("brand_candidate_id"), f.get("category")) for f in findings}
@@ -2089,22 +2165,32 @@ _PERSISTERS = {
 }
 
 
+class _TargetedResponseError(ValueError):
+    """A bounded reason that can be recorded without retaining response text."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def _parse_response(
     value: Mapping[str, Any] | str,
 ) -> tuple[list[Mapping[str, Any]], dict[str, int]]:
     if isinstance(value, str):
         value = json.loads(value)
-    if not isinstance(value, Mapping) or set(value) - {"records", "usage"}:
-        raise ValueError(
-            "targeted response must contain only records and optional usage"
-        )
-    records = value.get("records")
-    if not isinstance(records, list) or not all(
-        isinstance(row, Mapping) for row in records
-    ):
-        raise ValueError("targeted response records must be an array of objects")
+    if not isinstance(value, Mapping):
+        raise _TargetedResponseError("type", "targeted response must be an object")
+    if "records" not in value:
+        raise _TargetedResponseError("missing_records", "targeted response must contain records")
+    if set(value) - {"records", "usage"}:
+        raise _TargetedResponseError("extra_fields", "targeted response must contain only records and optional usage")
+    records = value["records"]
+    if not isinstance(records, list):
+        raise _TargetedResponseError("records_type", "targeted response records must be an array of objects")
+    if not all(isinstance(row, Mapping) for row in records):
+        raise _TargetedResponseError("record_type", "targeted response records must be an array of objects")
     if len(records) > _MAX_RECORDS_PER_RESPONSE:
-        raise ValueError("targeted response has too many records")
+        raise _TargetedResponseError("too_many_records", "targeted response has too many records")
     usage = value.get("usage") if isinstance(value.get("usage"), Mapping) else {}
     return records, {
         "input_tokens": max(int(usage.get("input_tokens") or 0), 0),
@@ -2197,11 +2283,19 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
     if role == "model_release_extraction" and pulse_release:
         payload["context"] = release_context or []
         system += (
+            " Put model_name and source_excerpt inside each record. Use null for an unnamed offering."
+            ' A rumor or a model credited in a commit alone returns exactly {"records":[]}.'
+            " Keep a model name attached to its adjacent publisher handle when the rest is only a version."
+            " A fine-tune of an image or video generator is model-other. Mere hosting on another service is an availability update."
             " A suite announcement that mentions existing components is one release."
             " Include a component separately only when the source introduces it."
             " For each record supply source_excerpt as an exact quote identifying"
             " the offering and release, publisher_relation as source_author,"
-            " attributed_party or null, and novelty as new_release, historical_release,"
+            " attributed_party or null. For each offering distinguish the posting account from the"
+            " publisher named in its own release clause. If a reporter says that another organization"
+            " released the model, use attributed_party, copy its name and cited handle. Use null when"
+            " publisher attribution is unclear. Never infer the issuer from an incidental mention."
+            " Supply novelty as new_release, historical_release,"
             " availability_update or unresolved. The categories array must contain exactly one primary category."
             " For source-supported access, return claim_kind as availability and access_channel as"
             " api, weights, hosted_app, software_download, source_code, data_download or physical_product;"
@@ -2214,6 +2308,13 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
             " Supply lineage_evidence as a list of relationship_kind (new_version,"
             " finetune, adapter, quantized, merge), parent_observed_name and an exact"
             " source_excerpt containing both names. Use an empty list if absent."
+            " Copy full contiguous source sentences, including line breaks, so each main quote"
+            " contains the exact offering name. An explicitly introduced companion app is a"
+            " separate offering. Already integrated products are context. Version-only patches"
+            " are availability updates. A later report that named weights shipped on an earlier"
+            " day is a historical release or availability update. The account reporting the"
+            " news is not its issuer. If the only builder credit is @handle, copy the spelling"
+            " of that handle into organization_name and organization_handle."
         )
     if role == "model_release_extraction" and pulse_release and post.author_id:
         from core.models import BrandAccount
@@ -2225,7 +2326,7 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
             "author_description": post.author_description,
             "profile_bio": post.author_profile_bio,
             "observed_at": post.fetched_at.isoformat() if post.fetched_at else None,
-        }])
+        }], include_release_display_name=True)
         evidence["sources"] = [
             {**{key: value for key, value in source.items() if key != "observed_at"}, "text": source["text"][:2048]}
             for source in evidence["sources"]
@@ -2414,6 +2515,8 @@ def run_targeted_extractions(
             deferred.extend(roles[role_index:])
             break
         call = calls.get(role)
+        if role == "model_release_extraction" and release_persist is not None:
+            call = calls.get(_PULSE_RELEASE_CONTRACT, call)
         if call is None:
             failed.append(role)
             continue
@@ -2513,7 +2616,10 @@ def run_targeted_extractions(
             deferred.extend(roles[role_index:])
             break
         except Exception as exc:  # noqa: BLE001 - one failed role must not stop the cycle
-            error_code = type(exc).__name__[:128]
+            if isinstance(exc, _TargetedResponseError):
+                error_code = "release_response_" + exc.code if role == "model_release_extraction" else "ValueError"
+            else:
+                error_code = type(exc).__name__[:128]
             failed.append(role)
         calls_made += 1
         def record_superseded_attempt():

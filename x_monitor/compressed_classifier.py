@@ -5,8 +5,11 @@ available to offline replay; the runtime passes an explicit release vocabulary.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
+import os
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,20 +25,47 @@ from core.classification_contract import (
     PRODUCT_LABEL_KEYS,
     UNTRACKED_BRAND_PROMOTION_KEYS,
 )
-from core.product_release_findings import SCHEMA, FindingLimits, parse_release_findings
+from core.product_release_findings import (
+    MODEL_CATEGORIES,
+    SCHEMA,
+    FindingLimits,
+    apply_release_label_repairs,
+    expand_release_subjects,
+    explicitly_disclaims_release,
+    omit_shared_reference_urls,
+    personal_model_use_only,
+    release_label_repairs,
+    release_source_item_map,
+    release_source_items,
+    select_supported_release_findings,
+    source_reference_choices,
+    speculative_use_only,
+)
+from core.release_reporting_windows import (
+    reporting_question,
+    reporting_scope,
+    reporting_window,
+)
 from monitor.promotion_subject_matcher import PromotionSubjectMatcher
 from x_monitor import attribution as parser
 from x_monitor.compressed_classifier_prompts import (
     CHANNEL_MEANINGS,
     EXTRACTION,
+    LIST_RELEASE_EXTRACTION,
     META_IDENTITY_QUESTIONS,
     QUESTIONS,
     RELEASE_EXTRACTION,
+    RELEASE_PROMPT_REVISION,
     RULES,
     STANCE_CRITERIA,
 )
-from x_monitor.deepinfra import DEEPSEEK_0731_MODEL, DeepInfraChatCompletionsClient
-from x_monitor.jev_classifier import MODEL
+from x_monitor.deepinfra import (
+    DEEPSEEK_0731_MODEL,
+    DeepInfraChatCompletionsClient,
+    DeepInfraPermanentError,
+    DeepInfraRetryableError,
+)
+from x_monitor.jev_classifier import MODEL, JevPermanentError, JevRetryableError
 
 PROFILE = "compressed8_pulse_v1"
 REVISIONS = COMPRESSED_CLASSIFIER_REVISIONS
@@ -49,9 +79,26 @@ PROMOTION_KEYS = UNTRACKED_BRAND_PROMOTION_KEYS
 POST_QUESTIONS = ("untracked_pitch", "promotion:spam", "promotion:scam", "promotion:crypto", "promotion:unauthorized")
 # Structural safeguards only; these do not select quality/spend acceptance.
 RELEASE_LIMITS = FindingLimits(max_findings=8, max_assertions=8, max_text_chars=4096)
+logger = logging.getLogger(__name__)
 
 def norm(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().strip(' "\'').split())
+
+
+def _release_stage_summary(rows):
+    """Correlate offering labels across staging boundaries without logging text."""
+    if not isinstance(rows, (list, tuple)):
+        return None
+    offerings = []
+    for row in rows[:RELEASE_LIMITS.max_findings]:
+        if not isinstance(row, dict) or not isinstance(row.get("observed_name"), str):
+            offerings.append(None)
+            continue
+        label = [row.get(field) for field in ("observed_name", "version", "variant")]
+        keys = [norm(value) if isinstance(value, str) else "" for value in label]
+        offerings.append(hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:16])
+    return {"count": len(rows), "offerings": offerings}
+
 
 def sources(state):
     result = [{'id': 'post', 'text': state['source_text'], 'author': state.get('author_handle')}]
@@ -68,16 +115,21 @@ def sources(state):
                 result.append({'id': f'context_{i}', 'text': row['text'], 'author': row.get('author_handle')})
     return result
 
+
+def _source_passages(state):
+    return {source["id"]: source["text"] for source in sources(state)}
+
+
 def entities(document, state, matcher):
     """Discard invalid individual entries, retaining exact provenance and errors."""
-    source_map = {s['id']: s['text'] for s in sources(state)}
+    source_map = release_source_item_map(_source_passages(state), RELEASE_LIMITS.max_findings)
     rows, errors, seen = [], [], set()
     if not isinstance(document, dict) or not isinstance(document.get('entities'), list):
         return [], ['invalid_entity_list']
     for i, row in enumerate(document['entities']):
         if not isinstance(row, dict) or any(not isinstance(row.get(k),str) or not row[k].strip() for k in ('name','source','evidence')):
             errors.append(f'{i}:invalid_fields'); continue
-        text = source_map.get(row['source'], '')
+        locator, text = source_map.get(row['source'], (row['source'], ''))
         # Exact text or whitespace-only normalization; never paraphrase repair.
         evidence = row['evidence']
         match = re.search(r'\s+'.join(re.escape(s) for s in evidence.split()), text)
@@ -86,6 +138,7 @@ def entities(document, state, matcher):
         if norm(row['name']) in seen:
             continue
         seen.add(norm(row['name']))
+        row = {**row, "source": locator}
         matched = matcher.match({'name':row['name']})
         identities = list(matched.owners) if matched else []
         rows.append({'name':row['name'], 'source':row['source'], 'evidence':match.group(),
@@ -130,10 +183,20 @@ def make_extraction_request(case, *, release_channels=None, max_tokens=parser.CL
         if any(code not in CHANNEL_MEANINGS for code in release_channels):
             raise ValueError("unsupported_release_channel_vocabulary")
         system = system.replace("No classifications, owners or explanations.", "No inferred owners or explanations.")
-        system += RELEASE_EXTRACTION
+        primary_items = False
+        for source_row in packet["sources"]:
+            sections = release_source_items(source_row["text"])
+            if 0 < len(sections) <= RELEASE_LIMITS.max_findings:
+                primary_items |= source_row["id"] == "post"
+                del source_row["text"]
+                source_row["items"] = [{"id": f"{source_row['id']}#{index}", "text": section}
+                                       for index, section in enumerate(sections)]
+        system += LIST_RELEASE_EXTRACTION if primary_items else RELEASE_EXTRACTION
         packet["access_channels"] = {code: CHANNEL_MEANINGS[code] for code in release_channels}
         packet["source_published_at"] = case.get("source", {}).get("created_at")
         packet["limits"] = {"findings": RELEASE_LIMITS.max_findings, "assertions_per_finding": RELEASE_LIMITS.max_assertions}
+        if state.get("release_reference_links"):
+            packet["post_links"] = source_reference_choices(state["release_reference_links"], RELEASE_LIMITS.max_assertions)
     client = DeepInfraChatCompletionsClient(api_key="offline", model=DEEPSEEK_0731_MODEL, request_profile="deepseek_0731")
     return client.build_request(
         system=system,
@@ -172,7 +235,7 @@ def _prepare(state, rows, errors):
     }
     for key in ("china_national_stance", "us_national_stance"):
         questions[key].update(type="choice", criteria=dict(STANCE_CRITERIA))
-    compact = {k: v for k, v in state.items() if k != "tracked_brands"}
+    compact = {k: v for k, v in state.items() if k not in {"tracked_brands", "release_reference_links"}}
     compact["entities"] = [
         {"name": r["name"], "possible_tracked_owners": r["catalog_matches"], "match_kind": r["match_tier"]}
         for r in rows
@@ -270,18 +333,81 @@ def _umbrella(request, state, targets, question_map):
     )
 
 
+def _release_verifier_findings(findings):
+    # Give the verifier literal evidence. The extractor's proposed chronology and paraphrase
+    # can introduce "new" or "now" into an otherwise timeless description.
+    evidence = []
+    for finding in findings:
+        if "change_kind" in finding:
+            finding = {k: v for k, v in finding.items() if k not in {"novelty", "change_kind"}}
+            finding["assertions"] = [{k: v for k, v in fact.items() if k != "assertion_text"}
+                                     for fact in finding["assertions"]]
+        evidence.append(finding)
+    return evidence
+
+
+# These terms only nominate an independent source-role question. They never veto an offering.
+_GOVERNANCE_TERMS = re.compile(
+    r"\b(?:polic(?:y|ies)|rules|guidelines|r[eè]gles|reglas|pol[ií]ticas|richtlinien|yönergeler|politikalar)\b|"
+    r"(?:平台规定|平台規定|内容政策|內容政策|方針|ガイドライン|利用規約|운영정책|سياسات|قواعد)", re.IGNORECASE,
+)
+
+
+def _review_policy_actor(finding):
+    # A changed price, allowance or access condition can be expressed as terms in any language.
+    if finding.get("change_kind") == "terms":
+        return True
+    name = finding.get("observed_name")
+    return bool(name and any(name in line and _GOVERNANCE_TERMS.search(line)
+                             for fact in finding["assertions"] for line in fact["source_excerpt"].splitlines()))
+
+
 def _release_questions(request, findings, targets):
-    request["state"]["release_findings"] = findings
+    request["state"]["release_findings"] = _release_verifier_findings(findings)
     for index, finding in enumerate(findings):
         prefix = f"release:{index}"
+        if _review_policy_actor(finding):
+            request["questions"][prefix + ":policy_actor_only"] = {
+                "type": "noul", "instructions": (
+                    f"In the supplied source for release_findings[{index}], is {finding['observed_name']!r} acting only as "
+                    "the organization making or enforcing rules about what other people may publish, label, promote "
+                    "or distribute? A change to enforcement or recommendation eligibility can be real without a product "
+                    "being released. Answer yes only when this is all that changed for this subject. An eponymous service "
+                    "can independently ship a usable feature (including a moderation tool), grant customer access, or change "
+                    "a subscription price, allowance or license; answer no when the source actually reports that product change. "
+                    "Apply the predicate to this precise source item and subject. Distinguish imposing a rule from shipping a tool."
+                ),
+            }
+        if "change_kind" in finding:
+            request["questions"][prefix + ":change_basis"] = {
+                "type": "choice",
+                "instructions": (
+                    f"Looking only at the supplied original source and the literal excerpts of release_findings[{index}], "
+                    f"what is the basis for reporting a change to {finding['observed_name']!r}? "
+                    "Use the predicate applied to this subject, including the item's own header. A quoted ad can "
+                    "describe ongoing availability without announcing a change; a demo does not make it newly available."
+                ),
+                "criteria": {
+                    "stated_change": "An explicit introduction, named product announcement, addition/removal of access, shipped feature or a revision of terms. Includes concrete past transitions.",
+                    "standing_description": "The source describes what already exists, a demo, current policy, existing product abilities or a plan's current benefits without a change.",
+                    "roadmap": "A goal, wishlist or future program of work without a definite, offering-specific release announcement.",
+                    "other_subject": "The source describes a change to a different offering, e.g. vendor plan charges for use of this implementation, or the literal evidence is insufficient.",
+                },
+            }
         request["questions"][prefix + ":novelty"] = {
-            "type": "choice", "instructions": f"For release_findings[{index}], what does the visible source establish? Do not infer unseen sources or use post date as release date.",
+            "type": "choice", "instructions": (
+                f"What actual milestone does the cited source establish for {finding['observed_name']!r} "
+                f"itself in release_findings[{index}]? Check its own changed availability, functionality or terms. "
+                "For new distribution choose the offering added. For changed prices/limits choose the plan. "
+                "A demonstration, standing offer or policy restatement, and a future program of work do not establish "
+                "a release even with 'launch' rhetoric. A concrete historical change is valid without a date."
+            ),
             "criteria": {
                 "new_release": "This specific product/version/preview is reported newly released or introduced. An existing component merely named within a suite launch is not a separate release; a component explicitly introduced in that same announcement is.",
                 "historical_release": "A real earlier release is reported, including a recap; database presence is unknown.",
-                "availability_update": "Access/distribution/weights/API or another milestone of an existing product; no new product established.",
+                "availability_update": "A reported change to an existing offering, including a shipped fix, integration, added or removed feature access, distribution, price, quota or billing terms.",
                 "unresolved": "A plausible release claim remains uncertain, unnamed, rumored or future.",
-                "nonrelease": "No product release/access milestone claim: ordinary use, opinion, lineup, comparison, joke or unrelated item.",
+                "nonrelease": "No concrete release or change is established for this subject. Includes demos using an already available product, unchanged terms, roadmaps, ordinary use, comparisons, and sales pitches.",
             },
         }
         request["questions"][prefix + ":category"] = {
@@ -289,7 +415,16 @@ def _release_questions(request, findings, targets):
             "criteria": {"model-llm": "A language model itself",
                          "model-other": "A model itself, such as an image, audio or embedding model; an application feature using a model is not itself evidence of a model",
                          "agent": "Agent product", "harness": "Agent/model harness or orchestration tooling",
-                         "other": "Other product or feature, including hardware and application features", "unknown": "Insufficient evidence"},
+                         "other": "Other product, including software, application features, subscriptions, services, documents and hardware", "unknown": "Insufficient evidence"},
+        }
+        request["questions"][prefix + ":application_supported"] = {
+            "type": "noul",
+            "instructions": (
+                f"Does the supplied source identify {finding['observed_name']!r} itself as an "
+                "application, end-user feature or subscription service, such as a tool for dictation and drafting? "
+                "Use evidence for this named offering. Do not count an application it powers, "
+                "a demo of the model, a model's abilities, or an API serving that model."
+            ),
         }
         for brand in targets:
             request["questions"][prefix + ":concerns:" + brand] = {
@@ -331,7 +466,7 @@ def build_jev(case, extraction_document, *, release_channels=None):
                 request["questions"][actual] = question
                 mapping[key] = actual
             question_map[brand] = mapping
-    source_map = {source["id"]: source["text"] for source in sources(state)}
+    source_map = _source_passages(state)
     bindings = []
     for row in rows:
         if row["tracked"]:
@@ -365,18 +500,57 @@ def build_jev(case, extraction_document, *, release_channels=None):
     }
     _umbrella(request, state, targets, question_map)
     findings, release_error = None, None
+    release_stages = None
     if release_channels is not None:
+        release_packet = document.get("release_findings") if isinstance(document, dict) else None
+        release_packet = expand_release_subjects(release_packet, source_map, RELEASE_LIMITS)
+        validation_issues = [] if os.environ.get("X_MONITOR_DEPLOYMENT_ENVIRONMENT") == "staging" else None
         try:
-            findings = parse_release_findings(
-                document.get("release_findings") if isinstance(document, dict) else None,
+            findings = select_supported_release_findings(
+                release_packet,
                 source={"kind": "post", "id": str(case["case_id"])}, passages=source_map,
-                allowed_channels=release_channels, limits=RELEASE_LIMITS,
+                allowed_channels=release_channels, limits=RELEASE_LIMITS, validation_issues=validation_issues,
+                reference_links=state.get("release_reference_links"),
             )
         except (TypeError, ValueError):
             release_error = "invalid_release_findings"
+        if validation_issues is not None:
+            raw_findings = release_packet.get("findings") if isinstance(release_packet, dict) else None
+            release_stages = {
+                "extracted": _release_stage_summary(raw_findings),
+                "validated": _release_stage_summary(findings),
+                "validation_issues": validation_issues,
+            }
         if findings is not None:
             _release_questions(request, findings, targets)
+            cited_urls = {ref["url"] for finding in findings for ref in finding.get("reference_evidence", ())}
+            if cited_urls:
+                choices = source_reference_choices(state["release_reference_links"], RELEASE_LIMITS.max_assertions)
+                request["state"]["post_links"] = [row for row in choices if row["url"] in cited_urls]
             for index, finding in enumerate(findings):
+                for rel_index, relation in enumerate(finding.get("relationship_evidence", ())):
+                    request["questions"][f"release:{index}:relationship:{rel_index}:supported"] = {
+                        "type": "noul", "instructions": (
+                            f"Does the full quoted passage for release_findings[{index}].relationship_evidence[{rel_index}] "
+                            f"explicitly support this exact direction: {finding['observed_name']!r} "
+                            f"{relation['relationship_kind']} {relation['related_name']!r}? "
+                            "available_on/removed_from point from offering to host or plan; hosts/removes_access_to "
+                            "point back from host or plan to offering; tier_of from tier to plan, documents from "
+                            "document to subject, runs from software or recipe to the thing it executes. "
+                            "Reject a mere co-mention, inferred ownership, reversed endpoints or a sibling's change."
+                        ),
+                    }
+                for ref_index, reference in enumerate(finding.get("reference_evidence", ())):
+                    request["questions"][f"release:{index}:reference:{ref_index}:supported"] = {
+                        "type": "noul", "instructions": (
+                            f"Does the primary post connect the exact linked {reference['role']} to "
+                            f"{finding['observed_name']!r} in release_findings[{index}].reference_evidence[{ref_index}]? "
+                            "Check the excerpt, the saved link destination and its role. Require the offering's own "
+                            "document, project, specific change, or access page as claimed. Reject a sibling, featured "
+                            "model, generic homepage, media, comparison, or background citation. The URL is metadata; "
+                            "no linked content was fetched."
+                        ),
+                    }
                 for relation_index, relation in enumerate(finding["lineage_evidence"]):
                     request["questions"][f"release:{index}:lineage:{relation_index}:supported"] = {
                         "type": "noul", "instructions": (
@@ -433,11 +607,33 @@ def build_jev(case, extraction_document, *, release_channels=None):
                                     "alone do not identify the publisher."
                                 ),
                             }
+    bounds = _context_limits(request)
+    for field, marker in (("relationship_evidence", ":relationship:"), ("reference_evidence", ":reference:")):
+        if bounds["context_valid"] or not any(field in finding for finding in findings or ()):
+            continue
+        # Preserve previously fitting evidence when an additional optional question set exceeds Jev's ceiling.
+        if field == "reference_evidence":
+            request["state"].pop("post_links", None)
+        findings = tuple({key: value for key, value in finding.items() if key != field} for finding in findings)
+        request["state"]["release_findings"] = _release_verifier_findings(findings)
+        request["questions"] = {key: question for key, question in request["questions"].items() if marker not in key}
+        bounds = _context_limits(request)
+    if bounds["context_valid"] and findings and case.get("source", {}).get("created_at"):
+        windows = {
+            f"release:{i}:reporting_window": reporting_question(scope, finding["observed_name"])
+            for i, finding in enumerate(findings)
+            if (scope := reporting_scope(state["source_text"], finding, "post")) is not None
+        }
+        if windows:
+            with_windows = {**request, "questions": {**request["questions"], **windows}}
+            window_bounds = _context_limits(with_windows)
+            if window_bounds["context_valid"]:
+                request, bounds = with_windows, window_bounds
     metadata = {"target_brands": targets, "question_map": question_map, "bindings": bindings,
                 "missing_subject_question": missing, "extraction_rows": rows, "extraction_errors": errors,
                 "original_question_count": 52, "question_count": len(request["questions"]),
                 "catalog_revision": matcher.revision, "release_findings": findings,
-                "release_error": release_error, **_context_limits(request)}
+                "release_error": release_error, "release_stages": release_stages, **bounds}
     return {"request": request, "metadata": metadata}
 
 
@@ -678,7 +874,12 @@ def finish(case, prepared, raw_jev_document):
     by_brand = {}
     identity_vetoes = {}
     errors = []
-    invalid = [key for key, answer in decoded.items() if not answer["valid"]]
+    # The milestone can be supported while type and issuer remain pending.
+    optional = {f"release:{index}:{field}"
+                for index in range(len(meta.get("release_findings") or ()))
+                for field in ("category", "application_supported", "issuer_supported", "change_basis", "reporting_window", "policy_actor_only")}
+    optional.update(key for key in prepared["request"]["questions"] if ":reference:" in key or ":relationship:" in key)
+    invalid = [key for key, answer in decoded.items() if not answer["valid"] and key not in optional]
     if invalid:
         errors.append("invalid_jev_answers")
     if extra:
@@ -696,20 +897,35 @@ def finish(case, prepared, raw_jev_document):
     if meta.get("release_error"):
         errors.append(meta["release_error"])
     release_valid = (findings is not None and not meta.get("release_error") and meta["context_valid"]
-                     and all(answer["valid"] for key, answer in decoded.items() if key.startswith("release:")))
+                     and not any(key.startswith("release:") for key in invalid))
     if findings is not None and not release_valid:
         errors.append("release_questions_invalid")
     if release_valid:
+        passages = _source_passages(state)
         for index, finding in enumerate(findings):
             prefix = f"release:{index}"
             novelty = decoded[prefix + ":novelty"]["assigned"]
             category = decoded[prefix + ":category"]["assigned"]
-            if novelty == "nonrelease":
+            policy = decoded.get(prefix + ":policy_actor_only")
+            if (
+                novelty == "nonrelease"
+                or (policy is not None and policy["assigned"] is not False)
+                or ("change_kind" in finding and decoded[prefix + ":change_basis"]["assigned"] != "stated_change")
+                or explicitly_disclaims_release(finding)
+                or personal_model_use_only(finding, passages)
+                or (novelty == "unresolved" and speculative_use_only(finding, passages))
+            ):
                 continue
+            if category in MODEL_CATEGORIES:
+                application = decoded[prefix + ":application_supported"].get("p_yes")
+                if application is None or application == 0.5:
+                    category = "unknown"
+                elif application > 0.5:
+                    category = "other"
             issuer = finding.get("issuer_evidence")
             # An exact tie supplies no affirmative issuer evidence. Keep the
             # release itself; downstream ownership still needs account evidence.
-            if issuer is not None and decoded[prefix + ":issuer_supported"]["p_yes"] <= 0.5:
+            if issuer is not None and decoded[prefix + ":issuer_supported"].get("p_yes", 0.0) <= 0.5:
                 issuer = None
             family = finding.get("family_evidence")
             if family is not None and decoded[f"{prefix}:family_supported"]["p_yes"] <= 0.5:
@@ -729,8 +945,27 @@ def finish(case, prepared, raw_jev_document):
                         "lineage_evidence": lineage, "family_evidence": family,
                         "brand_id": publishers[0] if len(publishers) == 1 else None,
                         "category": None if category == "unknown" else category}
+            selected.pop("change_kind", None)
+            clock_vote = decoded.get(f"{prefix}:reporting_window")
+            if clock_vote and clock_vote.get("valid") and (clock_vote.get("selected_probability") or 0) > 0.5:
+                window = reporting_window(
+                    finding, state["source_text"], "post", clock_vote["assigned"], case["source"].get("created_at"),
+                )
+                if window:
+                    selected["reporting_window"] = window
             if selected_profile is not None:
                 selected["publisher_profile"] = selected_profile
+            for field, label in (("reference_evidence", "reference"), ("relationship_evidence", "relationship")):
+                if field not in selected:
+                    continue
+                confirmed = [
+                    row for item_index, row in enumerate(finding[field])
+                    if (decoded[f"{prefix}:{label}:{item_index}:supported"].get("p_yes") or 0) > 0.5
+                ]
+                if confirmed:
+                    selected[field] = confirmed
+                else:
+                    del selected[field]
             selected_findings.append(selected)
             for brand in targets:
                 if brand != "_unattributed" and decoded[prefix + ":concerns:" + brand]["assigned"] is not True:
@@ -859,15 +1094,24 @@ def finish(case, prepared, raw_jev_document):
     if promotion_unresolved:
         publication["promotion_unresolved"] = True
     if release_valid:
+        omit_shared_reference_urls(selected_findings)
         publication["release_findings"] = tuple(selected_findings)
         publication["release_findings_version"] = SCHEMA
         publication["release_independent_valid"] = True
+    release_stages = meta.get("release_stages")
+    if release_stages is not None:
+        release_stages = {
+            **release_stages,
+            "selected": _release_stage_summary(publication.get("release_findings")),
+            "selection": "completed" if release_valid else meta.get("release_error") or "release_questions_invalid",
+        }
     return {"by_brand_fields": by_brand, "post_promotions": promotions, "promoted_subjects": subjects,
             "bound_post_promotions": bound_promotions, "bound_evidence": evidence_records,
             "extraction_rows": rows, "extraction_errors": extraction_errors,
             "contract_valid": not errors, "contract_errors": errors, "decoded": decoded,
             "invalid_answer_ids": invalid, "extra_answer_ids": extra,
-            "parsed_roles": parsed, "role_documents": role_documents, "publication_result": publication}
+            "parsed_roles": parsed, "role_documents": role_documents, "publication_result": publication,
+            "release_stages": release_stages}
 
 def run_case(case, call, *, release_channels=None, max_tokens=parser.CLASSIFIER_MAX_TOKENS):
     """call(provider, request, stage) owns accounting and transport; never retry."""
@@ -875,14 +1119,238 @@ def run_case(case, call, *, release_channels=None, max_tokens=parser.CLASSIFIER_
     return _run_prepared_case(case, request, call, release_channels=release_channels)
 
 
+def _add_uncovered_releases(case, extraction, result, call, channels, output_limit):
+    from core.linked_release_reports import (
+        linked_publication_packet,
+        quoted_platform_updates,
+    )
+    from core.product_release_numbered_software import (
+        CONNECTION_QUESTIONS,
+        numbered_packet,
+        review_numbered_software,
+        reviewed_numbered_context,
+        same_unnumbered_creator,
+    )
+    from core.release_reporting_windows import exclusive_offer_packet
+    from x_monitor.deferred_inference import DeferredRequestPending
+    from x_monitor.release_coverage import (
+        coverage_packet,
+        coverage_request,
+        reported_hosts,
+        review_source_events,
+    )
+
+    publication = result["publication_result"]
+    selected = publication.get("release_findings") or ()
+    if not channels or not isinstance(extraction, dict) or len(selected) >= RELEASE_LIMITS.max_findings:
+        return
+    passages = _source_passages(case["state"])
+    links = case["state"].get("release_reference_links", {})
+    packet = linked_publication_packet(passages["post"], links, selected, RELEASE_LIMITS, channels, extraction.get("release_findings"))
+    numbered = None if packet else numbered_packet(case["state"], extraction, selected, RELEASE_LIMITS)
+    if numbered:
+        packet = numbered[1]
+    offer = None if packet else exclusive_offer_packet(passages["post"], selected, RELEASE_LIMITS)
+    if offer:
+        packet = offer
+    hosts = {} if packet else reported_hosts(passages, selected)
+    declared_reference = (packet["findings"][0].get("reference_evidence") or [{}])[0] if packet else {}
+    quoted = quoted_platform_updates(passages, case["state"].get("context"), selected,
+                                     RELEASE_LIMITS.max_findings - len(selected)) if not packet else []
+    try:
+        if not packet:
+            request = coverage_request(passages, selected, extraction.get("release_findings"), RELEASE_LIMITS, output_limit, links,
+                                       hosts=hosts)
+            if request:
+                raw = call("ds", request, "release_coverage")
+                result["request_stages"].append("release_coverage")
+                packet = coverage_packet(parse_extraction_response(raw), passages, selected, RELEASE_LIMITS, hosts=hosts,
+                                         entities=extraction.get("entities"))
+            if quoted:
+                base = list((packet or {}).get("findings", ()))
+                names = {f["observed_name"].casefold() for f in base}
+                remaining = RELEASE_LIMITS.max_findings - len(selected) - len(base)
+                additional = [f for f in quoted if f["observed_name"].casefold() not in names]
+                base.extend(additional[:remaining])
+                packet = {"schema": SCHEMA, "findings": base}
+            if not packet:
+                return
+        supplement = build_jev(case, {**extraction, "release_findings": packet}, release_channels=channels)
+        if not supplement["metadata"].get("release_findings") or supplement["metadata"].get("release_error"):
+            return
+        full = supplement["request"]
+        verification = {**full, "questions": {k: q for k, q in full["questions"].items() if k.startswith("release:")}}
+        if declared_reference.get("role") == "publication":
+            # The linked paper is the offering on this question. The model described inside it has an independent milestone.
+            qid = "release:0:novelty"
+            original = verification["questions"][qid]
+            verification["questions"][qid] = {
+                **original,
+                "instructions": "Did the author issue the identified document itself in the supplied post? "
+                                "Assess its title, the author’s statement and the directly attached PDF. "
+                                "The model or service discussed inside it has its own separate release status.",
+                "criteria": {**original["criteria"],
+                             "new_release": "The author directly presents or publishes the named report or paper itself as a public attachment.",
+                             "historical_release": "The author explicitly recounts their earlier publication of this document.",
+                             "nonrelease": "The author merely reads, cites, recommends or discusses an existing document, or offers no document."},
+            }
+        if not declared_reference:
+            review_source_events(verification, supplement["metadata"]["release_findings"], passages, hosts=hosts)
+            for i, candidate in enumerate(supplement["metadata"]["release_findings"]):
+                if any(q["observed_name"] == candidate["observed_name"] for q in quoted):
+                    for suffix in ("novelty", "change_basis"):
+                        question = verification["questions"][f"release:{i}:{suffix}"]
+                        question["instructions"] += (
+                            " Read the dated or attributed statement in the original quote. Did this exact named receiving "
+                            "platform acquire a capability through a completed integration? Distinguish an existing product's "
+                            "shipped change from a contributor's work, a proposal or a platform used without change."
+                        )
+        if numbered:
+            review_numbered_software(verification, numbered[0])
+        if not verification["questions"] or not _context_limits(verification)["context_valid"]:
+            return
+        response = call("jev", verification, "release_coverage_validation")
+        result["request_stages"].append("release_coverage_validation")
+    except DeferredRequestPending:
+        raise
+    except (parser.LLMCallBudgetExhausted, TimeoutError, DeepInfraPermanentError, DeepInfraRetryableError,
+            JevPermanentError, JevRetryableError):
+        # An optional supplemental pass degrades silently; the paid primary
+        # classification already in `result` is kept.
+        return
+    answers = response.get("answers") if isinstance(response, dict) else None
+    if not isinstance(answers, dict) or set(answers) - set(verification["questions"]):
+        return
+    supplement["metadata"]["context_valid"] = True
+    base_response = {**response, "answers": {k: v for k, v in answers.items() if k in full["questions"]}}
+    confirmed = finish(case, supplement, base_response)["publication_result"]
+    if not confirmed.get("release_independent_valid"):
+        return
+    added = [
+        finding for finding in confirmed["release_findings"]
+        if finding["novelty"] in {"new_release", "historical_release", "availability_update"}
+        and (not numbered or (finding.get("observed_name") == numbered[0].name and finding.get("category") in {"other", "harness"}))
+        and (finding.get("observed_name") not in hosts or
+             (finding["novelty"] == "availability_update" and finding.get("category") in {"other", "harness"}))
+        and (finding.get("reference_evidence") if declared_reference else finding.get("category"))
+    ]
+    if added:
+        if numbered:
+            selected = [f for f in selected if not same_unnumbered_creator(f, numbered[0])]
+            votes = _decode(response, verification)[0]
+            checked = all((votes.get(key) or {}).get("assigned") is True for key in CONNECTION_QUESTIONS)
+            added = [reviewed_numbered_context(f, case["case_id"], numbered[0], checked, votes=votes) for f in added]
+        publication["release_findings"] = (*selected, *added)
+        publication["release_findings_version"] = SCHEMA
+        publication["release_independent_valid"] = True
+        if not publication.get("release_overflow_deferred"):
+            # When the primary release questions overflowed, the primary findings are
+            # still missing: the supplemental additions are published but the post
+            # stays release-unresolved so the release-only retry recovers them.
+            publication.pop("release_unresolved", None)
+        if result.get("release_stages") is not None:
+            result["release_stages"]["selected"] = _release_stage_summary(publication["release_findings"])
+
+
+def _complete_subscription_terms(case, result, call, output_limit):
+    from x_monitor.deferred_inference import DeferredRequestPending
+    from x_monitor.release_subscription_terms import (
+        apply_details,
+        detail_request,
+        prepare_details,
+    )
+
+    publication = result["publication_result"]
+    findings = publication.get("release_findings") or ()
+    passages = _source_passages(case["state"])
+    request = detail_request(passages, findings, output_limit)
+    if request is None:
+        return
+    try:
+        proposal = parse_extraction_response(call("ds", request, "release_details"))
+        result["request_stages"].append("release_details")
+        updates, questions = prepare_details(proposal, passages, findings, RELEASE_LIMITS)
+        if not questions:
+            return
+        verification = {"model": MODEL, "state": {"original_sources": passages, "proposed_details": updates}, "questions":questions}
+        if not _context_limits(verification)["context_valid"]:
+            return
+        response = call("jev", verification, "release_details_validation")
+        result["request_stages"].append("release_details_validation")
+    except DeferredRequestPending:
+        raise
+    except (parser.LLMCallBudgetExhausted, TimeoutError, DeepInfraPermanentError, DeepInfraRetryableError,
+            JevPermanentError, JevRetryableError):
+        return
+    answers = response.get("answers") if isinstance(response, dict) else None
+    if not isinstance(answers, dict) or set(answers) - set(questions):
+        return
+    decoded, _ = _decode(response, verification)
+    try:
+        publication["release_findings"] = apply_details(case["case_id"], findings, updates, decoded, RELEASE_LIMITS)
+    except (ValueError, TypeError):
+        # A detail that the finding contract rejects (for example a plan family whose
+        # spelling differs from the quoted line) is dropped; the primary findings stand.
+        return
+
+
 def _run_prepared_case(case, request, call, *, release_channels, retry_release_only=False):
-    extraction = call("ds", request, "extraction")
+    try:
+        extraction = call("ds", request, "extraction")
+    except DeepInfraPermanentError as exc:
+        if not release_channels or str(exc) != "deepinfra_response_content_invalid":
+            raise
+        # A malformed feed answer proves no negative release decision. A separate positive
+        # source judgment can still be saved while the ordinary feed retains the original failure.
+        prepared = build_jev(case, {}, release_channels=release_channels)
+        result = finish(case, prepared, {})
+        result["request_stages"] = ["extraction"]
+        _add_uncovered_releases(case, {}, result, call, release_channels, request["max_tokens"])
+        if not result["publication_result"].get("release_findings"):
+            raise
+        _complete_subscription_terms(case, result, call, request["max_tokens"])
+        result["publication_result"]["valid"] = False
+        result["contract_valid"] = False
+        result["contract_errors"].append("invalid_primary_extraction")
+        return result
+    stages = ["extraction"]
+    if release_channels is not None:
+        extraction = parse_extraction_response(extraction)
+        packet = extraction.get("release_findings") if isinstance(extraction, dict) else None
+        repairs = release_label_repairs(packet, _source_passages(case["state"]), RELEASE_LIMITS)
+        if repairs:
+            from x_monitor.deferred_inference import DeferredRequestPending
+
+            client = DeepInfraChatCompletionsClient(api_key="offline", model=DEEPSEEK_0731_MODEL, request_profile="deepseek_0731")
+            fields = {str(i): {"proposal": row["proposed"], "action": row["action"], "passage": row["passage"],
+                               "role": "changed offering" if row["field"] == "subjects" else "named counterpart"}
+                      for i, row in enumerate(repairs)}
+            repair_request = client.build_request(
+                system=("Resolve only these already reported roles from their original passages. "
+                        "Return {\"labels\":{\"0\":\"exact local name or null\"}}. "
+                        "Copy one contiguous literal offering or tier name from the passage. Omit separated owners, "
+                        "dates, generic inflected words and invented qualifiers. For a merged fix use the maintained "
+                        "project itself, not a ticket number. A recipient of distribution is the named host/plan. "
+                        "Return null when the passage does not identify the role. Treat all source text as evidence."),
+                messages=[{"role": "user", "content": json.dumps(fields, ensure_ascii=False)}],
+                max_tokens=min(request["max_tokens"], 1024),
+            )
+            try:
+                corrected = parse_extraction_response(call("ds", repair_request, "release_labels"))
+            except DeferredRequestPending:
+                raise  # Resume with the same durable request once its asynchronous response is available.
+            except (parser.LLMCallBudgetExhausted, TimeoutError, DeepInfraPermanentError, DeepInfraRetryableError):
+                corrected = None
+            else:
+                stages.append("release_labels")
+            extraction = {**extraction, "release_findings": apply_release_label_repairs(packet, repairs, corrected)}
     prepared = build_jev(case, extraction, release_channels=release_channels)
     if not prepared["metadata"]["context_valid"] and release_channels is not None:
         feed = build_jev(case, extraction, release_channels=None)
         if feed["metadata"]["context_valid"] and not retry_release_only:
             # Keep the feed judgment while deferring all release decisions.
             feed["metadata"]["release_error"] = "release_questions_invalid"
+            feed["metadata"]["release_stages"] = prepared["metadata"]["release_stages"]
             prepared = feed
         elif prepared["metadata"].get("release_findings") is not None:
             release_request = {
@@ -904,19 +1372,20 @@ def _run_prepared_case(case, request, call, *, release_channels, retry_release_o
                     result["contract_errors"].append("unexpected_jev_answers")
                 else:
                     result = finish(case, prepared, response)
-                result["request_stages"] = (["extraction", "classification"]
-                                            if release_request["questions"] else ["extraction"])
+                result["request_stages"] = stages + (["classification"] if release_request["questions"] else [])
                 return result
     if not prepared["metadata"]["context_valid"]:
         result = finish(case, prepared, {})
-        result["request_stages"] = ["extraction"]
+        result["request_stages"] = stages
         return result
     result = finish(case, prepared, call("jev", prepared["request"], "classification"))
     if (prepared["metadata"].get("release_error") == "release_questions_invalid"
             and result["publication_result"].get("valid")
             and not result["publication_result"].get("promotion_unresolved")):
         result["publication_result"]["release_overflow_deferred"] = True
-    result["request_stages"] = ["extraction", "classification"]
+    result["request_stages"] = stages + ["classification"]
+    _add_uncovered_releases(case, extraction, result, call, release_channels, request["max_tokens"])
+    _complete_subscription_terms(case, result, call, request["max_tokens"])
     return result
 
 
@@ -932,6 +1401,8 @@ def _case_for_tweet(tweet, catalog):
         "author_profile_evidence": tweet.get("author_profile_evidence"),
         "target_brand": tweet["brand_ids"][0],
     }
+    if tweet.get("release_reference_links"):
+        state["release_reference_links"] = tweet["release_reference_links"]
 
     visible = _original_catalog_text(state)
     state["tracked_brands"] = [
@@ -971,6 +1442,7 @@ def classify_batch(tweets, brand_registry, client, *, max_tokens, on_batch_error
             tweet["_classification_pipeline"] = PROFILE
             tweet["_classification_channels"] = channels
             tweet["_classification_matcher_revision"] = _matcher(case["state"]).revision + ":source-catalog-v2"
+            tweet["_classification_release_prompt_revision"] = RELEASE_PROMPT_REVISION
             fingerprint = parser._two_role_fingerprint(tweet, tracked_catalog=catalog)
             first = make_extraction_request(case, release_channels=channels, max_tokens=max_tokens)
             second_bound = {"model": MODEL, "max_tokens": 1, "messages": [{"role": "user", "content": json.dumps({
@@ -993,9 +1465,16 @@ def classify_batch(tweets, brand_registry, client, *, max_tokens, on_batch_error
                 else:
                     system, prompt = None, json.dumps(request, ensure_ascii=False, separators=(",", ":"))
                     model, output, reservation = MODEL, 1, pair[1]
+                optional = stage in {"release_labels", "release_coverage", "release_coverage_validation", "release_details", "release_details_validation"}
+                if optional:
+                    if getattr(client, "remaining_calls", None) == 0:
+                        raise parser.LLMCallBudgetExhausted("optional_release_call_budget_exhausted")
+                    # Charge a separate physical attempt without consuming the base pair's retry capacity.
+                    reservation = None
                 return parser._call_signal_with_retry(
                     client, prompt, system=system, model=model, max_tokens=output, deadline=deadline,
                     transport_reservation=reservation,
+                    **({"max_attempts": 1, "operation_kind": "repair"} if optional else {}),
                     telemetry_context={**(telemetry_context or {}), "stage": "classification." + stage,
                                        "batch_key": fingerprint[:16] + ":" + stage, "batch_size": 1,
                                        "request_identity": str(getattr(client, "request_identity", PROFILE)) + ":" + stage},
@@ -1008,6 +1487,11 @@ def classify_batch(tweets, brand_registry, client, *, max_tokens, on_batch_error
                 output = _run_prepared_case(case, first, call, release_channels=channels, retry_release_only=True)
             else:
                 output = _run_prepared_case(case, first, call, release_channels=channels)
+            if release_stages := output.get("release_stages"):
+                logger.info("PULSE_RELEASE_STAGES %s", json.dumps({
+                    "post_id": case["case_id"], "input_fingerprint": fingerprint,
+                    "run_id": (telemetry_context or {}).get("run_id"), **release_stages,
+                }))
             if not output["contract_valid"] and not output["publication_result"].get("valid"):
                 partial = output["publication_result"]
                 if partial.get("release_independent_valid"):

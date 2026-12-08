@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -14,7 +15,7 @@ from heapq import nlargest
 from itertools import pairwise
 from typing import Any
 
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 
 from core.classification_contract import (
     COMPATIBLE_TAXONOMY_VERSIONS,
@@ -1269,7 +1270,23 @@ def _attach_peak_evidence(snapshot, *, as_of, policy, brand_aliases, observed_at
     if not requests:
         return
     options = {"observed_at": observed_at} if observed_at else {}
-    rows = _fetch_evidence_rows(requests, as_of=as_of, rank_limit=4, peak_sources=True, **options)
+    rows: list[dict[str, Any]] = []
+    for request in requests:
+        try:
+            with transaction.atomic() if connection.in_atomic_block else nullcontext():
+                rows.extend(
+                    _fetch_evidence_rows(
+                        [request],
+                        as_of=as_of,
+                        rank_limit=4,
+                        peak_sources=True,
+                        **options,
+                    )
+                )
+        except OperationalError as exc:
+            if getattr(exc.__cause__, "sqlstate", None) != "57014":
+                raise
+            continue
     pools = _prepare_evidence_pools(rows, policy=policy)
     for key, dossier, peak in owners:
         brand = dossier["brand_key"]
@@ -2759,6 +2776,28 @@ def _fetch_evidence_rows(
                 LIMIT r.rank_limit
             ) picked
     """ if peak_sources else ""
+    single_brand = peak_sources and len(candidates) == 1
+    candidate_pool_join = (
+        """
+                JOIN posts_brands pb
+                  ON pb.post_id = p.tweet_id
+                 AND pb.brand_id = %s::varchar COLLATE case_insensitive
+        """
+        if single_brand
+        else ""
+    )
+    candidate_pool_exists = (
+        ""
+        if single_brand
+        else """
+                  AND EXISTS (
+                        SELECT 1
+                        FROM posts_brands pb
+                        WHERE pb.post_id = p.tweet_id
+                          AND pb.brand_id = bucket.brand_key
+                  )
+        """
+    )
     sql = f"""
         WITH compatible_state_versions AS (
             SELECT %s::text AS contract_version,
@@ -2806,7 +2845,7 @@ def _fetch_evidence_rows(
             FROM requested_bounds r
             CROSS JOIN generate_series(0, 3) AS bucket(bucket_index)
         ),
-        candidate_pool AS (
+        candidate_pool AS MATERIALIZED (
             SELECT
                 bucket.position,
                 bucket.candidate_id,
@@ -2816,6 +2855,7 @@ def _fetch_evidence_rows(
             CROSS JOIN LATERAL (
                 SELECT p.tweet_id::text AS tweet_id
                 FROM posts p
+                {candidate_pool_join}
                 WHERE p.created_at >= bucket.bucket_start
                   AND p.created_at < bucket.bucket_end
                   AND p.created_at < bucket.as_of
@@ -2833,17 +2873,12 @@ def _fetch_evidence_rows(
                             AND nullif(btrim(p.quoted_text), '') IS NOT NULL
                         )
                   )
-                  AND EXISTS (
-                        SELECT 1
-                        FROM posts_brands pb
-                        WHERE pb.post_id = p.tweet_id
-                          AND pb.brand_id = bucket.brand_key
-                  )
+                  {candidate_pool_exists}
                 ORDER BY p.created_at DESC, p.tweet_id ASC
                 LIMIT bucket.rank_limit
             ) ranked
         ),
-        resolved_sentiments AS (
+        resolved_sentiments AS MATERIALIZED (
             SELECT
                 pool.position,
                 pool.candidate_id,
@@ -2873,7 +2908,7 @@ def _fetch_evidence_rows(
                 pool.position, pool.candidate_id, pool.brand_key, pool.tweet_id,
                 state_any.post_id, state.sentiment
         ),
-        official_accounts AS (
+        official_accounts AS MATERIALIZED (
             SELECT ba.brand_id::text AS brand_key, ba.accounts_id,
                    min(ba.role_id::text) AS first_party_role
             FROM brands_accounts ba
@@ -2996,7 +3031,7 @@ def _fetch_evidence_rows(
                 LIMIT r.rank_limit
             )) WITH ORDINALITY AS ranked(tweet_id, stream_rank)
         ),
-        evidence_seed AS (
+        evidence_seed AS MATERIALIZED (
             SELECT
                 position,
                 candidate_id,
@@ -3016,7 +3051,7 @@ def _fetch_evidence_rows(
             ) seed_stream_rows
             GROUP BY position, candidate_id, brand_key, tweet_id
         ),
-        requested AS (
+        requested AS MATERIALIZED (
             SELECT
                 r.*,
                 post_type.dominant_post_type,
@@ -3399,6 +3434,7 @@ def _fetch_evidence_rows(
         as_of,
         *([observed_at] if observed_at else []),
         rank_limit,
+        *([str(candidates[0]["brand_key"])] if single_brand else []),
     ]
     if peak_sources:
         params.append(sorted(RELEASE_LABELS))

@@ -50,6 +50,7 @@ from core.classification_contract import (
     COMPRESSED_CLASSIFIER_REVISIONS,
     COMPRESSED_CLASSIFIER_PREVIOUS_REVISIONS,
     COMPRESSED_CLASSIFIER_IDENTITY_REVISIONS,
+    COMPRESSED_CLASSIFIER_PROMOTION_REVISIONS,
     CONTRACT_VERSION as _STAGE1_CONTRACT_VERSION,
     AUDIENCE_TOPIC_KEYS as _V4_AUDIENCE_TOPIC_KEYS,
     GEOPOLITICAL_MODE_KEYS as _V4_GEOPOLITICAL_MODE_KEYS,
@@ -1269,6 +1270,7 @@ def _call_signal_with_retry(
     operation_kind: str = "initial",
     transport_reservation: str | None = None,
     batch_context: dict[str, Any] | None = None,
+    max_attempts: int | None = None,
 ) -> dict[str, Any]:
     """Call the LLM with exponential backoff (mirrors translator).
 
@@ -1317,7 +1319,10 @@ def _call_signal_with_retry(
     event_context["provider_host_class"] = provider_host_class(
         "https://api.typesafe.ai" if model == "jev-1.14.0" else client
     )
-    for attempt in range(_MAX_RETRIES):
+    attempts = _MAX_RETRIES if max_attempts is None else max_attempts
+    if not 1 <= attempts <= _MAX_RETRIES:
+        raise ValueError("invalid_classifier_attempt_limit")
+    for attempt in range(attempts):
         attempt_kind = (
             operation_kind
             if operation_kind in {"repair", "fallback"}
@@ -1361,7 +1366,7 @@ def _call_signal_with_retry(
                 ),
             ):
                 raise
-            if attempt < _MAX_RETRIES - 1:
+            if attempt < attempts - 1:
                 backoff = _BACKOFF_BASE_SECONDS * (2 ** attempt)
                 if deadline is not None and deadline.remaining() <= backoff:
                     raise TimeoutError(
@@ -3709,6 +3714,7 @@ _TWO_ROLE_ALLOWED_REVISION_TRIPLETS = frozenset({
     COMPRESSED_CLASSIFIER_REVISIONS,
     COMPRESSED_CLASSIFIER_PREVIOUS_REVISIONS,
     COMPRESSED_CLASSIFIER_IDENTITY_REVISIONS,
+    COMPRESSED_CLASSIFIER_PROMOTION_REVISIONS,
     ("stage1-content-0731-v6", _TWO_ROLE_SELECTED_BRAND_REVISION, "stage1-two-role-merge-0731-v6"),
     (_TWO_ROLE_SELECTED_CONTENT_REVISION, _TWO_ROLE_SELECTED_BRAND_REVISION, "stage1-two-role-merge-0731-v7"),
     (
@@ -3897,6 +3903,16 @@ def _two_role_fingerprint(
             release_channels=tweet.get("_classification_channels"),
             matcher_revision=tweet.get("_classification_matcher_revision"),
         )
+        if tweet.get("_classification_release_prompt_revision") is not None:
+            envelope["release_prompt_revision"] = tweet["_classification_release_prompt_revision"]
+            if tweet.get("release_reference_links"):
+                # Source order determines the per-request reference IDs.
+                envelope["release_reference_links"] = list(tweet["release_reference_links"].items())
+            if page := tweet.get("_cited_access_page"):
+                from core.product_release_access_pages import VERSION, AccessPage
+
+                if isinstance(page, AccessPage):
+                    envelope["cited_access_page"] = [VERSION, page.url, page.sha256]
         if tweet.get("author_profile_evidence") is not None:
             envelope["author_profile_evidence"] = tweet["author_profile_evidence"]
     return hashlib.sha256(
@@ -4566,6 +4582,7 @@ def classify_batch_pragmatics_full(
     feed_baseline_ids: set[str] | None = None,
     feed_catalog_mode: str = "baseline",
     tail_wait_deadline: Callable[[list[dict[str, Any]]], float | None] | None = None,
+    content_retry_ids: set[str] | None = None,
     on_result: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Classify batches with exactly two disjoint, concurrently scheduled roles.
@@ -4623,6 +4640,10 @@ def classify_batch_pragmatics_full(
         brand_ids = tweet.get("brand_ids") or []
         if not brand_ids or (registry_ids is not None and not set(brand_ids).issubset(registry_ids)):
             continue
+        if selected_0731 and content_retry_ids and str(tweet.get("tweet_id")) in content_retry_ids:
+            # Reuse the scheduled retry on its own slots. Other eligible posts still share their batch.
+            indexed_batches.append(([index], [tweet]))
+            continue
         if kept and (
             len(kept) >= _CLASSIFY_BASE_BATCH_SIZE
             or (selected_0731 and decision_count + len(brand_ids) > MAX_FIXED_DECISION_SLOTS)
@@ -4634,6 +4655,9 @@ def classify_batch_pragmatics_full(
         decision_count += len(brand_ids)
     if kept:
         indexed_batches.append((indexes, kept))
+
+    if content_retry_ids:
+        indexed_batches.sort(key=lambda group: group[0][0])
 
     if selected_0731 and feed_baseline_ids is None:
         for tweet in tweets:
@@ -4713,7 +4737,7 @@ def classify_batch_pragmatics_full(
                 and on_batch_error is not None
             ):
                 on_batch_error(
-                    batch,
+                    [tweet for tweet in batch if str(tweet.get("tweet_id") or tweet.get("id")) not in parsed],
                     ValueError(f"classification_{role}_response_invalid"),
                 )
             return batch, role, parsed

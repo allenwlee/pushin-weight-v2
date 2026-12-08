@@ -761,11 +761,6 @@ msgstr "ウェイト"
 msgid "Who’s moving"
 msgstr "人の動き"
 
-#: monitor/general_views.py
-msgctxt "General page"
-msgid "Calendar"
-msgstr "カレンダー"
-
 #: monitor/templates/monitor/general.html
 msgid "Open Weights Coming Soon!"
 msgstr "オープンウェイト、近日公開！"
@@ -1001,6 +996,10 @@ msgstr "データ取得時刻"
 #: core/chart_engine.py
 msgid "Brand posts"
 msgstr "ブランド関連の投稿"
+
+#: core/chart_engine.py
+msgid "Verified product mentions"
+msgstr "製品への言及を確認した投稿"
 
 #: core/chart_engine.py
 msgid "posts"
@@ -1512,6 +1511,70 @@ msgstr "大手"
 
 msgid "Chatter updates are delayed. The latest available story is shown."
 msgstr "Chatterの更新が遅れています。現在は最新の公開記事を表示しています。"
+
+msgid "Release chart"
+msgstr "リリースチャート"
+
+msgid "View chart"
+msgstr "チャートを見る"
+
+msgid "Release evidence"
+msgstr "リリースの根拠"
+
+msgid "Chart is pending product identity and a usable release date."
+msgstr "製品の特定と利用可能なリリース日を待っています。"
+
+msgid "New release"
+msgstr "新規リリース"
+
+msgid "Historical release"
+msgstr "過去のリリース"
+
+msgid "Availability update"
+msgstr "提供状況の更新"
+
+msgid "Release type pending"
+msgstr "リリース種別未確定"
+
+msgid "Supported date"
+msgstr "根拠のある日付"
+
+msgid "Reasoning setting"
+msgstr "推論設定"
+
+msgid "Confirmed in dossier review"
+msgstr "資料の審査で確認済み"
+
+msgid "Chart values"
+msgstr "グラフの値"
+
+msgid "Launch date pending"
+msgstr "発売日未確定"
+
+msgid "Latest observations"
+msgstr "最新の観測値"
+
+msgid "Full chart window"
+msgstr "グラフの全期間"
+
+msgid "From release onward"
+msgstr "発売日以降"
+
+msgid "Earlier chart dates"
+msgstr "前の期間"
+
+msgid "Later chart dates"
+msgstr "次の期間"
+
+msgid "Captured"
+msgstr "取得時刻"
+
+msgid "Source date"
+msgstr "ソースの日付"
+
+#: monitor/templates/monitor/_single_brand_chart.html
+msgid "Data through"
+msgstr "集計時点"
 
 #: monitor/general_views.py
 msgid "General is temporarily unavailable. Please retry."
