@@ -128,34 +128,37 @@ def brand_label(brand_id):
     return (brand.display_name_en or brand.display_name or brand.nickname or "").strip() or None
 
 
-def graded_names(name, *, finding=None, product=None, include_runtime_corroborated=None):
+def graded_names(name, *, finding=None, product=None):
     """Grade a name by evidence (R4). Independent posts are counted by distinct non-null author & root."""
     from django.db.models import Q
 
     from core.models import EventDossierClaim
-    from core.product_aliases import (
-        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED,
-        lookup_product_identifiers,
-    )
+    from core.product_aliases import lookup_product_identifiers
 
     if product is not None and (product.display_name or "").casefold() == name.casefold():
         return (GradedName(name, "confirmed", f"Product {product.pk} display name"),)
     brand_id = finding.get("brand_id") if isinstance(finding, dict) else None
-    effective_rt = (
-        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
-        if include_runtime_corroborated is None
-        else include_runtime_corroborated
-    )
     hits = lookup_product_identifiers(
         name,
         min_trust="corroborated",
         brand_id=brand_id,
         finding=finding,
-        include_runtime_corroborated=effective_rt,
+        include_legacy_fallback=False,
     )
     confirmed_hit = next((h for h in hits if h.trust_status == "confirmed"), None)
     if confirmed_hit is not None:
         return (GradedName(name, "confirmed", confirmed_hit.evidence),)
+    fallback_hits = lookup_product_identifiers(
+        name,
+        min_trust="confirmed",
+        brand_id=brand_id,
+        finding=finding,
+        include_legacy_fallback=True,
+        entry_sources=(),
+    )
+    confirmed_fallback = next((h for h in fallback_hits if h.trust_status == "confirmed"), None)
+    if confirmed_fallback is not None:
+        return (GradedName(name, "confirmed", confirmed_fallback.evidence),)
     corroborated_hit = next((h for h in hits if h.trust_status == "corroborated"), None)
     if corroborated_hit is not None:
         return (GradedName(name, "corroborated", corroborated_hit.evidence),)
@@ -419,7 +422,6 @@ def identify_product(
     anchor=None,
     post=None,
     allow_existing_dossier_match=False,
-    include_runtime_corroborated=None,
 ):
     """Stage 5a: resolve a finding's name against our own records; never create or call out."""
     from core.models import Product
@@ -463,13 +465,10 @@ def identify_product(
             candidate,
             brand_id=brand_id,
             finding=finding,
-            include_runtime_corroborated=include_runtime_corroborated,
         )
-        names = graded_names(
-            candidate,
-            finding=finding,
-            include_runtime_corroborated=include_runtime_corroborated,
-        )
+        if found.status not in {"matched", "conflict"}:
+            continue
+        names = graded_names(candidate, finding=finding)
         product = None
         extra_evidence = list(found.evidence)
         if found.status == "matched":
@@ -482,7 +481,7 @@ def identify_product(
             if not release_category_supports_product(product, finding.get("category"), post_id=post_id, name=name):
                 evidence.append(f"Product {product.pk} type does not support category {finding.get('category')}")
                 continue
-        elif found.status == "conflict":
+        else:
             resolved = _resolve_canonical_product(
                 found.candidate_ids,
                 brand_id=brand_id,
@@ -495,8 +494,6 @@ def identify_product(
                                    candidate_ids=tuple(found.candidate_ids))
             product, resolve_note = resolved
             extra_evidence.append(resolve_note)
-        else:
-            continue
 
         # Guard against alias conflict: if the finding explicitly declares an alias that
         # already maps to a DIFFERENT catalog Product, preserve conflict instead of linking.
@@ -508,7 +505,6 @@ def identify_product(
                 alias_name.strip(),
                 brand_id=brand_id,
                 finding=finding,
-                include_runtime_corroborated=include_runtime_corroborated,
             )
             alias_ids = set(alias_found.candidate_ids or ())
             if alias_found.record_id is not None:
@@ -547,7 +543,7 @@ def identify_product(
         return MatchResult("matched", product.pk, names, (*evidence, *extra_evidence), (product.pk,))
     return MatchResult(
         "pending",
-        names=graded_names(name, finding=finding, include_runtime_corroborated=include_runtime_corroborated),
+        names=graded_names(name, finding=finding),
         evidence=tuple(evidence) or ("no record carries this name",),
     )
 
@@ -629,7 +625,6 @@ def find_existing_release_dossier(
     *,
     post=None,
     brand_id=None,
-    include_runtime_corroborated=None,
 ):
     """Exhaustive DB-only Smart-Matcher search for an existing active ``product_release``
     EventDossier BEFORE creating a new EventDossier for a non-release / secondary finding.
@@ -689,7 +684,6 @@ def find_existing_release_dossier(
         finding={**finding, "brand_id": eff_brand},
         post=post,
         allow_existing_dossier_match=True,
-        include_runtime_corroborated=include_runtime_corroborated,
     )
     if matched.status == "matched" and matched.product_id is not None:
         product = Product.objects.filter(pk=matched.product_id).first()

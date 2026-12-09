@@ -42,8 +42,8 @@ class Command(BaseCommand):
         parser.add_argument("--product-id", type=int)
         parser.add_argument("--alias")
         parser.add_argument("--scoped-brand")
-        parser.add_argument("--trust-status", choices=["observed", "corroborated", "confirmed", "rejected"])
-        parser.add_argument("--alias-kind", choices=["provider_slug", "release_claim", "runtime_observed", "manual_alias"])
+        parser.add_argument("--trust-status", choices=ProductAlias.TrustStatus.values)
+        parser.add_argument("--alias-kind", choices=ProductAlias.AliasKind.values)
         parser.add_argument("--limit", type=int, default=50)
         parser.add_argument("--reviewed-by")
         parser.add_argument("--reason")
@@ -75,7 +75,7 @@ class Command(BaseCommand):
                 if options["product_id"] is None or not (options.get("alias") or "").strip():
                     raise ValueError("--product-id and --alias are required for add")
                 product = Product.objects.get(pk=options["product_id"])
-                raw_alias = " ".join(options["alias"].strip().split())
+                raw_alias = " ".join(options["alias"].split())
                 normalized = normalize_name_alias(raw_alias)
                 if not options["apply"]:
                     self._emit(

@@ -271,7 +271,7 @@ def test_confirmed_alias_grades_confirmed_and_excludes_non_independent_posts():
     assert graded_names("EsotericX 9")[0].grade == "corroborated"
 
 
-def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_preempt():
+def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_preempt(monkeypatch):
     from core.models import ProductAlias
     from core.product_aliases import record_manual_alias
 
@@ -301,15 +301,15 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
         trust_status=ProductAlias.TrustStatus.CORROBORATED,
         policy_version="test-v1",
     )
+    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
     matched_b = identify_product(
         "Nova 2",
         finding={"observed_name": "Nova 2", "brand_id": brand_b.pk, "category": "model-llm"},
-        include_runtime_corroborated=True,
     )
     assert matched_b.status == "matched" and matched_b.product_id == prod_b.pk
 
 
-def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier():
+def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier(monkeypatch):
     from django.db import connection
 
     from core.models import Account, ProductAlias
@@ -346,13 +346,13 @@ def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier
         queries.append(sql_text.lstrip().upper())
         return execute(sql_text, params, many, context)
 
+    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
     p3 = Post.objects.create(tweet_id="chain-p3", text="Benchmarking Haiku 5.5 speed")
     with connection.execute_wrapper(_spy):
         found_dossier = find_existing_release_dossier(
             {"observed_name": "Haiku 5.5", "brand_id": brand.pk, "category": "model-llm", "assertions": []},
             post=p3,
             brand_id=brand.pk,
-            include_runtime_corroborated=True,
         )
     assert found_dossier == d1.pk
     assert not any(q.startswith(("INSERT", "UPDATE", "DELETE")) for q in queries)

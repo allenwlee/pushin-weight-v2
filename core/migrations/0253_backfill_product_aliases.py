@@ -154,13 +154,11 @@ def backfill_product_aliases_db(
         cursor.execute(_BACKFILL_PROVIDER_SLUGS_SQL, [policy_version])
         provider_inserted = max(cursor.rowcount, 0)
 
+        prefix = f"{RELEASE_ALIAS_VERSION}:"
         cursor.execute(
             """
             SELECT
                 edc.id,
-                edc.event_dossier_source_id,
-                edc.source_archive_id,
-                edc.scope_key,
                 edc.assertion_text,
                 edc.recorded_at,
                 p.id,
@@ -172,27 +170,35 @@ def backfill_product_aliases_db(
                 po.quoted_status_id,
                 po.conversation_id,
                 po.in_reply_to_id,
-                cea.body
+                cea.body,
+                anc_match.id
             FROM event_dossier_claims edc
             JOIN products p ON p.id = edc.reported_product_id
             JOIN event_dossier_sources eds ON eds.id = edc.event_dossier_source_id
             LEFT JOIN posts po ON po.tweet_id = eds.post_id
             LEFT JOIN collection_evidence_archives cea ON cea.id = edc.source_archive_id
+            LEFT JOIN LATERAL (
+                SELECT anc.id
+                FROM event_dossier_claims anc
+                WHERE edc.source_archive_id IS NOT NULL
+                  AND starts_with(edc.scope_key, %s)
+                  AND anc.event_dossier_source_id = edc.event_dossier_source_id
+                  AND anc.source_archive_id = edc.source_archive_id
+                  AND anc.scope_key = 'pulse-finding-v1:' || substr(edc.scope_key, %s)
+                ORDER BY anc.recorded_at DESC, anc.id DESC
+                LIMIT 1
+            ) anc_match ON TRUE
             WHERE edc.extraction_version = %s
             ORDER BY edc.recorded_at, edc.id
             """,
-            [RELEASE_ALIAS_VERSION],
+            [prefix, len(prefix) + 1, RELEASE_ALIAS_VERSION],
         )
         claim_rows = cursor.fetchall()
 
         release_inserted = 0
         evidence_inserted = 0
-        prefix = f"{RELEASE_ALIAS_VERSION}:"
         for (
             claim_id,
-            dossier_source_id,
-            archive_id,
-            scope_key,
             assertion_text,
             recorded_at,
             product_id,
@@ -205,26 +211,8 @@ def backfill_product_aliases_db(
             conversation_id,
             in_reply_to_id,
             archive_body,
+            anchor_claim_id,
         ) in claim_rows:
-            anchor_claim_id = None
-            if isinstance(scope_key, str) and scope_key.startswith(prefix) and archive_id is not None:
-                finding_key = scope_key[len(prefix):]
-                cursor.execute(
-                    """
-                    SELECT anc.id
-                    FROM event_dossier_claims anc
-                    WHERE anc.event_dossier_source_id = %s
-                      AND anc.source_archive_id = %s
-                      AND anc.scope_key = %s
-                    ORDER BY anc.recorded_at DESC, anc.id DESC
-                    LIMIT 1
-                    """,
-                    [dossier_source_id, archive_id, f"pulse-finding-v1:{finding_key}"],
-                )
-                found_anchor = cursor.fetchone()
-                if found_anchor is not None:
-                    anchor_claim_id = found_anchor[0]
-
             canonical_key = _normalize_name_alias(display_name) if isinstance(display_name, str) else ""
             candidate_names = _extract_release_claim_names(archive_body, assertion_text or "")
             seen_norm: set[str] = set()
@@ -258,25 +246,29 @@ def backfill_product_aliases_db(
                     ON CONFLICT (product_id, normalized_alias)
                     WHERE source_subject_mapping_id IS NULL
                     DO NOTHING
+                    RETURNING id
                     """,
                     [product_id, raw_name, norm_key, policy_version],
                 )
-                if cursor.rowcount > 0:
-                    release_inserted += cursor.rowcount
-                cursor.execute(
-                    """
-                    SELECT pa.id
-                    FROM product_aliases pa
-                    WHERE pa.product_id = %s
-                      AND pa.normalized_alias = %s
-                      AND pa.source_subject_mapping_id IS NULL
-                    """,
-                    [product_id, norm_key],
-                )
-                alias_row = cursor.fetchone()
-                if alias_row is None:
-                    continue
-                alias_id = alias_row[0]
+                inserted_row = cursor.fetchone()
+                if inserted_row is not None:
+                    release_inserted += 1
+                    alias_id = inserted_row[0]
+                else:
+                    cursor.execute(
+                        """
+                        SELECT pa.id
+                        FROM product_aliases pa
+                        WHERE pa.product_id = %s
+                          AND pa.normalized_alias = %s
+                          AND pa.source_subject_mapping_id IS NULL
+                        """,
+                        [product_id, norm_key],
+                    )
+                    alias_row = cursor.fetchone()
+                    if alias_row is None:
+                        continue
+                    alias_id = alias_row[0]
                 effective_author = None if is_retweet else author_account_key
                 if post_id is None or (is_quote and not quoted_status_id):
                     root_post_id = ""

@@ -31,7 +31,7 @@ from core.models import (
     SourceSubjectMapping,
 )
 
-# Deploy 1 observe-only soak default (R9): runtime_observed rows and witnesses are collected,
+# Deploy 1 observe-only soak default: runtime_observed rows and witnesses are collected,
 # while corroborated runtime_observed rows stay excluded from default canonical lookups until
 # Deploy 2 activates audited corroboration (or a caller passes include_runtime_corroborated=True).
 DEPLOY1_INCLUDE_RUNTIME_CORROBORATED = False
@@ -41,9 +41,9 @@ MAX_RUNTIME_OBSERVED_LENGTH = 64
 
 _WS_STRIP = " \t\r\n\f\v\u00a0\u3000"
 _TRUST_RANK = {
-    "observed": 1,
-    "corroborated": 2,
-    "confirmed": 3,
+    ProductAlias.TrustStatus.OBSERVED: 1,
+    ProductAlias.TrustStatus.CORROBORATED: 2,
+    ProductAlias.TrustStatus.CONFIRMED: 3,
 }
 _REJECTED_DOSSIER_OUTCOMES = frozenset({"non_release", "scam", "superseded"})
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
@@ -171,12 +171,13 @@ def _derive_witness_provenance(post: Post | None) -> tuple[uuid.UUID | None, str
     return author_key, str(root_post_id)
 
 
-def _canonical_dossier_is_rejected(dossier_id: uuid.UUID) -> bool:
-    from core.product_release_pipeline import canonical_dossier
+def _clean_alias_text(value: str) -> str:
+    return " ".join(value.split())
 
-    canonical = canonical_dossier(dossier_id)
+
+def _dossier_is_rejected(canonical_dossier_id: uuid.UUID) -> bool:
     latest = (
-        EventDossierIntakeDecision.objects.filter(event_dossier_id=canonical.pk)
+        EventDossierIntakeDecision.objects.filter(event_dossier_id=canonical_dossier_id)
         .order_by("-recorded_at", "-pk")
         .values_list("outcome", flat=True)
         .first()
@@ -184,26 +185,41 @@ def _canonical_dossier_is_rejected(dossier_id: uuid.UUID) -> bool:
     return latest in _REJECTED_DOSSIER_OUTCOMES
 
 
-def _post_still_mentions_alias(post: Post, alias: str) -> bool:
-    """True when the witness post text/translation/quote still supports the alias spelling."""
-    from core.product_identity_locks import hf_offering_key
+def _canonical_dossier_is_rejected(dossier_id: uuid.UUID) -> bool:
+    from core.product_release_pipeline import canonical_dossier
 
-    norm = hf_offering_key(alias)
+    return _dossier_is_rejected(canonical_dossier(dossier_id).pk)
+
+
+def _compile_alias_mention_pattern(alias: str) -> re.Pattern[str] | None:
+    norm = normalize_name_alias(alias)
     if not norm:
-        return False
+        return None
     parts = [re.escape(part) for part in norm.split("-") if part]
     if not parts:
-        return False
-    pattern = re.compile(
+        return None
+    return re.compile(
         r"(?<![0-9A-Za-z])" + r"[\s\u00a0\u3000_-]+".join(parts) + r"(?![0-9A-Za-z])",
         re.IGNORECASE,
     )
+
+
+def _post_still_mentions_alias(
+    post: Post,
+    alias: str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+) -> bool:
+    """True when the witness post text/translation/quote still supports the alias spelling."""
+    compiled = pattern if pattern is not None else _compile_alias_mention_pattern(alias)
+    if compiled is None:
+        return False
     haystack = "\n".join(
         value for value in (post.text, post.text_en, post.quoted_text) if isinstance(value, str) and value
     )
     if not haystack:
         return False
-    return bool(pattern.search(haystack)) or alias.casefold() in haystack.casefold()
+    return bool(compiled.search(haystack)) or alias.casefold() in haystack.casefold()
 
 
 def _count_independent_runtime_witnesses(
@@ -211,31 +227,53 @@ def _count_independent_runtime_witnesses(
     *,
     alias_text: str | None = None,
     verify_live_text: bool = False,
+    stop_at: int | None = 2,
 ) -> tuple[int, int]:
     """Count distinct non-null authors and distinct root posts on non-rejected canonical dossiers."""
+    from core.product_release_pipeline import canonical_dossier
+
     witnesses = (
         ProductAliasEvidence.objects.filter(
             product_alias_id=product_alias_id,
             author_account_id__isnull=False,
         )
         .exclude(root_post_id="")
-        .select_related("source_post", "source_claim__event_dossier_source")
+        .select_related("source_post", "source_claim__event_dossier_source__event_dossier")
     )
+    mention_pattern = (
+        _compile_alias_mention_pattern(alias_text) if verify_live_text and alias_text else None
+    )
+    if verify_live_text and alias_text and mention_pattern is None:
+        return 0, 0
     authors: set[uuid.UUID] = set()
     roots: set[str] = set()
+    rejected_by_dossier: dict[uuid.UUID, bool] = {}
     for ev in witnesses:
+        if ev.author_account_id in authors and ev.root_post_id in roots:
+            continue
         post = ev.source_post
         if post is not None:
             if post.is_retweet or (post.is_quote and not post.quoted_status_id_id):
                 continue
-            if verify_live_text and alias_text and not _post_still_mentions_alias(post, alias_text):
+            if verify_live_text and alias_text and not _post_still_mentions_alias(
+                post, alias_text, pattern=mention_pattern
+            ):
                 continue
         if ev.source_claim_id is not None:
-            dossier_id = ev.source_claim.event_dossier_source.event_dossier_id
-            if _canonical_dossier_is_rejected(dossier_id):
+            dossier = ev.source_claim.event_dossier_source.event_dossier
+            canonical_id = (
+                dossier.pk if dossier.merged_into_id is None else canonical_dossier(dossier.pk).pk
+            )
+            rejected = rejected_by_dossier.get(canonical_id)
+            if rejected is None:
+                rejected = _dossier_is_rejected(canonical_id)
+                rejected_by_dossier[canonical_id] = rejected
+            if rejected:
                 continue
         authors.add(ev.author_account_id)
         roots.add(ev.root_post_id)
+        if stop_at is not None and len(authors) >= stop_at and len(roots) >= stop_at:
+            break
     return len(authors), len(roots)
 
 
@@ -267,16 +305,22 @@ def _verify_release_claim_alias(
         )
         .select_related(
             "source_post",
-            "source_claim__event_dossier_source",
+            "source_claim__event_dossier_source__event_dossier",
         )
         .order_by("observed_at", "pk")
     )
     selected_by_post: dict[str, tuple] = {}
+    rejected_by_dossier: dict[uuid.UUID, bool] = {}
     for ev in witnesses:
         post = ev.source_post
         claim = ev.source_claim
-        canonical = canonical_dossier(claim.event_dossier_source.event_dossier_id)
-        if _canonical_dossier_is_rejected(canonical.pk):
+        dossier = claim.event_dossier_source.event_dossier
+        canonical = dossier if dossier.merged_into_id is None else canonical_dossier(dossier.pk)
+        rejected = rejected_by_dossier.get(canonical.pk)
+        if rejected is None:
+            rejected = _dossier_is_rejected(canonical.pk)
+            rejected_by_dossier[canonical.pk] = rejected
+        if rejected:
             continue
         if post.pk not in selected_by_post:
             selected_by_post[post.pk] = read_publication_findings(post.pk) or ()
@@ -306,7 +350,11 @@ def _verify_release_claim_alias(
                 continue
             if target_norm not in {normalize_name_alias(n) for n in names}:
                 continue
-            anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+            anchor = (
+                claim
+                if str(claim.pk) == str(row["anchor_claim_id"])
+                else EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+            )
             if _resolved_anchor_product(anchor, canonical, packet=row) == product_id:
                 return anchor.pk
     return None
@@ -459,7 +507,6 @@ def _legacy_fallback_hits(
         want_release
         and "/" not in value
         and match_mode != "native_slug"
-        and EventDossierClaim.objects.filter(extraction_version=_LEGACY_RELEASE_ALIAS_POLICY).exists()
     ):
         from django.db.models import F
 
@@ -578,7 +625,7 @@ def lookup_product_identifiers(
     brand_id: str | None = None,
     finding: Mapping[str, Any] | None = None,
     include_inactive: bool = False,
-    include_runtime_corroborated: bool = DEPLOY1_INCLUDE_RUNTIME_CORROBORATED,
+    include_runtime_corroborated: bool | None = None,
     include_legacy_fallback: bool = True,
     entry_sources: Sequence[str] | None = None,
 ) -> list[ProductLookupHit]:
@@ -587,6 +634,11 @@ def lookup_product_identifiers(
         return []
     if match_mode not in {"auto", "name", "native_slug"}:
         raise ValueError(f"Unsupported match_mode: {match_mode!r}")
+    effective_rt = (
+        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
+        if include_runtime_corroborated is None
+        else include_runtime_corroborated
+    )
     allowed_trusts = _allowed_trusts(min_trust)
     allowed_alias_kinds = set(alias_kinds) if alias_kinds is not None else None
     allowed_entry_sources = set(entry_sources) if entry_sources is not None else None
@@ -668,7 +720,7 @@ def lookup_product_identifiers(
             if (
                 alias_kind == "runtime_observed"
                 and trust_status == "corroborated"
-                and not include_runtime_corroborated
+                and not effective_rt
                 and min_trust != "observed"
             ):
                 continue
@@ -823,88 +875,83 @@ def _infer_scoped_brand(name: str, product: Product, explicit_brand_id: str | No
     return None
 
 
-def is_admissible_runtime_alias(
+def _admit_runtime_alias(
     name: str | None,
     product: Product,
     *,
     finding: Mapping[str, Any] | None = None,
     scoped_brand_id: str | None = None,
-) -> tuple[bool, str]:
-    """Validate whether ``name`` may be recorded as a ``runtime_observed`` alias for ``product``."""
+) -> tuple[bool, str, str | None, str | None, str | None]:
     from core.product_identity import looks_like_product_name
     from core.product_release_reviews import _is_sentence_like_name
     from core.smart_matcher import is_bare_token
 
     if not isinstance(name, str):
-        return False, "non-string"
-    trimmed = " ".join(name.strip(_WS_STRIP).split())
+        return False, "non-string", None, None, None
+    trimmed = _clean_alias_text(name)
     if not trimmed:
-        return False, "blank"
+        return False, "blank", None, None, None
     if len(trimmed) > MAX_RUNTIME_OBSERVED_LENGTH:
-        return False, "exceeds runtime_observed max length"
+        return False, "exceeds runtime_observed max length", None, None, None
     if "/" in trimmed:
-        return False, "contains slash"
+        return False, "contains slash", None, None, None
     normalized = normalize_name_alias(trimmed)
     if not normalized or len(normalized) > MAX_NORMALIZED_LENGTH:
-        return False, "invalid normalized length"
+        return False, "invalid normalized length", None, None, None
 
-    # CJK-safe minimum length: allow >=2 chars for CJK product names, >=4 alphanumeric for ASCII.
-    if _CJK_RE.search(trimmed):
-        if len(trimmed) < 2:
-            return False, "too short"
-    else:
-        alnum = re.sub(r"[^0-9A-Za-z]+", "", trimmed)
-        if len(alnum) < 4:
-            return False, "too short"
-
-    if not _CJK_RE.search(trimmed) and is_bare_token(trimmed):
-        return False, "bare token"
-    if _is_sentence_like_name(trimmed):
-        return False, "sentence-like description"
-    if _is_generic_tier_stem_name(trimmed):
-        return False, "generic tier stem"
+    if product.display_name and normalize_name_alias(product.display_name) == normalized:
+        return False, "duplicates product display_name", None, None, None
+    if product.repo_id and normalize_native_slug(product.repo_id) == normalize_native_slug(trimmed):
+        return False, "duplicates product repo_id", None, None, None
 
     finding_ctx = dict(finding or {})
-    if not finding_ctx.get("brand_id") and product.brand_id:
-        finding_ctx["brand_id"] = product.brand_id
-    if not finding_ctx.get("category") and product.product_type_id:
-        finding_ctx["category"] = product.product_type_code
-    if not looks_like_product_name(trimmed, finding_ctx):
-        return False, "does not look like product name"
-
-    # Reject preview-resolved findings (R8, R14).
     if (
         finding_ctx.get("policy_version") == "pulse-publisher-preview-v1"
         or finding_ctx.get("preview_resolved") is True
     ):
-        return False, "preview codename"
+        return False, "preview codename", None, None, None
 
-    # Reject canonical duplicates of this Product (R2).
-    if product.display_name and normalize_name_alias(product.display_name) == normalized:
-        return False, "duplicates product display_name"
-    if product.repo_id and normalize_native_slug(product.repo_id) == normalize_native_slug(trimmed):
-        return False, "duplicates product repo_id"
+    # CJK-safe minimum length: allow >=2 chars for CJK product names, >=4 alphanumeric for ASCII.
+    if _CJK_RE.search(trimmed):
+        if len(trimmed) < 2:
+            return False, "too short", None, None, None
+    else:
+        alnum = re.sub(r"[^0-9A-Za-z]+", "", trimmed)
+        if len(alnum) < 4:
+            return False, "too short", None, None, None
 
-    # Reject altered variant or quantization tokens relative to product.display_name (R8).
+    if not _CJK_RE.search(trimmed) and is_bare_token(trimmed):
+        return False, "bare token", None, None, None
+    if _is_sentence_like_name(trimmed):
+        return False, "sentence-like description", None, None, None
+    if _is_generic_tier_stem_name(trimmed):
+        return False, "generic tier stem", None, None, None
+
+    if not finding_ctx.get("brand_id") and product.brand_id:
+        finding_ctx["brand_id"] = product.brand_id
+    if not finding_ctx.get("brand_id") and not finding_ctx.get("category") and product.product_type_id:
+        finding_ctx["category"] = product.product_type_code
+    if not looks_like_product_name(trimmed, finding_ctx):
+        return False, "does not look like product name", None, None, None
+
     if product.display_name and _variant_quant_tokens(trimmed) != _variant_quant_tokens(product.display_name):
-        return False, "altered variant or quantization token"
+        return False, "altered variant or quantization token", None, None, None
 
-    # Reject Brand names, Company names, and BrandDiscoveryCandidateToken forms (R8).
     if Brand.objects.filter(
         Q(nickname__iexact=trimmed)
         | Q(display_name__iexact=trimmed)
         | Q(display_name_en__iexact=trimmed)
         | Q(display_name_zh_cn__iexact=trimmed)
     ).exists():
-        return False, "matches brand label"
+        return False, "matches brand label", None, None, None
     if Company.objects.filter(
         Q(nickname__iexact=trimmed) | Q(labels__label__iexact=trimmed)
     ).exists():
-        return False, "matches company label"
+        return False, "matches company label", None, None, None
     if BrandDiscoveryCandidateToken.objects.filter(form__iexact=trimmed).exists():
-        return False, "matches brand discovery token"
+        return False, "matches brand discovery token", None, None, None
 
-    # Reject aliases already owned by a competing Product's canonical/confirmed identity (KTD7).
+    # Reject aliases already owned by a competing Product's canonical/confirmed identity.
     effective_scope = _infer_scoped_brand(trimmed, product, scoped_brand_id)
     with connection.cursor() as cursor:
         cursor.execute(
@@ -921,9 +968,55 @@ def is_admissible_runtime_alias(
         )
         for _other_id, other_scope in cursor.fetchall():
             if other_scope is None or effective_scope is None or _brands_compatible(other_scope, effective_scope):
-                return False, "owned by competing confirmed product"
+                return False, "owned by competing confirmed product", None, None, None
 
-    return True, "ok"
+    return True, "ok", trimmed, normalized, effective_scope
+
+
+def is_admissible_runtime_alias(
+    name: str | None,
+    product: Product,
+    *,
+    finding: Mapping[str, Any] | None = None,
+    scoped_brand_id: str | None = None,
+) -> tuple[bool, str]:
+    """Validate whether ``name`` may be recorded as a ``runtime_observed`` alias for ``product``."""
+    admitted, reason, _, _, _ = _admit_runtime_alias(
+        name,
+        product,
+        finding=finding,
+        scoped_brand_id=scoped_brand_id,
+    )
+    return admitted, reason
+
+
+def _insert_alias_evidence(
+    cursor,
+    *,
+    alias_id: int,
+    post: Post | None,
+    anchor_claim: EventDossierClaim | None,
+    observed_at,
+) -> None:
+    author_key, root_post_id = _derive_witness_provenance(post)
+    cursor.execute(
+        """
+        INSERT INTO product_alias_evidence (
+            product_alias_id, source_post_id, source_claim_id,
+            author_account_key, root_post_id, observed_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        [
+            alias_id,
+            post.pk if post is not None else None,
+            anchor_claim.pk if anchor_claim is not None else None,
+            author_key,
+            root_post_id,
+            observed_at,
+        ],
+    )
 
 
 @transaction.atomic
@@ -944,7 +1037,7 @@ def record_mapping_alias(
     if not raw_alias or not normalized or len(normalized) > MAX_NORMALIZED_LENGTH:
         return None
 
-    # Never duplicate canonical identifiers (R2).
+    # Never duplicate canonical identifiers.
     if normalized == normalize_native_slug(mapping.normalized_identifier):
         return None
     if mapping.source_id == "hf" and product.repo_id and normalized == normalize_native_slug(product.repo_id):
@@ -1000,7 +1093,7 @@ def record_release_claim_alias(
     """Atomically record a confirmed ``release_claim`` alias and its anchor witness row."""
     if not isinstance(alias, str):
         return None
-    raw_alias = " ".join(alias.strip(_WS_STRIP).split())
+    raw_alias = _clean_alias_text(alias)
     normalized = normalize_name_alias(raw_alias)
     if not raw_alias or not normalized or len(normalized) > MAX_NORMALIZED_LENGTH:
         return None
@@ -1059,29 +1152,16 @@ def record_release_claim_alias(
                 source_subject_mapping__isnull=True,
             ).first()
         alias_id = row[0]
-        author_key, root_post_id = _derive_witness_provenance(post)
-        cursor.execute(
-            """
-            INSERT INTO product_alias_evidence (
-                product_alias_id, source_post_id, source_claim_id,
-                author_account_key, root_post_id, observed_at
-            )
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT DO NOTHING
-            """,
-            [
-                alias_id,
-                post.pk if post is not None else None,
-                anchor_claim.pk,
-                author_key,
-                root_post_id,
-                anchor_claim.recorded_at or timezone.now(),
-            ],
+        _insert_alias_evidence(
+            cursor,
+            alias_id=alias_id,
+            post=post,
+            anchor_claim=anchor_claim,
+            observed_at=anchor_claim.recorded_at or timezone.now(),
         )
     return ProductAlias.objects.get(pk=alias_id)
 
 
-@transaction.atomic
 def record_runtime_observed_alias(
     product: Product,
     alias: str | None,
@@ -1095,88 +1175,81 @@ def record_runtime_observed_alias(
     """Gate and atomically upsert a ``runtime_observed`` alias, promoting on independent corroboration."""
     if post is None and anchor_claim is None:
         return None
-    admitted, _reason = is_admissible_runtime_alias(
+    admitted, _reason, raw_alias, normalized, effective_scope = _admit_runtime_alias(
         alias,
         product,
         finding=finding,
         scoped_brand_id=scoped_brand_id,
     )
-    if not admitted:
+    if not admitted or raw_alias is None or normalized is None:
         return None
-    raw_alias = " ".join(alias.strip(_WS_STRIP).split())
-    normalized = normalize_name_alias(raw_alias)
-    effective_scope = _infer_scoped_brand(raw_alias, product, scoped_brand_id)
 
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            INSERT INTO product_aliases (
-                product_id, alias, normalized_alias, alias_kind, trust_status,
-                scoped_brand_id, source_id, source_subject_mapping_id,
-                policy_version, reviewed_by, reviewed_at, review_reason,
-                created_at, updated_at
-            )
-            VALUES (
-                %s, %s, %s, 'runtime_observed', 'observed',
-                %s, NULL, NULL, %s, '', NULL, '', NOW(), NOW()
-            )
-            ON CONFLICT (product_id, normalized_alias)
-            WHERE source_subject_mapping_id IS NULL
-            DO UPDATE SET updated_at = NOW()
-            WHERE product_aliases.trust_status <> 'rejected'
-            RETURNING id, alias_kind, trust_status
-            """,
-            [product.pk, raw_alias, normalized, effective_scope, policy_version],
-        )
-        row = cursor.fetchone()
-        if row is None:
-            # Terminal rejected row: leave completely untouched (R9).
-            return ProductAlias.objects.filter(
-                product_id=product.pk,
-                normalized_alias=normalized,
-                source_subject_mapping__isnull=True,
-            ).first()
-        alias_id, alias_kind, trust_status = row
-        author_key, root_post_id = _derive_witness_provenance(post)
-        observed_at = (
-            (post.created_at if post is not None and post.created_at is not None else None)
-            or (anchor_claim.recorded_at if anchor_claim is not None and anchor_claim.recorded_at is not None else None)
-            or timezone.now()
-        )
-        cursor.execute(
-            """
-            INSERT INTO product_alias_evidence (
-                product_alias_id, source_post_id, source_claim_id,
-                author_account_key, root_post_id, observed_at
-            )
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT DO NOTHING
-            """,
-            [
-                alias_id,
-                post.pk if post is not None else None,
-                anchor_claim.pk if anchor_claim is not None else None,
-                author_key,
-                root_post_id,
-                observed_at,
-            ],
-        )
-
-    if alias_kind == ProductAlias.AliasKind.RUNTIME_OBSERVED and trust_status == ProductAlias.TrustStatus.OBSERVED:
-        distinct_authors, distinct_roots = _count_independent_runtime_witnesses(alias_id)
-        if distinct_authors >= 2 and distinct_roots >= 2:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE product_aliases
-                    SET trust_status = 'corroborated', updated_at = NOW()
-                    WHERE id = %s
-                      AND alias_kind = 'runtime_observed'
-                      AND trust_status = 'observed'
-                    """,
-                    [alias_id],
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO product_aliases (
+                    product_id, alias, normalized_alias, alias_kind, trust_status,
+                    scoped_brand_id, source_id, source_subject_mapping_id,
+                    policy_version, reviewed_by, reviewed_at, review_reason,
+                    created_at, updated_at
                 )
-    return ProductAlias.objects.get(pk=alias_id)
+                VALUES (
+                    %s, %s, %s, 'runtime_observed', 'observed',
+                    %s, NULL, NULL, %s, '', NULL, '', NOW(), NOW()
+                )
+                ON CONFLICT (product_id, normalized_alias)
+                WHERE source_subject_mapping_id IS NULL
+                DO UPDATE SET updated_at = NOW()
+                WHERE product_aliases.trust_status <> 'rejected'
+                RETURNING id, alias_kind, trust_status
+                """,
+                [product.pk, raw_alias, normalized, effective_scope, policy_version],
+            )
+            row = cursor.fetchone()
+            if row is None:
+                # Terminal rejected row: leave completely untouched.
+                return ProductAlias.objects.filter(
+                    product_id=product.pk,
+                    normalized_alias=normalized,
+                    source_subject_mapping__isnull=True,
+                ).first()
+            alias_id, alias_kind, trust_status = row
+            observed_at = (
+                (post.created_at if post is not None and post.created_at is not None else None)
+                or (
+                    anchor_claim.recorded_at
+                    if anchor_claim is not None and anchor_claim.recorded_at is not None
+                    else None
+                )
+                or timezone.now()
+            )
+            _insert_alias_evidence(
+                cursor,
+                alias_id=alias_id,
+                post=post,
+                anchor_claim=anchor_claim,
+                observed_at=observed_at,
+            )
+
+        if (
+            alias_kind == ProductAlias.AliasKind.RUNTIME_OBSERVED
+            and trust_status == ProductAlias.TrustStatus.OBSERVED
+        ):
+            distinct_authors, distinct_roots = _count_independent_runtime_witnesses(alias_id)
+            if distinct_authors >= 2 and distinct_roots >= 2:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        UPDATE product_aliases
+                        SET trust_status = 'corroborated', updated_at = NOW()
+                        WHERE id = %s
+                          AND alias_kind = 'runtime_observed'
+                          AND trust_status = 'observed'
+                        """,
+                        [alias_id],
+                    )
+        return ProductAlias.objects.get(pk=alias_id)
 
 
 @transaction.atomic
@@ -1196,7 +1269,7 @@ def record_manual_alias(
         raise ValueError("review_reason is required")
     if not isinstance(alias, str) or not alias.strip(_WS_STRIP):
         raise ValueError("alias must be non-blank")
-    raw_alias = " ".join(alias.strip(_WS_STRIP).split())
+    raw_alias = _clean_alias_text(alias)
     normalized = normalize_name_alias(raw_alias)
     if not normalized or len(normalized) > MAX_NORMALIZED_LENGTH:
         raise ValueError("normalized alias exceeds 256 characters or is blank")

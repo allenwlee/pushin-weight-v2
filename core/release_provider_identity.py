@@ -397,22 +397,22 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
         schedule_identified_entity(product)
     from core.product_aliases import (
         normalize_native_slug,
-        product_aliases_for_product,
         record_mapping_alias,
     )
 
     redirect_alias = cited_repo if cited_repo and cited_repo.casefold() != repo.casefold() else None
-    has_redirect_alias = redirect_alias is None or any(
-        row.normalized_alias == normalize_native_slug(redirect_alias)
-        for row in product_aliases_for_product(
-            product.pk,
-            min_trust="confirmed",
-            alias_kinds=(models.ProductAlias.AliasKind.PROVIDER_SLUG,),
+    if existing:
+        if redirect_alias is None:
+            return True
+        norm_redirect = normalize_native_slug(redirect_alias)
+        if models.ProductAlias.objects.filter(
+            product_id=product.pk,
+            normalized_alias=norm_redirect,
+            alias_kind=models.ProductAlias.AliasKind.PROVIDER_SLUG,
+            trust_status=models.ProductAlias.TrustStatus.CONFIRMED,
             source_id="hf",
-        )
-    )
-    if existing and has_redirect_alias:
-        return True
+        ).exists():
+            return True
     subject = product_measurement_subject(product)
     archive = archive_document(raw, encoding="decoded-body-v1")
     mapping = review_catalog_mapping(

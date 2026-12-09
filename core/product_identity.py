@@ -390,9 +390,6 @@ def _ensure_model_family(product, finding, claim):
     return ProductGroup.objects.get(group_key=group_key).pk
 
 
-_RELEASE_ALIAS_POLICY = "pulse-release-alias-v1"
-
-
 def source_alias_products(name, *, owner=None, finding=None):
     """Deploy 1 compatibility shim delegating release-claim alias lookups to core.product_aliases."""
     from core.product_aliases import lookup_product_identifiers

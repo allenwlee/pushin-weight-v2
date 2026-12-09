@@ -14,7 +14,7 @@ from typing import Literal
 from django.conf import settings
 from django.db.models import Q
 
-from core.product_identity_locks import hf_offering_key, hf_offering_name_pattern
+from core.product_identity_locks import hf_offering_key
 
 # A whitespace-separated pictograph suffix can decorate a display name.
 # Letters, digits, punctuation and attached symbols stay part of the name.
@@ -156,43 +156,27 @@ def _product_evidence(
     *,
     brand_id=None,
     finding=None,
-    include_runtime_corroborated=None,
 ):
     from core.product_aliases import (
-        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED,
         lookup_product_identifiers,
         lookup_provider_qualified_identifier,
     )
     from core.product_identity import _resolved_anchor_product
 
-    effective_rt = (
-        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
-        if include_runtime_corroborated is None
-        else include_runtime_corroborated
-    )
     # Provider-qualified native IDs carry the source and its namespace.
     provider_hits = lookup_provider_qualified_identifier(value)
     if provider_hits is not None:
         for hit in provider_hits:
             yield hit.product_id, hit.evidence
         return
-    if "/" in value:
-        for hit in lookup_product_identifiers(
-            value,
-            match_mode="native_slug",
-            brand_id=brand_id,
-            finding=finding,
-            include_runtime_corroborated=effective_rt,
-        ):
-            yield hit.product_id, hit.evidence
-        return
     for hit in lookup_product_identifiers(
         value,
         brand_id=brand_id,
         finding=finding,
-        include_runtime_corroborated=effective_rt,
     ):
         yield hit.product_id, hit.evidence
+    if "/" in value:
+        return
     for claim, packet in _selected_release_anchors(value):
         product_id = _resolved_anchor_product(
             claim, claim.event_dossier_source.event_dossier, packet=packet
@@ -417,7 +401,6 @@ def _identify(
     apply_writers,
     brand_id=None,
     finding=None,
-    include_runtime_corroborated=None,
 ):
     value = string1.strip()
     if table not in {"brand", "company", "product"}:
@@ -431,7 +414,6 @@ def _identify(
                 unresolved,
                 brand_id=brand_id,
                 finding=finding,
-                include_runtime_corroborated=include_runtime_corroborated,
             )
         elif table == "company":
             matches = _company_evidence(value)
@@ -463,7 +445,6 @@ def lookup_identifier(
     *,
     brand_id: str | None = None,
     finding: dict | None = None,
-    include_runtime_corroborated: bool | None = None,
 ) -> Identification:
     """Read identity evidence without running a source-qualified writer."""
     return _identify(
@@ -472,7 +453,6 @@ def lookup_identifier(
         apply_writers=False,
         brand_id=brand_id,
         finding=finding,
-        include_runtime_corroborated=include_runtime_corroborated,
     )
 
 
@@ -482,7 +462,6 @@ def smartidentifier(
     *,
     brand_id: str | None = None,
     finding: dict | None = None,
-    include_runtime_corroborated: bool | None = None,
 ) -> Identification:
     """Resolve a typed literal and apply qualified local evidence when needed."""
     return _identify(
@@ -491,5 +470,4 @@ def smartidentifier(
         apply_writers=True,
         brand_id=brand_id,
         finding=finding,
-        include_runtime_corroborated=include_runtime_corroborated,
     )

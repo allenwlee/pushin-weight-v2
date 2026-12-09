@@ -1423,6 +1423,9 @@ def _resolve_evidence_subject_identities(
             .distinct()
             .order_by("nickname")[:2]
         )
+        if len(brands) >= 2:
+            resolved.append(subject)
+            continue
         from core.product_aliases import lookup_product_identifiers
 
         product_hits = lookup_product_identifiers(
@@ -1431,14 +1434,7 @@ def _resolve_evidence_subject_identities(
             include_inactive=True,
         )
         product_ids = sorted({hit.product_id for hit in product_hits})
-        products = (
-            list(
-                Product.objects.filter(pk__in=product_ids[:2]).order_by("display_name", "id")
-            )
-            if product_ids
-            else []
-        )
-        if len(brands) == 1 and not products:
+        if len(brands) == 1 and not product_ids:
             brand = brands[0]
             name_en = brand.display_name_en or brand.display_name or brand.nickname
             subject.update(
@@ -1448,17 +1444,18 @@ def _resolve_evidence_subject_identities(
                 name_en_snapshot=name_en,
                 name_zh_cn_snapshot=brand.display_name_zh_cn or name_en,
             )
-        elif len(products) == 1 and not brands:
-            product = products[0]
-            name = product.display_name or product.repo_id or str(product.product_key)
-            subject.update(
-                identity_type=TrendNarrativeSubject.IdentityType.PRODUCT,
-                product_id=product.pk,
-                observed_name="",
-                canonical_key_snapshot=product.repo_id or str(product.product_key),
-                name_en_snapshot=name,
-                name_zh_cn_snapshot=name,
-            )
+        elif len(product_ids) == 1 and not brands:
+            product = Product.objects.filter(pk=product_ids[0]).first()
+            if product is not None:
+                name = product.display_name or product.repo_id or str(product.product_key)
+                subject.update(
+                    identity_type=TrendNarrativeSubject.IdentityType.PRODUCT,
+                    product_id=product.pk,
+                    observed_name="",
+                    canonical_key_snapshot=product.repo_id or str(product.product_key),
+                    name_en_snapshot=name,
+                    name_zh_cn_snapshot=name,
+                )
         resolved.append(subject)
     return resolved
 
