@@ -26,8 +26,34 @@ _CASUAL_USAGE_REPLY = re.compile(
     re.IGNORECASE,
 )
 _RELEASE_VERB = re.compile(
-    r"\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|ship(?:ped|ping)?|open[- ]?sourc(?:e|ed|ing)|"
-    r"announc(?:e|ed|ing)|introduc(?:e|ed|ing)|unveil(?:ed|ing)?)\b|发布|开源|推出|公開|リリース",
+    r"\b(?:releas(?:ed|ing)|launch(?:ed|ing)?|ship(?:ped|ping)?|open[- ]?sourc(?:ed|ing)|"
+    r"announc(?:e|ed|ing)|introduc(?:e|ed|ing)|unveil(?:ed|ing)?|roll(?:ed|ing)?\s+out|"
+    r"dropp(?:ed|ing)|publish(?:ed|ing))\b"
+    r"|发布|开源了|正式开源|推出|正式放出|放出来了|上线了|正式上线|公開|公表|リリース",
+    re.IGNORECASE,
+)
+_ROUNDUP_LISTICLE_HEADER = re.compile(
+    r"(?:"
+    r"\b(?:top\s+)?\d+\s+(?:best|top|uncensored|open[- ]?weight|open[- ]?source|local|free|new)?\s*"
+    r"(?:ai\s+)?models?\b[^\n]{0,80}(?:under|released\s+this\s+(?:month|week|year)|that\s+beat|to\s+try|you\s+can\s+run|worth)"
+    r"|(?:盘点|汇总|合集|一览)[^\n]{0,40}(?:大模型|模型|AI)"
+    r"|\b\d+\s*个国家(?:/地区)?的代表性大模型"
+    r")",
+    re.IGNORECASE,
+)
+_REGIONAL_SURVEY_ROUNDUP = re.compile(
+    r"(?:盘点[^\n]{0,30}(?:代表性大模型|大模型)|\d+\s*个国家(?:/地区)?的代表性大模型)",
+)
+_PROMO_ROUNDUP_ALWAYS = re.compile(
+    r"羊毛汇总|羊毛日报|早间羊毛|每日羊毛|福利汇总|集体放水",
+    re.IGNORECASE,
+)
+_STOCK_OR_MARKET_ALERT_ALWAYS = re.compile(
+    r"(?:利好[·・]|利空[·・]|★[1-5]\s*[｜|]|A股盘后|A股收盘|盘后交账|板块异动|研报)",
+    re.IGNORECASE,
+)
+_NON_RELEASE_CLARIFICATION = re.compile(
+    r"\b(?:this\s+)?(?:isn['’]t|is\s+not)\s+a\s+new\s+(?:base\s+checkpoint|model|release)\b",
     re.IGNORECASE,
 )
 
@@ -44,26 +70,58 @@ def _is_sentence_like_name(name):
     return False
 
 
-def _is_non_release_listicle_or_casual_reply(anchor, finding, product):
-    """Guard provisional intake cards against listicle roundups and casual usage replies."""
-    if product is not None or anchor is None:
-        return False
+def non_release_intake_reason(anchor, finding, product=None):
+    """Return a concise non-release reason ONLY for pure non-product junk posts.
+
+    Real post-launch / secondary evidence about a named AI model or product (safety
+    evaluations, delayed weights notices, spec recaps, third-party hosting or free-access
+    updates, compatibility mentions, and esoteric uncataloged releases) is intentionally
+    preserved so SmartMatcher can attach it to an existing EventDossier or open a pending
+    EventDossier when no prior dossier exists.
+    """
+    if anchor is None:
+        return None
     source = getattr(anchor, "event_dossier_source", None)
     post = getattr(source, "post", None) if source is not None else None
     post_text = (getattr(post, "text", None) or "").strip()
     if not post_text:
-        return False
-    assertion = (anchor.assertion_text or "").strip()
+        return None
+    quoted_text = (getattr(post, "quoted_text", None) or "").strip()
+    release_text = f"{post_text}\n{quoted_text}" if quoted_text else post_text
+    has_release_verb = bool(_RELEASE_VERB.search(release_text))
+    assertion = (getattr(anchor, "assertion_text", None) or "").strip()
+
+    if _ROUNDUP_LISTICLE_HEADER.search(post_text) and len(_NUMBERED_LIST_LINE.findall(post_text)) >= 3:
+        return "The source is a multi-model roundup listicle rather than a release announcement."
+    if _REGIONAL_SURVEY_ROUNDUP.search(post_text):
+        return "The source is a multi-model survey roundup rather than a release announcement."
     if (
-        len(_NUMBERED_LIST_LINE.findall(post_text)) >= 3
+        product is None
+        and len(_NUMBERED_LIST_LINE.findall(post_text)) >= 3
         and _NUMBERED_LIST_LINE.match(assertion)
         and finding.get("novelty") == "availability_update"
     ):
-        return True
+        return "The source is a numbered multi-item availability listicle rather than a release announcement."
+    if _PROMO_ROUNDUP_ALWAYS.search(post_text):
+        return "The source is a generic coupon or promotional roundup rather than a release announcement."
+    if _STOCK_OR_MARKET_ALERT_ALWAYS.search(post_text):
+        return "The source is stock-market or brokerage commentary rather than a release announcement."
+    if _NON_RELEASE_CLARIFICATION.search(post_text) and not has_release_verb:
+        return "The source explicitly clarifies that this is not a new model or checkpoint."
     is_reply = bool(getattr(post, "in_reply_to_id", None)) or post_text.startswith("@")
-    if is_reply and _CASUAL_USAGE_REPLY.search(post_text) and not _RELEASE_VERB.search(post_text):
-        return True
-    return False
+    if (
+        product is None
+        and is_reply
+        and _CASUAL_USAGE_REPLY.search(post_text)
+        and not has_release_verb
+    ):
+        return "The source is an unlinked casual usage reply without a release announcement."
+    return None
+
+
+def _is_non_release_listicle_or_casual_reply(anchor, finding, product):
+    """Backward-compatible boolean wrapper around ``non_release_intake_reason``."""
+    return bool(non_release_intake_reason(anchor, finding, product=product))
 
 
 def qualified_product_name(finding, anchor, product=None):
@@ -250,6 +308,13 @@ def record_intake_conclusion(*, dossier, anchor, finding, product, identity_clai
     previous = dossier.current_review if dossier.current_review_id else None
     if keeps_resolved_product(previous, product):
         return None
+    if (
+        previous is not None
+        and previous.method_version == INTAKE_REVIEW_METHOD
+        and finding.get("novelty") == "unresolved"
+        and dossier.sources.exclude(pk=anchor.event_dossier_source_id).exists()
+    ):
+        return None
     claims = [anchor]
     if identity_claim is not None:
         identity_claim = canonical_claim(identity_claim, dossier)
@@ -267,7 +332,7 @@ def record_intake_conclusion(*, dossier, anchor, finding, product, identity_clai
     name, variant = offering_name_and_variant(finding, anchor, product=product)
     if not name or (product is None and _is_sentence_like_name(name)):
         return None
-    if _is_non_release_listicle_or_casual_reply(anchor, finding, product):
+    if non_release_intake_reason(anchor, finding, product=product):
         return None
     release = ProductReleaseInput(
         observed_name=name,

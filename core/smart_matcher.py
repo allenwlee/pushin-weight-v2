@@ -153,8 +153,226 @@ def graded_names(name, *, finding=None, product=None):
     return tuple(names)
 
 
-def identify_product(name, *, finding=None, anchor=None):
+def _normalized_company_keys(brand_id):
+    """Normalized owning-company identifiers for a brand from ``brands_companies``,
+    also including the brand's own normalized nickname when a matching ``Company`` exists
+    (e.g. brand ``alibaba`` alongside brand ``qwen`` -> company ``alibaba``)."""
+    from core.models import BrandCompany, Company
+
+    if not brand_id:
+        return set()
+    owners = list(BrandCompany.objects.filter(brand_id=brand_id).values_list("company_id", flat=True))
+    keys = {re.sub(r"[^0-9a-z]+", "", owner.lower()) for owner in owners if owner}
+    norm_brand = re.sub(r"[^0-9a-z]+", "", brand_id.lower())
+    if norm_brand and (
+        norm_brand in keys
+        or Company.objects.filter(nickname__iexact=brand_id).exists()
+        or BrandCompany.objects.filter(company__nickname__iexact=brand_id).exists()
+    ):
+        keys.add(norm_brand)
+    return keys
+
+
+def same_company_brands(brand_a, brand_b):
+    """True when two brand IDs are identical or share an owning company in ``brands_companies``."""
+    if not brand_a or not brand_b:
+        return False
+    if brand_a == brand_b:
+        return True
+    return bool(_normalized_company_keys(brand_a) & _normalized_company_keys(brand_b))
+
+
+def _same_company_sibling_brands(brand_id):
+    """All non-sentinel brand IDs sharing an owning company with ``brand_id``."""
+    from core.models import BrandCompany
+
+    keys = _normalized_company_keys(brand_id)
+    if not keys:
+        return [brand_id] if brand_id else []
+    siblings = []
+    for b_id, company_id in BrandCompany.objects.filter(
+        brand__is_sentinel=False
+    ).values_list("brand_id", "company_id"):
+        if company_id and re.sub(r"[^0-9a-z]+", "", company_id.lower()) in keys:
+            if b_id not in siblings:
+                siblings.append(b_id)
+    if brand_id and brand_id not in siblings:
+        siblings.insert(0, brand_id)
+    return siblings
+
+
+def _has_active_release_dossier(product):
+    """True when ``product`` already anchors at least one active ``product_release`` EventDossier."""
+    from django.db.models import OuterRef, Q, Subquery
+
+    from core.models import EventDossier, EventDossierIntakeDecision
+
+    latest = EventDossierIntakeDecision.objects.filter(
+        event_dossier_id=OuterRef("pk")
+    ).order_by("-recorded_at", "-pk").values("outcome")[:1]
+    return (
+        EventDossier.objects.filter(
+            event_kind_reference__code="product_release",
+            merged_into__isnull=True,
+        )
+        .filter(
+            Q(sources__claims__reported_product_id=product.pk)
+            | Q(current_review__product_release__product_id=product.product_key)
+        )
+        .annotate(latest_outcome=Subquery(latest))
+        .filter(
+            Q(latest_outcome__isnull=True)
+            | ~Q(latest_outcome__in=("non_release", "scam", "superseded"))
+        )
+        .exists()
+    )
+
+
+def _name_carries_brand_or_version(name, product):
+    """True when ``name`` is specific enough (brand-qualified or versioned) to disambiguate
+    an existing dossied catalog Product even when a third-party post carries no ``brand_id``."""
+    cleaned = " ".join((name or "").split())
+    if not cleaned or is_bare_token(cleaned):
+        return False
+    lowered = cleaned.casefold()
+    if product.brand_id:
+        for b_id in _same_company_sibling_brands(product.brand_id):
+            label = brand_label(b_id)
+            for token in (b_id, label):
+                if token and len(token) >= 3 and token.casefold() in lowered:
+                    return True
+    # Versioned or structured multi-token offering names (e.g. 'Ling-3.2-flash', 'Kimi K3.1 Pro',
+    # 'Qwen4-35B-A3B', 'Muse Ember 1.1', 'MiMo-V2.6-Pro').
+    if re.search(r"[A-Za-z][A-Za-z0-9]*(?:[-.\s]\d+(?:\.\d+)*|\d+[-.\s][A-Za-z0-9]+)", cleaned):
+        return True
+    return False
+
+
+def _resolve_canonical_product(candidate_ids, *, brand_id=None, name="", category=None, post_id=None):
+    """Resolve a set of candidate Product PKs into one canonical Product when unambiguous.
+
+    Prefers active non-sentinel branded catalog rows over unbranded third-party mirrors
+    (e.g. ``litert-community/...``), and collapses same-company duplicate rows
+    (e.g. ``qwen`` + ``alibaba`` both owned by ``alibaba``) toward the official repo-backed
+    or already-dossied Product. Returns ``None`` when genuinely competing companies collide.
+    """
+    from core.models import Product
+    from core.product_identity import release_category_supports_product
+
+    rows = list(
+        Product.objects.filter(pk__in=candidate_ids)
+        .exclude(private=True)
+        .exclude(disabled=True)
+        .select_related("brand")
+        .order_by("pk")
+    )
+    valid = [
+        p for p in rows
+        if release_category_supports_product(p, category, post_id=post_id, name=name)
+    ]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0], "unique active catalog product"
+    # Never collapse candidates that have genuinely different normalized display names
+    # (e.g. a real alias conflict between two distinct catalog Products on the same brand).
+    from core.product_identity_locks import hf_offering_key
+
+    name_keys = {hf_offering_key(p.display_name or "") for p in valid}
+    if len(name_keys) > 1:
+        return None
+    if brand_id:
+        brand_matched = [p for p in valid if p.brand_id and same_company_brands(p.brand_id, brand_id)]
+        if brand_matched:
+            valid = brand_matched
+            if len(valid) == 1:
+                return valid[0], f"brand/company-matched catalog product ({valid[0].brand_id})"
+    branded = [p for p in valid if p.brand_id and not (p.brand and p.brand.is_sentinel)]
+    if branded:
+        valid = branded
+        if len(valid) == 1:
+            return valid[0], f"canonical branded product over unbranded mirror ({valid[0].brand_id})"
+    # Drop auto-generated provisional publisher-<hex> stubs whenever a curated brand exists.
+    curated = [p for p in valid if p.brand_id and not p.brand_id.startswith("publisher-")]
+    if curated and len(curated) < len(valid):
+        valid = curated
+        if len(valid) == 1:
+            return valid[0], f"canonical curated brand over provisional publisher stub ({valid[0].brand_id})"
+    # If all remaining branded candidates share one owning company, prefer official repo / active dossier.
+    first = valid[0]
+    if first.brand_id and all(p.brand_id and same_company_brands(p.brand_id, first.brand_id) for p in valid[1:]):
+        valid.sort(key=lambda p: (
+            not bool(p.repo_id),
+            not _has_active_release_dossier(p),
+            p.pk,
+        ))
+        return valid[0], f"canonical same-company product ({valid[0].brand_id})"
+    # Prefer an established company-owned/repo-backed Product over an unlinked model-prefix
+    # brand duplicate (e.g. 'llama' owned by 'meta' over unlinked brand 'muse' on 'Muse Ember 1.1').
+    established = [p for p in valid if p.repo_id or _normalized_company_keys(p.brand_id)]
+    if established and len(established) < len(valid):
+        def _is_unlinked_model_name_brand(prod):
+            if prod.repo_id or _normalized_company_keys(prod.brand_id):
+                return False
+            tokens = {t for t in re.split(r"[^0-9a-z]+", (prod.display_name or "").lower()) if len(t) >= 3}
+            return (prod.brand_id or "").lower() in tokens
+
+        others = [p for p in valid if p not in established]
+        if all(_is_unlinked_model_name_brand(p) for p in others):
+            valid = established
+            if len(valid) == 1:
+                return valid[0], f"canonical company-owned product over unlinked model-name brand ({valid[0].brand_id})"
+            if all(same_company_brands(p.brand_id, valid[0].brand_id) for p in valid[1:]):
+                valid.sort(key=lambda p: (not bool(p.repo_id), not _has_active_release_dossier(p), p.pk))
+                return valid[0], f"canonical same-company product ({valid[0].brand_id})"
+    # Finally, if exactly one candidate already anchors an active release EventDossier while
+    # duplicate rows are undossied orphans, prefer the sole active-dossier Product.
+    dossied = [p for p in valid if _has_active_release_dossier(p)]
+    if len(dossied) == 1:
+        return dossied[0], f"sole active-dossier product ({dossied[0].brand_id})"
+    return None
+
+
+def _suffix_brand_candidates(name, *, brand_id=None, post=None):
+    """Build brand-qualified candidate names (e.g. 'Claude Haiku 5.5' from 'Haiku 5.5') using
+    verified brand hints or post brand attributions when direct lookup misses."""
+    from core.models import PostBrand
+
+    hint_brands = []
+    if brand_id:
+        hint_brands.extend(_same_company_sibling_brands(brand_id))
+    if post is not None:
+        for b_id in PostBrand.objects.filter(post=post, brand__is_sentinel=False).values_list("brand_id", flat=True):
+            for sib in _same_company_sibling_brands(b_id):
+                if sib not in hint_brands:
+                    hint_brands.append(sib)
+    post_text = (getattr(post, "text", None) or "").casefold() if post is not None else ""
+    if post_text and not hint_brands:
+        from core.models import Brand
+
+        for b_id, disp_en, disp in Brand.objects.filter(is_sentinel=False).values_list(
+            "nickname", "display_name_en", "display_name"
+        ):
+            for tok in (b_id, disp_en, disp):
+                if tok and len(tok) >= 4 and re.search(rf"(?<![0-9a-z]){re.escape(tok.casefold())}(?![0-9a-z])", post_text):
+                    for sib in _same_company_sibling_brands(b_id):
+                        if sib not in hint_brands:
+                            hint_brands.append(sib)
+                    break
+    qualified = []
+    lowered = name.casefold()
+    for b_id in hint_brands:
+        label = brand_label(b_id)
+        if label and not lowered.startswith(label.casefold()):
+            cand = f"{label} {name}"
+            if cand not in qualified:
+                qualified.append(cand)
+    return qualified
+
+
+def identify_product(name, *, finding=None, anchor=None, post=None, allow_existing_dossier_match=False):
     """Stage 5a: resolve a finding's name against our own records; never create or call out."""
+    from core.models import Product
     from core.product_identity import release_category_supports_product
     from core.smart_identifier import lookup_identifier
 
@@ -163,43 +381,298 @@ def identify_product(name, *, finding=None, anchor=None):
     if not name:
         return MatchResult("pending", evidence=("no name",))
     brand_id = finding.get("brand_id") or (anchor.reported_brand_id if anchor is not None else None) or None
+    if post is None and anchor is not None:
+        source = getattr(anchor, "event_dossier_source", None)
+        post = getattr(source, "post", None) if source is not None else None
+    post_id = getattr(post, "pk", None) if post is not None else None
     candidates = [name]
     evidence = []
     if is_bare_token(name):
+        if not brand_id and post is not None:
+            from core.models import PostBrand
+
+            sole_brands = list(
+                PostBrand.objects.filter(post=post, brand__is_sentinel=False)
+                .values_list("brand_id", flat=True)[:2]
+            )
+            if len(sole_brands) == 1:
+                brand_id = sole_brands[0]
         label = brand_label(brand_id) if brand_id else None
         if not label:
             return MatchResult("pending", names=(GradedName(name, "observed", "bare token"),),
                                evidence=("a bare token never names a Product alone; no verified brand to qualify it",))
         candidates = [f"{label} {name}"]
         evidence.append(f"bare token {name!r} qualified with brand {brand_id} as {candidates[0]!r}")
+    else:
+        for qual in _suffix_brand_candidates(name, brand_id=brand_id, post=post):
+            if qual not in candidates:
+                candidates.append(qual)
     for candidate in candidates:
         found = lookup_identifier("product", candidate)
         names = graded_names(candidate, finding=finding)
-        if found.status != "matched":
-            if found.status == "conflict":
+        product = None
+        extra_evidence = list(found.evidence)
+        if found.status == "matched":
+            if names[0].grade == "observed" and not allow_existing_dossier_match:
+                evidence.append(f"{candidate!r} is observed only; not linked")
+                continue
+            product = Product.objects.filter(pk=found.record_id).first()
+            if product is None:
+                continue
+            if not release_category_supports_product(product, finding.get("category"), post_id=post_id, name=name):
+                evidence.append(f"Product {product.pk} type does not support category {finding.get('category')}")
+                continue
+        elif found.status == "conflict":
+            resolved = _resolve_canonical_product(
+                found.candidate_ids,
+                brand_id=brand_id,
+                name=name,
+                category=finding.get("category"),
+                post_id=post_id,
+            )
+            if resolved is None:
                 return MatchResult("conflict", names=names, evidence=(*evidence, *found.evidence),
                                    candidate_ids=tuple(found.candidate_ids))
+            product, resolve_note = resolved
+            extra_evidence.append(resolve_note)
+        else:
             continue
-        if names[0].grade == "observed":
-            # R5: an observed name does nothing until confirmed or corroborated.
-            evidence.append(f"{candidate!r} is observed only; not linked")
-            continue
-        from core.models import Product
 
-        product = Product.objects.filter(pk=found.record_id).first()
-        if product is None:
-            continue
-        if not brand_id or product.brand_id != brand_id:
-            # A name alone is a lead (SmartIdentifier contract); the link needs the finding's
-            # verified brand to be the Product's brand. Third-party reports without a brand stay pending.
-            evidence.append(f"{candidate!r} names Product {product.pk} of brand {product.brand_id}; finding brand {brand_id or 'none'} does not confirm it")
-            continue
-        post_id = anchor.event_dossier_source.post_id if anchor is not None else None
-        if not release_category_supports_product(product, finding.get("category"), post_id=post_id, name=name):
-            evidence.append(f"Product {product.pk} type does not support category {finding.get('category')}")
-            continue
-        return MatchResult("matched", product.pk, names, (*evidence, *found.evidence), (product.pk,))
+        # Guard against alias conflict: if the finding explicitly declares an alias that
+        # already maps to a DIFFERENT catalog Product, preserve conflict instead of linking.
+        alias_ev = finding.get("alias_evidence")
+        alias_name = alias_ev.get("observed_name") if isinstance(alias_ev, dict) else None
+        if alias_name and alias_name.strip().casefold() != candidate.casefold():
+            alias_found = lookup_identifier("product", alias_name.strip())
+            alias_ids = set(alias_found.candidate_ids or ())
+            if alias_found.record_id is not None:
+                alias_ids.add(alias_found.record_id)
+            if alias_ids - {product.pk}:
+                return MatchResult(
+                    "conflict",
+                    names=names,
+                    evidence=(*evidence, *extra_evidence, f"alias {alias_name!r} maps to competing Product(s) {sorted(alias_ids - {product.pk})}"),
+                    candidate_ids=tuple(sorted(alias_ids | {product.pk})),
+                )
+
+        # Brand / dossier confirmation:
+        # 1. Exact brand match or same-company brand match (e.g. ernie <-> baidu, qwen <-> alibaba).
+        # 2. Unbranded catalog Product (e.g. Kimi K3.1 Pro) or specific / secondary mention matching
+        #    a Product that already anchors an active EventDossier.
+        brand_confirmed = bool(brand_id and product.brand_id and same_company_brands(product.brand_id, brand_id))
+        if not brand_confirmed:
+            has_dossier = _has_active_release_dossier(product)
+            secondary_or_specific = (
+                allow_existing_dossier_match
+                or finding.get("novelty") in {"unresolved", "availability_update", "historical_release"}
+                or product.brand_id is None
+                or _name_carries_brand_or_version(candidate, product)
+            )
+            if has_dossier and secondary_or_specific:
+                extra_evidence.append(
+                    f"confirmed via existing active EventDossier for Product {product.pk}"
+                )
+            else:
+                evidence.append(
+                    f"{candidate!r} names Product {product.pk} of brand {product.brand_id}; "
+                    f"finding brand {brand_id or 'none'} does not confirm it"
+                )
+                continue
+        return MatchResult("matched", product.pk, names, (*evidence, *extra_evidence), (product.pk,))
     return MatchResult("pending", names=graded_names(name, finding=finding), evidence=tuple(evidence) or ("no record carries this name",))
+
+
+def _dossier_is_compatible(dossier, finding, brand_id):
+    """True when ``dossier`` carries no conflicting version, variant, category, or company brand."""
+    from core.models import EventDossierClaim, ProductReleaseDetail
+    from core.product_release_dossiers import _read_pulse_packet
+
+    wanted_version = (finding.get("version") or "").strip().casefold()
+    wanted_variant = (finding.get("variant") or "").strip().casefold()
+    wanted_category = finding.get("category") or None
+
+    if dossier.current_review_id:
+        det = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).select_related("product").first()
+        if det:
+            if det.version_label and wanted_version and det.version_label.strip().casefold() != wanted_version:
+                return False
+            if det.variant and wanted_variant and det.variant.strip().casefold() != wanted_variant:
+                return False
+            if (
+                det.product_id
+                and det.product.brand_id
+                and brand_id
+                and not same_company_brands(det.product.brand_id, brand_id)
+            ):
+                return False
+
+    anchors = EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier=dossier,
+        scope_key__startswith="pulse-finding-v1:",
+        claim_kind_reference__code__in=("release_report", "release_signal"),
+    ).select_related("source_archive")[:20]
+    for anc in anchors:
+        try:
+            other = _read_pulse_packet(anc)["finding"]
+        except ValueError:
+            continue
+        other_ver = (other.get("version") or "").strip().casefold()
+        other_var = (other.get("variant") or "").strip().casefold()
+        other_cat = other.get("category") or None
+        other_brand = other.get("brand_id") or anc.reported_brand_id or None
+        if wanted_version and other_ver and wanted_version != other_ver:
+            return False
+        if wanted_variant and other_var and wanted_variant != other_var:
+            return False
+        if wanted_category and other_cat and wanted_category != other_cat:
+            return False
+        if brand_id and other_brand and not same_company_brands(brand_id, other_brand):
+            return False
+    return True
+
+
+def _pick_canonical_dossier(dossiers):
+    """Deterministically select the single canonical EventDossier among active compatible matches."""
+    from django.db.models import Count
+
+    from core.event_dossiers import binding_review
+    from core.models import EventDossier
+
+    ids = [d.pk for d in dossiers]
+    source_counts = dict(
+        EventDossier.objects.filter(pk__in=ids)
+        .annotate(src_count=Count("sources", distinct=True))
+        .values_list("pk", "src_count")
+    )
+    dossiers.sort(key=lambda d: (
+        not bool(binding_review(d)),
+        d.current_review_id is None,
+        -(source_counts.get(d.pk, 0)),
+        d.first_seen_at,
+        str(d.pk),
+    ))
+    return dossiers[0].pk
+
+
+def find_existing_release_dossier(finding, *, post=None, brand_id=None):
+    """Exhaustive DB-only Smart-Matcher search for an existing active ``product_release``
+    EventDossier BEFORE creating a new EventDossier for a non-release / secondary finding.
+
+    Searches:
+    1. Catalog ``Product`` matches (including same-company brands, canonical branded products
+       over community mirrors, unbranded dossied products like ``Kimi K3.1 Pro``, and
+       brand-prefixed suffixes like ``Haiku 5.5`` -> ``Claude Haiku 5.5``), then their active
+       compatible ``EventDossier``s.
+    2. Active name-matched ``EventDossier``s even when no catalog ``Product`` exists yet
+       (e.g. an esoteric model previously discovered via another post).
+
+    Returns the canonical existing ``EventDossier`` UUID if conclusively found, or ``None``
+    when the finding should intentionally create a new ``EventDossier``. Pure junk posts
+    return ``None`` so they are rejected downstream rather than polluting an existing dossier.
+    """
+    from types import SimpleNamespace
+
+    from django.db.models import OuterRef, Q, Subquery
+
+    from core.models import EventDossier, EventDossierIntakeDecision, Product
+    from core.product_identity import _norm_offering_key, looks_like_product_name
+    from core.product_release_reviews import _is_sentence_like_name, non_release_intake_reason
+
+    name = (finding.get("observed_name") or "").strip()
+    if not name or _is_sentence_like_name(name) or not looks_like_product_name(name, finding):
+        return None
+    if post is not None:
+        # Never attach pure junk (stock alerts, spam roundups, NSFW listicles) to a real dossier.
+        first_assertion = (finding.get("assertions") or [{}])[0]
+        probe_anchor = SimpleNamespace(
+            assertion_text=first_assertion.get("assertion_text") or name,
+            event_dossier_source=SimpleNamespace(post=post),
+        )
+        if non_release_intake_reason(probe_anchor, finding, product=None):
+            return None
+
+    eff_brand = brand_id or finding.get("brand_id") or None
+    latest_outcome = EventDossierIntakeDecision.objects.filter(
+        event_dossier_id=OuterRef("pk")
+    ).order_by("-recorded_at", "-pk").values("outcome")[:1]
+    base_qs = (
+        EventDossier.objects.filter(
+            event_kind_reference__code="product_release",
+            merged_into__isnull=True,
+        )
+        .annotate(latest_outcome=Subquery(latest_outcome))
+        .filter(
+            Q(latest_outcome__isnull=True)
+            | ~Q(latest_outcome__in=("non_release", "scam", "superseded"))
+        )
+    )
+
+    # Pass 1: Exhaustive catalog Product lookup via Smart-Matcher.
+    matched = identify_product(
+        name,
+        finding={**finding, "brand_id": eff_brand},
+        post=post,
+        allow_existing_dossier_match=True,
+    )
+    if matched.status == "matched" and matched.product_id is not None:
+        product = Product.objects.filter(pk=matched.product_id).first()
+        if product is not None:
+            cand_dossiers = list(
+                base_qs.filter(
+                    Q(sources__claims__reported_product_id=product.pk)
+                    | Q(current_review__product_release__product_id=product.product_key)
+                )
+                .select_related("current_review")
+                .distinct()[:25]
+            )
+            compatible = [d for d in cand_dossiers if _dossier_is_compatible(d, finding, eff_brand)]
+            if compatible:
+                return _pick_canonical_dossier(compatible)
+
+    # Pass 2: Active uncataloged EventDossiers by exact normalized offering key (no 14-day cutoff).
+    if is_bare_token(name) and not eff_brand:
+        return None
+    wanted_key = _norm_offering_key(name, brand_id=eff_brand)
+    if not wanted_key:
+        return None
+    first_token = re.split(r"[\s\-/:]+", name, maxsplit=1)[0]
+    probe = first_token[:5] if len(first_token) >= 5 else first_token
+    if len(probe) < 3:
+        return None
+    name_dossiers = list(
+        base_qs.filter(
+            Q(
+                sources__claims__scope_key__startswith="pulse-name-v1:",
+                sources__claims__assertion_text__icontains=probe,
+            )
+            | Q(current_review__product_release__observed_name__icontains=probe)
+        )
+        .select_related("current_review")
+        .distinct()[:30]
+    )
+    exact_dossiers = []
+    from core.models import EventDossierClaim, ProductReleaseDetail
+
+    for dossier in name_dossiers:
+        if not _dossier_is_compatible(dossier, finding, eff_brand):
+            continue
+        names_seen = set(
+            EventDossierClaim.objects.filter(
+                event_dossier_source__event_dossier=dossier,
+                scope_key__startswith="pulse-name-v1:",
+            ).values_list("assertion_text", flat=True)[:10]
+        )
+        if dossier.current_review_id:
+            obs = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).values_list(
+                "observed_name", flat=True
+            ).first()
+            if obs:
+                names_seen.add(obs)
+        if any(_norm_offering_key(cand, brand_id=eff_brand) == wanted_key or _norm_offering_key(cand) == wanted_key for cand in names_seen):
+            exact_dossiers.append(dossier)
+    if exact_dossiers:
+        return _pick_canonical_dossier(exact_dossiers)
+    return None
 
 
 def _sibling_anchors(brand_id, category, around, *, exclude_dossier=None):

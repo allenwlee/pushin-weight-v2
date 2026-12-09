@@ -24,6 +24,7 @@
   <h2>{% if entry.name %}{{ entry.name }}{% else %}{% if entry.has_pulse_finding %}{% trans 'Classifier finding with no product name' %}{% elif entry.review_id %}{% trans 'Reviewed release with no product name' %}{% else %}{% trans 'Release candidate with no linked product name' %}{% endif %}{% endif %}</h2>
   <p class="ownership">{% if entry.brand %}{{ entry.brand.name }}{% else %}{% trans 'Brand pending' %}{% endif %}{% if entry.family %}<span aria-hidden="true"> · </span>{{ entry.family.name }}{% endif %}<span aria-hidden="true"> · </span>{% for company in entry.companies %}{{ company.name }}{% if not forloop.last %} / {% endif %}{% empty %}{% trans 'Company pending' %}{% endfor %}{% if entry.companies_more %} · {% trans 'Additional ownership records' %}{% endif %}</p>
   {% if entry.product_identity_state == 'reported' %}<p class="muted">{% trans 'Reported product identity — awaiting review' %}</p>{% elif entry.product_identity_state == 'pending' %}<p class="muted">{% trans 'Product identity pending' %}</p>{% endif %}
+  {% if entry.pending_release_note %}<p class="muted" data-pulse-pending-note>{{ entry.pending_release_note }}</p>{% endif %}
   {% if not entry.provider_mapping_present %}<p class="muted">{% trans 'Provider identity pending' %}</p>{% endif %}
   {% if entry.identity_conflict %}<p class="notice">{% trans 'Sources refer to competing identities.' %}</p>{% endif %}
   {% if entry.category_conflict %}<p class="notice">{{ entry.category_conflict_label }}</p>{% endif %}

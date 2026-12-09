@@ -114,7 +114,18 @@ def _card(row):
         "new_release": _("New release"), "historical_release": _("Historical release"),
         "availability_update": _("Availability update"),
     }
+    pending_release_note = ""
+    if (
+        status not in {"non_release", "scam", "superseded", "retired"}
+        and novelty in {None, "unresolved", "availability_update"}
+        and not row.get("timeline_date")
+        and not row.get("release_dates")
+    ):
+        pending_release_note = _(
+            "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
+        )
     return {**row, "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
+            "pending_release_note": pending_release_note,
             "timeline_kind_label": kinds.get(row.get("timeline_date_kind")),
             "can_open_chart": (novelty != "availability_update" or row.get("has_historical_launch") or (
                 row.get("product_key") and not row.get("identity_conflict")

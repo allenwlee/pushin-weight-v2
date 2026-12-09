@@ -1604,3 +1604,7 @@ msgstr "現在の期間"
 #: monitor/trend_narrative_projection.py
 msgid "Saved recap"
 msgstr "保存済みの要約"
+
+#: monitor/pulse_views.py
+msgid "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
+msgstr "二次情報から検知されました。正式な公開日およびリリース詳細は確認中で、判明次第更新されます。"

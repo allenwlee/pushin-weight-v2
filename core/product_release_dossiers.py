@@ -951,6 +951,8 @@ def persist_classified_release_findings(
             encoding="selected-json-canonical-v1",
             capture_kind="product_release_intake",
         )
+        first = _pulse_assertion(assertions[0])
+        resolved_brand_id = _source_brand_id(post, finding, first)
         matches = {
             dossier_id for dossier_id, previous in prior.get(_offering_label(finding), ())
             if _compatible_source_finding(previous, finding)
@@ -960,14 +962,26 @@ def persist_classified_release_findings(
         elif len(matches) == 1:
             dossier_id, = matches
         else:
-            dossier_id = create_dossier(
-                event_kind="product_release",
-                identity_key=identity_key(
-                    "pulse-finding-v1",
-                    json.dumps([source, key], sort_keys=True, separators=(",", ":")),
-                ),
-                first_seen_at=first_seen,
-            ).pk
+            matched_dossier_id = None
+            if finding["novelty"] == "unresolved" and finding.get("observed_name"):
+                # Non-release / secondary mentions exhaustively search existing DB records
+                # via Smart-Matcher BEFORE creating a new EventDossier.
+                from core.smart_matcher import find_existing_release_dossier
+
+                matched_dossier_id = find_existing_release_dossier(
+                    finding, post=post, brand_id=resolved_brand_id,
+                )
+            if matched_dossier_id is not None:
+                dossier_id = matched_dossier_id
+            else:
+                dossier_id = create_dossier(
+                    event_kind="product_release",
+                    identity_key=identity_key(
+                        "pulse-finding-v1",
+                        json.dumps([source, key], sort_keys=True, separators=(",", ":")),
+                    ),
+                    first_seen_at=first_seen,
+                ).pk
         # Merges retain historical rows and copy claims to the canonical dossier.
         from core.product_release_pipeline import canonical_dossier
 
@@ -980,7 +994,6 @@ def persist_classified_release_findings(
                 else {"observation_id": source["id"]}
             ),
         )
-        first = _pulse_assertion(assertions[0])
         # The dossier lock makes a repeated source/revision/key deterministic.
         EventDossier.objects.select_for_update().get(pk=event.pk)
         existing = EventDossierClaim.objects.filter(
@@ -1016,7 +1029,6 @@ def persist_classified_release_findings(
                     "effective_precision": "day",
                     "effective_date": parsed_day,
                 }
-        resolved_brand_id = _source_brand_id(post, finding, first)
         anchor = add_claim(
             linked.pk,
             claim_kind="release_report"

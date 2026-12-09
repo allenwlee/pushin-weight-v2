@@ -1531,3 +1531,7 @@ msgstr "当前窗口"
 #: monitor/trend_narrative_projection.py
 msgid "Saved recap"
 msgstr "已保存摘要"
+
+#: monitor/pulse_views.py
+msgid "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
+msgstr "通过后续线索发现——正式发布日期和发布详情待补充，找到原始发布后将自动更新。"

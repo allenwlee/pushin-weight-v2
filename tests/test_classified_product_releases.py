@@ -6499,7 +6499,10 @@ def test_belfort_recovery_reuses_the_literal_reported_publisher_name(monkeypatch
             models.PostEnrichmentState.objects.create(post=later, translation_status="succeeded")
             runner._run_post_fetch([], run_id="ordinary-belfort-repeat")
             later_finding, = read_publication_findings(later.pk)
-            assert later_finding["dossier_id"] != dossier_id
+            # Exhaustive Smart-Matcher lookup attaches this secondary/unresolved repeat report
+            # directly onto Bel-0's existing EventDossier before creating a duplicate ED,
+            # preserving all 3 sources and avoiding redundant publisher re-fetches.
+            assert later_finding["dossier_id"] == dossier_id
             wakes.clear()
             advance()
             check_wake(True)

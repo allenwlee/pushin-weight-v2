@@ -779,3 +779,7 @@ msgstr "Current window"
 #: monitor/trend_narrative_projection.py
 msgid "Saved recap"
 msgstr "Saved recap"
+
+#: monitor/pulse_views.py
+msgid "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
+msgstr "Spotted from secondary evidence — official release date and launch details are pending and will be updated."

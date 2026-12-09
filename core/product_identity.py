@@ -714,11 +714,18 @@ def resolve_saved_release_finding(*, claim_id):
     from core.product_release_dossiers import project_finding_novelty
     from core.product_release_findings import discussion_only_reason
     from core.product_release_pipeline import record_intake_decision
+    from core.product_release_reviews import non_release_intake_reason
 
     # Old publications acquire the scalar projection on their ordinary P2 visit.
     project_finding_novelty(claim, finding)
     reason = discussion_only_reason(finding)
     method = "pulse-discussion-evidence-v1"
+    if not reason:
+        guardrail_reason = non_release_intake_reason(claim, finding, product=product)
+        if guardrail_reason:
+            reason = guardrail_reason
+            method = "pulse-non-release-guardrail-v1"
+    auto_non_release_methods = {"pulse-discussion-evidence-v1", "pulse-non-release-guardrail-v1"}
     if (unbound and claim.event_dossier_source.event_dossier_id == dossier.pk
             and not dossier.sources.exclude(pk=claim.event_dossier_source_id).exists()):
         latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
@@ -727,13 +734,13 @@ def resolve_saved_release_finding(*, claim_id):
                 event_dossier_source_id=claim.event_dossier_source_id,
                 scope_key=claim.scope_key,
             ).order_by("-recorded_at", "-pk").values_list("pk", flat=True).first()
-            if newest_anchor == claim.pk and (latest is None or latest.outcome == "pending" or latest.method_version == method):
+            if newest_anchor == claim.pk and (latest is None or latest.outcome == "pending" or latest.method_version in auto_non_release_methods):
                 record_intake_decision(dossier.pk, claim_id=claim.pk, outcome="non_release",
                                        actor="pulse-identity", reason=reason, method_version=method)
-        elif (latest and latest.method_version == method and latest.outcome == "non_release"
+        elif (latest and latest.method_version in auto_non_release_methods and latest.outcome == "non_release"
               and latest.supporting_claim_id != claim.pk and latest.supporting_claim.recorded_at < claim.recorded_at):
             record_intake_decision(dossier.pk, claim_id=claim.pk, outcome="pending", actor="pulse-identity",
-                                   reason="Newer source evidence supersedes the discussion-only finding.", method_version=method)
+                                   reason="Newer source evidence supersedes the non-release finding.", method_version=latest.method_version)
     if reason and not accepted:
         return {"status": "unresolved", "product_id": None, "product_key": None, "dossier_id": str(dossier.pk),
                 "anchor_claim_id": str(claim.pk), "identity_claim_id": None}
@@ -1326,6 +1333,7 @@ def resolve_saved_release_finding(*, claim_id):
     # Return today's publisher-supported identity to callers replaying that claim.
     if product is not None and disclosed_product is not None:
         product = disclosed_product
+    smart_or_corroborated = False
     if product is None and unbound and not identity_conflict and finding.get("observed_name"):
         # Smart-Matcher stage 5a: the ordinary paths left a Product-link gap; fill it from
         # our own records (confirmed or corroborated alias, or the one named sibling on the
@@ -1340,6 +1348,7 @@ def resolve_saved_release_finding(*, claim_id):
         if matched is not None:
             product, identity_claim = matched
             created = False
+            smart_or_corroborated = True
     if (
         product is None
         and unbound
@@ -1350,6 +1359,25 @@ def resolve_saved_release_finding(*, claim_id):
         promoted = _resolve_corroborated_or_repo_product(dossier, claim, finding)
         if promoted is not None:
             product, identity_claim, created = promoted
+            smart_or_corroborated = True
+    if smart_or_corroborated and product is not None:
+        # Record the event-membership claim so reconcile_product_release_events can merge
+        # Smart-Matcher and corroborated resolutions into the canonical EventDossier.
+        linked = dossier.sources.get(
+            post_id=claim.event_dossier_source.post_id,
+            collection_observation_id=claim.event_dossier_source.collection_observation_id,
+        )
+        add_claim(
+            linked.pk,
+            claim_kind="release_context",
+            scope_key=f"pulse-event-member-v1:{finding['finding_key']}:{_event_identity_hash(product, finding)}",
+            assertion_text="Finding has an exact source-qualified Product and version identity",
+            source_excerpt=claim.source_excerpt,
+            source_locator=claim.source_locator,
+            extraction_version="pulse-event-identity-v1",
+            source_archive_id=claim.source_archive_id,
+            reported_product_id=product.pk,
+        )
     from core.product_release_reviews import ensure_post_product_edge, record_intake_conclusion
 
     if product is not None and post is not None:
@@ -1963,7 +1991,7 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
         event_dossier_source__collection_observation_id=original.event_dossier_source.collection_observation_id,
         scope_key=original.scope_key, source_archive_id=original.source_archive_id,
     ).first()
-    if anchor is None or packet["finding"]["novelty"] == "unresolved":
+    if anchor is None:
         return {"status": "unresolved", "merged_ids": [], "more_remaining": False}
     if _same_post_second_launch(anchor, packet):
         _link_existing_repo_product(anchor, packet)
@@ -2556,8 +2584,6 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
         return empty
     packet = _read_pulse_packet(current_anchor)
     finding = packet["finding"]
-    if finding.get("novelty") == "unresolved":
-        return empty
     cur_name = (finding.get("observed_name") or "").strip()
     if not cur_name or _is_sentence_like_name(cur_name) or not looks_like_product_name(cur_name, finding):
         return empty
@@ -2606,14 +2632,25 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
         )
         if not anchors:
             return None
+        # Reject dossiers carrying conflicting pulse-event-member-v1: markers for the same finding.
+        for anc in anchors:
+            if anc.scope_key.startswith("pulse-finding-v1:"):
+                fkey = anc.scope_key.split(":", 1)[1]
+                member_keys = set(
+                    EventDossierClaim.objects.filter(
+                        event_dossier_source__event_dossier=dossier,
+                        scope_key__startswith=f"pulse-event-member-v1:{fkey}:",
+                        extraction_version="pulse-event-identity-v1",
+                    ).values_list("scope_key", flat=True)[:3]
+                )
+                if len(member_keys) > 1:
+                    return None
         keys, categories, brands, products, versions, variants, posts = set(), set(), set(), set(), set(), set(), set()
         for anc in anchors:
             try:
                 f = _read_pulse_packet(anc)["finding"]
             except ValueError:
                 continue
-            if f.get("novelty") == "unresolved":
-                return None
             b = f.get("brand_id") or anc.reported_brand_id or None
             k = _norm_offering_key(f.get("observed_name"), brand_id=b)
             if not k:
@@ -2641,7 +2678,12 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
                         brands.add(det.product.brand_id)
         if keys != {wanted_key}:
             return None
-        if len(products) > 1 or len(brands) > 1 or len(versions) > 1 or len(variants) > 1 or len(categories) > 1:
+        from core.smart_matcher import same_company_brands
+
+        brand_list = list(brands)
+        if len(brand_list) > 1 and not all(same_company_brands(brand_list[0], b) for b in brand_list[1:]):
+            return None
+        if len(products) > 1 or len(versions) > 1 or len(variants) > 1 or len(categories) > 1:
             return None
         return {
             "dossier": dossier,
@@ -2666,12 +2708,19 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
     if cur_prof is None or len(profiles) < 2:
         return empty
 
+    from core.smart_matcher import same_company_brands
+
     def _compatible(a, b):
         if a["posts"] & b["posts"]:
             return False
+        # When BOTH dossiers already carry a resolved Product, product-level reconciliation
+        # (_reconcile_product_release_events / _reconcile_missing_release_metadata) owns
+        # merging and enforces full marker and version-bridge checks.
+        if a["product_id"] and b["product_id"]:
+            return False
         if a["category"] and b["category"] and a["category"] != b["category"]:
             return False
-        if a["brand_id"] and b["brand_id"] and a["brand_id"] != b["brand_id"]:
+        if a["brand_id"] and b["brand_id"] and not same_company_brands(a["brand_id"], b["brand_id"]):
             return False
         if a["product_id"] and b["product_id"] and a["product_id"] != b["product_id"]:
             return False

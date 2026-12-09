@@ -187,9 +187,17 @@ end_date_precision, and confidence. Keep an unstated effective date null with
 unknown precision.
 """,
     "model_release_extraction": """
-Return one record per source-supported AI product release.
-Recaps, reseller availability, price comparisons, and vague roadmap claims do
-not qualify without an identifiable underlying release. Fields: brand_id,
+Return one record per source-supported AI product release or post-launch
+evidence report about a named AI model or product. Pure non-product junk —
+stock-market or brokerage commentary, crypto daily recaps, fringe non-AI
+preprints, generic multi-vendor coupon or freebie roundups, clickbait top-N
+NSFW model listicles, and technical clarifications stating there is no new
+model or checkpoint — does not qualify. Secondary mentions of a real named AI
+model or product (safety or benchmark evaluations, delayed or withheld weights
+notices, spec-sheet facts, third-party hosting or free-access updates, tool
+compatibility updates, and usage reports) DO qualify so they can attach to the
+product's release dossier, using novelty unresolved or availability_update
+rather than new_release. Fields: brand_id,
 organization_name, organization_handle, model_name, candidate_repo_id, version,
 release_channel (stable, preview, beta, or other), release_value,
 release_precision (day, month, year, or unknown), source_url, categories (one
@@ -2252,6 +2260,8 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
     source_kind = (
         "ambiguous profile observation"
         if role == "profile_affiliation_extraction"
+        else "candidate post"
+        if role == "model_release_extraction" and pulse_release
         else "already-positive post"
     )
     system = (
@@ -2315,6 +2325,18 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
             " day is a historical release or availability update. The account reporting the"
             " news is not its issuer. If the only builder credit is @handle, copy the spelling"
             " of that handle into organization_name and organization_handle."
+            ' Return {"records":[]} ONLY for pure non-product junk: stock-market, A-share, or'
+            " export-control commentary; crypto or non-AI daily recaps and fringe non-AI"
+            " preprints; generic multi-vendor coupon or freebie spam roundups; clickbait top-N"
+            " NSFW or multi-model listicles; and technical clarifications explicitly stating"
+            " there is no new model or checkpoint. Keep real secondary or post-launch evidence"
+            " about a named AI model or product (safety or cyber evaluations, delayed or"
+            " withheld weights notices, spec-sheet facts, third-party hosting or free-access"
+            " updates, tool-compatibility or /model picker mentions, usage benchmarks, and"
+            " esoteric models spotted without a launch post), but mark their novelty as"
+            " unresolved (or availability_update for access, hosting, or compatibility updates)"
+            " rather than new_release so they attach to an existing dossier or open a pending"
+            " dossier if uncataloged."
         )
     if role == "model_release_extraction" and pulse_release and post.author_id:
         from core.models import BrandAccount
