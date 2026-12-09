@@ -380,9 +380,21 @@ def test_product_alias_constraints_and_evidence_constraints():
         source_locator="https://x.com/i/status/alias-schema-post-1",
         extraction_version="test-v1",
     )
-    ProductAliasEvidence.objects.create(product_alias=base_alias, source_claim=claim)
+    ProductAliasEvidence.objects.create(product_alias=base_alias, source_post=post, source_claim=claim)
     with pytest.raises(IntegrityError), transaction.atomic():
-        ProductAliasEvidence.objects.create(product_alias=base_alias, source_claim=claim)
+        ProductAliasEvidence.objects.create(product_alias=base_alias, source_post=post, source_claim=claim)
+
+    # Re-extraction / second claim on the same post succeeds without colliding with post-only or prior claim witnesses
+    claim_reextracted = add_claim(
+        source.pk,
+        claim_kind="release_context",
+        scope_key="test:scope-v2",
+        assertion_text="test",
+        source_excerpt="Hello",
+        source_locator="https://x.com/i/status/alias-schema-post-1",
+        extraction_version="test-v2",
+    )
+    ProductAliasEvidence.objects.create(product_alias=base_alias, source_post=post, source_claim=claim_reextracted)
 
 
 def test_serving_role_gets_select_only_on_tables_and_view_with_zero_security_definer():

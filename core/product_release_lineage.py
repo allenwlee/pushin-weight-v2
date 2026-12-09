@@ -74,6 +74,8 @@ def quoted_parent_spelling(reported, excerpt):
             min_trust="confirmed",
             alias_kinds=("provider_slug", "manual_alias"),
         )
+        if row.alias_kind != "provider_slug"
+        or (row.source_subject_mapping is not None and dedicated_product_mapping(row.source_subject_mapping))
     )
     attested = matches(spellings)
     if len(attested) == 1:

@@ -290,10 +290,19 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
     assert conflict.status == "conflict"
     assert set(conflict.candidate_ids) == {r1.pk, r2.pk}
 
-    # Cross-brand corroborated runtime_observed alias on Brand A must NOT preempt Brand B explicit finding
+    # Cross-brand corroborated runtime_observed alias (with real independent witnesses) on Brand A
+    # must resolve for Brand A yet NOT preempt Brand B explicit finding
+    from core.models import Account, ProductAliasEvidence
+    from core.product_aliases import record_release_claim_alias
+    from tests.test_product_aliases_service import _create_release_post_and_dossier
+
     prod_a = Product.objects.create(brand=brand_a, display_name="Alpha Nova 2")
     prod_b = Product.objects.create(brand=brand_b, display_name="Beta Nova 2")
-    ProductAlias.objects.create(
+    cb_a1 = Account.x.create(author_id="cb-nova-a1")
+    cb_a2 = Account.x.create(author_id="cb-nova-a2")
+    cb_p1 = Post.objects.create(tweet_id="cb-nova-p1", author=cb_a1, text="Testing Nova 2 from Alpha")
+    cb_p2 = Post.objects.create(tweet_id="cb-nova-p2", author=cb_a2, text="Benchmarks on Nova 2")
+    nova_alias = ProductAlias.objects.create(
         product=prod_a,
         alias="Nova 2",
         normalized_alias="nova-2",
@@ -301,12 +310,71 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
         trust_status=ProductAlias.TrustStatus.CORROBORATED,
         policy_version="test-v1",
     )
+    ProductAliasEvidence.objects.create(product_alias=nova_alias, source_post=cb_p1, author_account=cb_a1, root_post_id=cb_p1.tweet_id)
+    ProductAliasEvidence.objects.create(product_alias=nova_alias, source_post=cb_p2, author_account=cb_a2, root_post_id=cb_p2.tweet_id)
     monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
+    # Positive check: witness-backed corroborated alias DOES resolve for Brand A
+    matched_a = identify_product(
+        "Nova 2",
+        finding={"observed_name": "Nova 2", "brand_id": brand_a.pk, "category": "model-llm"},
+    )
+    assert matched_a.status == "matched" and matched_a.product_id == prod_a.pk
+    # Negative check: Brand B explicit finding still matches Brand B's own product
     matched_b = identify_product(
         "Nova 2",
         finding={"observed_name": "Nova 2", "brand_id": brand_b.pk, "category": "model-llm"},
     )
     assert matched_b.status == "matched" and matched_b.product_id == prod_b.pk
+
+    # Cross-brand alias conflict guard catches Brand B finding declaring Brand A's release_claim alias
+    p_rel_a, _, anc_rel_a, _ = _create_release_post_and_dossier(
+        tweet_id="cb-rel-a",
+        author=cb_a1,
+        brand=brand_a,
+        product=prod_a,
+        text="Alpha Nova 2 aka NovaCoreX is live.",
+        observed_name="Alpha Nova 2",
+        alternate_name="NovaCoreX",
+    )
+    record_release_claim_alias(prod_a, "NovaCoreX", post=p_rel_a, anchor_claim=anc_rel_a)
+    conflict_guard = identify_product(
+        "Beta Nova 2",
+        finding={
+            "observed_name": "Beta Nova 2",
+            "brand_id": brand_b.pk,
+            "category": "model-llm",
+            "alias_evidence": {"observed_name": "NovaCoreX"},
+        },
+    )
+    assert conflict_guard.status == "conflict"
+    assert set(conflict_guard.candidate_ids) == {prod_a.pk, prod_b.pk}
+
+    # graded_names() grades unbackfilled Deploy 1 legacy pulse-release-alias-v1 claim as 'confirmed'
+    from core.event_dossiers import add_claim
+    from core.smart_matcher import graded_names
+
+    p_leg, _, anc_leg, _ = _create_release_post_and_dossier(
+        tweet_id="cb-leg-grade",
+        author=cb_a1,
+        brand=brand_b,
+        product=prod_b,
+        text="Beta Nova 2 aka LegacyGradeName is live.",
+        observed_name="Beta Nova 2",
+        alternate_name="LegacyGradeName",
+    )
+    add_claim(
+        anc_leg.event_dossier_source_id,
+        claim_kind="release_context",
+        scope_key="pulse-release-alias-v1:" + anc_leg.scope_key.removeprefix("pulse-finding-v1:"),
+        assertion_text="LegacyGradeName",
+        source_excerpt=p_leg.text,
+        source_locator=p_leg.tweet_url,
+        extraction_version="pulse-release-alias-v1",
+        source_archive_id=anc_leg.source_archive_id,
+        reported_product_id=prod_b.pk,
+        reported_brand_id=brand_b.pk,
+    )
+    assert graded_names("LegacyGradeName", finding={"brand_id": brand_b.pk})[0].grade == "confirmed"
 
 
 def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier(monkeypatch):

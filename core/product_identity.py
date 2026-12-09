@@ -391,20 +391,26 @@ def _ensure_model_family(product, finding, claim):
 
 
 def source_alias_products(name, *, owner=None, finding=None):
-    """Deploy 1 compatibility shim delegating release-claim alias lookups to core.product_aliases."""
+    """Deploy 1 compatibility shim delegating release/manual alias lookups to core.product_aliases."""
     from core.product_aliases import lookup_product_identifiers
 
     hits = lookup_product_identifiers(
         name,
         min_trust="confirmed",
-        alias_kinds=("release_claim",),
+        alias_kinds=("release_claim", "manual_alias"),
         match_mode="name",
         brand_id=owner,
         finding=finding,
+        strict_owner_brand_id=owner,
+        strict_finding=finding,
         entry_sources=("product_alias",),
         include_legacy_fallback=True,
     )
-    return {hit.product_id: hit.product_alias_id or hit.evidence for hit in hits}
+    return {
+        hit.product_id: hit.product_alias_id or hit.evidence
+        for hit in hits
+        if owner is None or (hit.brand_id and hit.brand_id.casefold() == owner.casefold())
+    }
 
 
 def _alternate_release_conflicts(product, *, post, alternate, finding):
@@ -1521,6 +1527,17 @@ def _materialize_reported_relationships(claim, product, finding):
             child = Product.objects.filter(pk=child_ids[0]).first()
             if child is None or child.product_type_id is None or product.product_type_id is None:
                 continue
+            resolved_parents = {
+                hit.product_id
+                for hit in lookup_product_identifiers(
+                    rel_claim.related_offering_name,
+                    min_trust="confirmed",
+                    brand_id=child.brand_id,
+                )
+                if hit.product_id != child.pk
+            }
+            if resolved_parents != {product.pk}:
+                continue
             if ProductRelationship.objects.filter(
                 parent_product_id=product.product_key,
                 child_product_id=child.product_key,
@@ -2493,7 +2510,8 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
         list(
             Product.objects.select_for_update(of=("self",))
             .filter(pk__in=hit_ids)
-            .select_related("product_type")[:3]
+            .select_related("product_type")
+            .order_by("pk")[:3]
         )
         if hit_ids
         else []

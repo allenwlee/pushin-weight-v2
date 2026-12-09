@@ -245,30 +245,41 @@ def backfill_product_aliases_db(
                     )
                     ON CONFLICT (product_id, normalized_alias)
                     WHERE source_subject_mapping_id IS NULL
-                    DO NOTHING
-                    RETURNING id
+                    DO UPDATE SET
+                        alias = CASE
+                            WHEN product_aliases.alias_kind = 'runtime_observed'
+                            THEN EXCLUDED.alias
+                            ELSE product_aliases.alias
+                        END,
+                        alias_kind = CASE
+                            WHEN product_aliases.alias_kind = 'runtime_observed'
+                            THEN 'release_claim'
+                            ELSE product_aliases.alias_kind
+                        END,
+                        trust_status = 'confirmed',
+                        scoped_brand_id = CASE
+                            WHEN product_aliases.alias_kind = 'runtime_observed'
+                            THEN NULL
+                            ELSE product_aliases.scoped_brand_id
+                        END,
+                        policy_version = CASE
+                            WHEN product_aliases.alias_kind = 'runtime_observed'
+                            THEN EXCLUDED.policy_version
+                            ELSE product_aliases.policy_version
+                        END,
+                        updated_at = NOW()
+                    WHERE product_aliases.trust_status <> 'rejected'
+                    RETURNING id, (xmax = 0) AS inserted
                     """,
                     [product_id, raw_name, norm_key, policy_version],
                 )
-                inserted_row = cursor.fetchone()
-                if inserted_row is not None:
+                upsert_row = cursor.fetchone()
+                if upsert_row is None:
+                    # Terminal rejected row: leave untouched and never attach new evidence.
+                    continue
+                alias_id, was_inserted = upsert_row
+                if was_inserted:
                     release_inserted += 1
-                    alias_id = inserted_row[0]
-                else:
-                    cursor.execute(
-                        """
-                        SELECT pa.id
-                        FROM product_aliases pa
-                        WHERE pa.product_id = %s
-                          AND pa.normalized_alias = %s
-                          AND pa.source_subject_mapping_id IS NULL
-                        """,
-                        [product_id, norm_key],
-                    )
-                    alias_row = cursor.fetchone()
-                    if alias_row is None:
-                        continue
-                    alias_id = alias_row[0]
                 effective_author = None if is_retweet else author_account_key
                 if post_id is None or (is_quote and not quoted_status_id):
                     root_post_id = ""

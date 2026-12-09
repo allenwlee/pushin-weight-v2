@@ -1957,6 +1957,7 @@ def _recover_card_owner(anchor, finding, report, budget, now):
                     name,
                     min_trust="confirmed",
                     alias_kinds=("provider_slug", "manual_alias"),
+                    brand_id=owner,
                     include_inactive=True,
                 )
                 if hit.brand_id == owner

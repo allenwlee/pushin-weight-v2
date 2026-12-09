@@ -231,7 +231,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='productaliasevidence',
-            constraint=models.UniqueConstraint(condition=models.Q(('source_post__isnull', False)), fields=('product_alias', 'source_post'), name='uq_product_alias_evidence_post'),
+            constraint=models.UniqueConstraint(condition=models.Q(('source_claim__isnull', True), ('source_post__isnull', False)), fields=('product_alias', 'source_post'), name='uq_product_alias_evidence_post'),
         ),
         migrations.AddConstraint(
             model_name='productaliasevidence',
@@ -244,5 +244,9 @@ class Migration(migrations.Migration):
         migrations.RunSQL(
             PRODUCT_LOOKUP_IDENTIFIERS_VIEW_SQL,
             reverse_sql=DROP_PRODUCT_LOOKUP_IDENTIFIERS_VIEW_SQL,
+        ),
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            reverse_sql="SET LOCAL lock_timeout = '5s';",
         ),
     ]

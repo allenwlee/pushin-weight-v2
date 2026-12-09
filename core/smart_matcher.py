@@ -143,22 +143,11 @@ def graded_names(name, *, finding=None, product=None):
         min_trust="corroborated",
         brand_id=brand_id,
         finding=finding,
-        include_legacy_fallback=False,
+        include_legacy_fallback=True,
     )
     confirmed_hit = next((h for h in hits if h.trust_status == "confirmed"), None)
     if confirmed_hit is not None:
         return (GradedName(name, "confirmed", confirmed_hit.evidence),)
-    fallback_hits = lookup_product_identifiers(
-        name,
-        min_trust="confirmed",
-        brand_id=brand_id,
-        finding=finding,
-        include_legacy_fallback=True,
-        entry_sources=(),
-    )
-    confirmed_fallback = next((h for h in fallback_hits if h.trust_status == "confirmed"), None)
-    if confirmed_fallback is not None:
-        return (GradedName(name, "confirmed", confirmed_fallback.evidence),)
     corroborated_hit = next((h for h in hits if h.trust_status == "corroborated"), None)
     if corroborated_hit is not None:
         return (GradedName(name, "corroborated", corroborated_hit.evidence),)
@@ -500,12 +489,7 @@ def identify_product(
         alias_ev = finding.get("alias_evidence")
         alias_name = alias_ev.get("observed_name") if isinstance(alias_ev, dict) else None
         if alias_name and alias_name.strip().casefold() != candidate.casefold():
-            alias_found = lookup_identifier(
-                "product",
-                alias_name.strip(),
-                brand_id=brand_id,
-                finding=finding,
-            )
+            alias_found = lookup_identifier("product", alias_name.strip())
             alias_ids = set(alias_found.candidate_ids or ())
             if alias_found.record_id is not None:
                 alias_ids.add(alias_found.record_id)

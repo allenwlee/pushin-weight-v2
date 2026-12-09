@@ -62,7 +62,7 @@ def reported_existing_offer(post, finding):
     if len(evidence) != 1:
         return None
     [(publisher, (locator, excerpt))] = evidence.items()
-    identity = lookup_identifier("product", name)
+    identity = lookup_identifier("product", name, brand_id=finding.get("brand_id"), finding=finding)
     if identity.status != "matched":
         return None
     product = Product.objects.filter(pk=identity.record_id, brand__is_sentinel=False).first()
@@ -76,6 +76,8 @@ def reported_existing_offer(post, finding):
             match_mode="name",
             brand_id=product.brand_id,
             finding=finding,
+            strict_owner_brand_id=product.brand_id,
+            strict_finding=finding,
             entry_sources=("product_alias",),
         )
         if not any(hit.product_id == product.pk for hit in alias_hits):

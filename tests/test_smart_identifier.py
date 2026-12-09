@@ -314,25 +314,68 @@ def test_selected_anchors_across_posts(monkeypatch, different):
     assert sorted(calls) == sorted(publications)
 
 
-def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries():
-    from core.models import ProductAlias, TrendNarrativeSubject
-    from core.product_aliases import record_manual_alias
+def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries(monkeypatch):
+    from core.models import (
+        Account,
+        DataSource,
+        EventDossier,
+        EventDossierSource,
+        EventKind,
+        MeasurementSubject,
+        Post,
+        ProductAlias,
+        ProductAliasEvidence,
+        SourceIdentifierNamespace,
+        SourceSubjectMapping,
+        TrendNarrativeSubject,
+    )
+    from core.product_aliases import (
+        lookup_product_identifiers,
+        record_manual_alias,
+        record_mapping_alias,
+        record_release_claim_alias,
+    )
     from core.product_release_lineage import catalog_parent_ids, quoted_parent_spelling
     from monitor.trend_narrative_lifecycle import _resolve_evidence_subject_identities
+    from tests.test_product_aliases_service import _create_release_post_and_dossier
 
+    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
     brand = Brand.objects.create(nickname="lineage-u5", display_name="LineageBrand")
     inactive_parent = Product.objects.create(brand=brand, display_name="Legacy Parent 1", private=True)
     active_model = Product.objects.create(brand=brand, display_name="Active Model 2")
 
     record_manual_alias(inactive_parent, "LP-One", reviewed_by="allen", review_reason="historical parent alias")
-    ProductAlias.objects.create(
+
+    # Real witnessed release_claim alias that resolves in lookup_product_identifiers()
+    a1 = Account.x.create(author_id="lin-u5-a1")
+    a2 = Account.x.create(author_id="lin-u5-a2")
+    p_rel, _d_rel, anc_rel, _ = _create_release_post_and_dossier(
+        tweet_id="lin-u5-rel",
+        author=a1,
+        brand=brand,
         product=active_model,
-        alias="ThirdPartyClaimAlias",
-        normalized_alias="thirdpartyclaimalias",
-        alias_kind=ProductAlias.AliasKind.RELEASE_CLAIM,
-        trust_status=ProductAlias.TrustStatus.CONFIRMED,
+        text="Active Model 2 aka ThirdPartyClaimAlias is live.",
+        observed_name="Active Model 2",
+        alternate_name="ThirdPartyClaimAlias",
+    )
+    record_release_claim_alias(active_model, "ThirdPartyClaimAlias", post=p_rel, anchor_claim=anc_rel)
+    assert [h.product_id for h in lookup_product_identifiers("ThirdPartyClaimAlias")] == [active_model.pk]
+
+    # Real witnessed corroborated runtime_observed alias that resolves when DEPLOY1 flag is True
+    p_rt1 = Post.objects.create(tweet_id="lin-u5-rt1", author=a1, text="Testing CorroboratedRuntimeAlias")
+    p_rt2 = Post.objects.create(tweet_id="lin-u5-rt2", author=a2, text="Benchmarks for CorroboratedRuntimeAlias")
+    corrob = ProductAlias.objects.create(
+        product=active_model,
+        alias="CorroboratedRuntimeAlias",
+        normalized_alias="corroboratedruntimealias",
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.CORROBORATED,
         policy_version="test-v1",
     )
+    ProductAliasEvidence.objects.create(product_alias=corrob, source_post=p_rt1, author_account=a1, root_post_id=p_rt1.tweet_id)
+    ProductAliasEvidence.objects.create(product_alias=corrob, source_post=p_rt2, author_account=a2, root_post_id=p_rt2.tweet_id)
+    assert [h.product_id for h in lookup_product_identifiers("CorroboratedRuntimeAlias")] == [active_model.pk]
+
     ProductAlias.objects.create(
         product=active_model,
         alias="ObservedOnlyAlias",
@@ -341,23 +384,40 @@ def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries():
         trust_status=ProductAlias.TrustStatus.OBSERVED,
         policy_version="test-v1",
     )
-    ProductAlias.objects.create(
-        product=active_model,
-        alias="CorroboratedRuntimeAlias",
-        normalized_alias="corroboratedruntimealias",
-        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
-        trust_status=ProductAlias.TrustStatus.CORROBORATED,
-        policy_version="test-v1",
+
+    # Family repository provider_slug is excluded from quoted_parent_spelling()
+    gh_src, _ = DataSource.objects.get_or_create(
+        id="github",
+        defaults={"name": "GitHub", "source_type": "model_adoption", "enabled": True, "adapter_key": "github"},
     )
+    gh_ns, _ = SourceIdentifierNamespace.objects.get_or_create(
+        data_source=gh_src, subject_kind="repository", code="repository_id"
+    )
+    subj, _ = MeasurementSubject.objects.get_or_create(subject_kind="product", product=inactive_parent)
+    fam_mapping = SourceSubjectMapping.objects.create(
+        purpose="catalog",
+        source=gh_src,
+        source_subject_kind="repository",
+        identifier_scope=gh_ns,
+        external_identifier="555123",
+        normalized_identifier="555123",
+        subject=subj,
+        mapping_hash="f" * 64,
+        evidence_url="https://github.com/org/family-repo",
+        identity_snapshot={"role": "family_repository"},
+        identifier_metadata={"role": "family_repository"},
+        reviewed_by="tester",
+    )
+    record_mapping_alias(inactive_parent, fam_mapping, "org/family-repo")
 
     # catalog_parent_ids + quoted_parent_spelling resolve confirmed manual_alias including inactive parent,
-    # and exclude release_claim / runtime_observed
+    # exclude release_claim / runtime_observed, and ignore family_repository slugs in quoted_parent_spelling
     assert catalog_parent_ids("LP-One", 2) == {inactive_parent.pk}
-    assert quoted_parent_spelling("Legacy Parent 1", "Child model fine-tuned from LP-One weights") == "LP-One"
+    assert quoted_parent_spelling("Legacy Parent 1", "Fine-tuned from LP-One (repo org/family-repo)") == "LP-One"
     assert catalog_parent_ids("ThirdPartyClaimAlias", 2) == set()
     assert catalog_parent_ids("CorroboratedRuntimeAlias", 2) == set()
 
-    # monitor/trend_narrative_lifecycle restricts unbranded lookups to confirmed aliases and rejects Brand-vs-Product ties
+    # monitor/trend_narrative_lifecycle restricts unbranded lookups to confirmed aliases
     def _subject(obs_name):
         return {
             "support_type": TrendNarrativeSubject.SupportType.EVIDENCE_ONLY,

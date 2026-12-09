@@ -9,9 +9,9 @@ from django.core.serializers.json import DjangoJSONEncoder
 
 from core.models import Product, ProductAlias
 from core.product_aliases import (
-    normalize_name_alias,
     record_manual_alias,
     review_product_alias,
+    validate_manual_alias,
 )
 
 
@@ -75,8 +75,13 @@ class Command(BaseCommand):
                 if options["product_id"] is None or not (options.get("alias") or "").strip():
                     raise ValueError("--product-id and --alias are required for add")
                 product = Product.objects.get(pk=options["product_id"])
-                raw_alias = " ".join(options["alias"].split())
-                normalized = normalize_name_alias(raw_alias)
+                raw_alias, normalized = validate_manual_alias(
+                    product,
+                    options["alias"],
+                    reviewed_by=reviewed_by,
+                    review_reason=reason,
+                    scoped_brand_id=options.get("scoped_brand"),
+                )
                 if not options["apply"]:
                     self._emit(
                         {
@@ -111,6 +116,8 @@ class Command(BaseCommand):
             if options["alias_id"] is None:
                 raise ValueError(f"--alias-id is required for {action}")
             current = ProductAlias.objects.select_related("product").get(pk=options["alias_id"])
+            if current.trust_status == ProductAlias.TrustStatus.REJECTED and action == "confirm":
+                raise ValueError("Cannot confirm a terminally rejected product alias")
             target_status = (
                 ProductAlias.TrustStatus.CONFIRMED
                 if action == "confirm"

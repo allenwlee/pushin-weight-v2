@@ -3861,7 +3861,7 @@ class ProductAliasEvidence(models.Model):
         constraints: ClassVar[list] = [
             models.UniqueConstraint(
                 fields=["product_alias", "source_post"],
-                condition=models.Q(source_post__isnull=False),
+                condition=models.Q(source_post__isnull=False, source_claim__isnull=True),
                 name="uq_product_alias_evidence_post",
             ),
             models.UniqueConstraint(

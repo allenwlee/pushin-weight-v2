@@ -450,7 +450,10 @@ def publisher_model_candidates_for_hf(account, slug):
     slug_norm = normalize_name_alias(slug)
     alias_evidence = models.ProductAliasEvidence.objects.filter(
         product_alias__product_id=OuterRef("product_id"),
-        product_alias__alias_kind=models.ProductAlias.AliasKind.RELEASE_CLAIM,
+        product_alias__alias_kind__in=(
+            models.ProductAlias.AliasKind.RELEASE_CLAIM,
+            models.ProductAlias.AliasKind.MANUAL_ALIAS,
+        ),
         product_alias__trust_status=models.ProductAlias.TrustStatus.CONFIRMED,
         source_post_id=OuterRef("post_id"),
     )

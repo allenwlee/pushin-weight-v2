@@ -319,6 +319,28 @@ def test_backfill_0253_copies_provider_and_release_aliases_idempotently():
         "evidence_inserted": 0,
     }
 
+    # Delta backfill re-run promotes runtime_observed -> release_claim/confirmed and never touches rejected rows
+    ProductAlias.objects.filter(product=p_rel, normalized_alias="dsv4").update(
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.OBSERVED,
+    )
+    ProductAliasEvidence.objects.filter(product_alias__product=p_rel, product_alias__normalized_alias="dsv4").delete()
+    with transaction.atomic():
+        migration_0253.backfill_product_aliases_db(connection)
+    promoted = ProductAlias.objects.get(product=p_rel, normalized_alias="dsv4")
+    assert promoted.alias_kind == ProductAlias.AliasKind.RELEASE_CLAIM
+    assert promoted.trust_status == ProductAlias.TrustStatus.CONFIRMED
+    assert ProductAliasEvidence.objects.filter(product_alias=promoted).exists()
+
+    # Terminally rejected row stays untouched and gets zero new evidence on delta backfill
+    ProductAlias.objects.filter(pk=promoted.pk).update(trust_status=ProductAlias.TrustStatus.REJECTED)
+    ProductAliasEvidence.objects.filter(product_alias=promoted).delete()
+    with transaction.atomic():
+        migration_0253.backfill_product_aliases_db(connection)
+    promoted.refresh_from_db()
+    assert promoted.trust_status == ProductAlias.TrustStatus.REJECTED
+    assert not ProductAliasEvidence.objects.filter(product_alias=promoted).exists()
+
 
 @pytest.mark.parametrize(
     "migration_rehearsal_schema",
