@@ -30,7 +30,14 @@ SOURCE_COLUMNS = {
     "person_citizenships": {"country_code"},
     "account_based_in_mappings": {"country_code", "region_key"},
 }
-CATALOGUES = frozenset({"geolocations", "geolocation_alternate_names", "geolocation_policies", "django_migrations"})
+CATALOGUES = frozenset({
+    "geolocations",
+    "geolocation_alternate_names",
+    "geolocation_policies",
+    "product_aliases",
+    "product_alias_evidence",
+    "django_migrations",
+})
 # Spending authority belongs to owner-connected enrichment processes, never web.
 OWNER_ONLY_TABLES = frozenset({"enrichment_budget_windows"})
 CHART_FACTS_VIEWS = frozenset({
@@ -42,7 +49,7 @@ CHART_FACTS_VIEWS = frozenset({
 SERVING_VIEWS = frozenset({
     "trend_narrative_versions", "brand_trend_narratives", "editorial_pictures",
     "trend_narrative_provider_calls", "trend_narrative_runs", "trend_narrative_visible_runs",
-    "brand_trend_narrative_texts", "home_brand_time_counts",
+    "brand_trend_narrative_texts", "home_brand_time_counts", "product_lookup_identifiers",
 }) | CHART_FACTS_VIEWS
 
 
@@ -115,7 +122,7 @@ def canonical_serving_columns():
 
 def serving_grants_ready(connection, *, schema="public"):
     """The migration ledger may commit before the owner's grant transaction."""
-    required_views = frozenset(BENCHMARK_VIEWS) | CHART_FACTS_VIEWS
+    required_views = frozenset(BENCHMARK_VIEWS) | CHART_FACTS_VIEWS | frozenset({"product_lookup_identifiers"})
     expected = {(table, column) for table, columns in canonical_serving_columns().items()
                 for column in columns}
     with connection.cursor() as cursor:

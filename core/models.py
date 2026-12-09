@@ -3660,6 +3660,223 @@ class PostBrandProduct(models.Model):
         ]
 
 
+class ProductAlias(models.Model):
+    """Non-canonical alternate spelling or provider slug resolving to a Product."""
+
+    class AliasKind(models.TextChoices):
+        PROVIDER_SLUG = "provider_slug", "Provider slug"
+        RELEASE_CLAIM = "release_claim", "Release claim"
+        RUNTIME_OBSERVED = "runtime_observed", "Runtime observed"
+        MANUAL_ALIAS = "manual_alias", "Manual alias"
+
+    class TrustStatus(models.TextChoices):
+        OBSERVED = "observed", "Observed"
+        CORROBORATED = "corroborated", "Corroborated"
+        CONFIRMED = "confirmed", "Confirmed"
+        REJECTED = "rejected", "Rejected"
+
+    id = models.BigAutoField(primary_key=True)
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="aliases",
+        db_index=False,
+    )
+    alias = models.TextField()
+    normalized_alias = models.CharField(max_length=256, db_collation="C")
+    alias_kind = models.CharField(max_length=32, choices=AliasKind.choices)
+    trust_status = models.CharField(max_length=16, choices=TrustStatus.choices)
+    scoped_brand = models.ForeignKey(
+        Brand,
+        to_field="nickname",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="scoped_product_aliases",
+    )
+    source = models.ForeignKey(
+        "DataSource",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="product_aliases",
+    )
+    source_subject_mapping = models.ForeignKey(
+        "SourceSubjectMapping",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="product_aliases",
+        db_index=False,
+    )
+    policy_version = models.CharField(max_length=64)
+    reviewed_by = models.TextField(blank=True, default="")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_reason = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "product_aliases"
+        indexes: ClassVar[list] = [
+            models.Index(
+                fields=["normalized_alias", "alias_kind", "trust_status"],
+                name="idx_product_alias_lookup",
+            ),
+            models.Index(
+                fields=["product", "trust_status"],
+                name="idx_pa_product_trust",
+            ),
+            models.Index(
+                fields=["source_subject_mapping"],
+                condition=models.Q(source_subject_mapping__isnull=False),
+                name="idx_product_alias_mapping",
+            ),
+        ]
+        constraints: ClassVar[list] = [
+            models.UniqueConstraint(
+                fields=["product", "normalized_alias"],
+                condition=models.Q(source_subject_mapping__isnull=True),
+                name="uq_product_alias_non_mapping",
+            ),
+            models.UniqueConstraint(
+                fields=["product", "source_subject_mapping", "normalized_alias"],
+                condition=models.Q(source_subject_mapping__isnull=False),
+                name="uq_product_alias_mapping",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(alias__regex=r"\S"),
+                name="ck_product_alias_nonblank",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(normalized_alias__regex=r"\S")
+                & ~models.Q(normalized_alias__regex=r"^\s|\s$"),
+                name="ck_product_alias_normalized_nonblank",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    alias_kind__in=[
+                        "provider_slug",
+                        "release_claim",
+                        "runtime_observed",
+                        "manual_alias",
+                    ]
+                ),
+                name="ck_product_alias_kind",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    trust_status__in=[
+                        "observed",
+                        "corroborated",
+                        "confirmed",
+                        "rejected",
+                    ]
+                ),
+                name="ck_product_alias_trust_status",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        alias_kind="provider_slug",
+                        source_subject_mapping__isnull=False,
+                        source__isnull=False,
+                    )
+                    | (
+                        ~models.Q(alias_kind="provider_slug")
+                        & models.Q(source_subject_mapping__isnull=True)
+                    )
+                ),
+                name="ck_product_alias_provider_mapping",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~models.Q(
+                        alias_kind__in=[
+                            "provider_slug",
+                            "release_claim",
+                            "manual_alias",
+                        ]
+                    )
+                    | models.Q(trust_status__in=["confirmed", "rejected"])
+                ),
+                name="ck_product_alias_confirmed_kinds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(policy_version__regex=r"\S"),
+                name="ck_product_alias_policy_version",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.alias} -> {self.product_id} ({self.alias_kind}/{self.trust_status})"
+
+
+class ProductAliasEvidence(models.Model):
+    """One source post or claim observation witnessing a ProductAlias."""
+
+    id = models.BigAutoField(primary_key=True)
+    product_alias = models.ForeignKey(
+        ProductAlias,
+        on_delete=models.CASCADE,
+        related_name="evidence_rows",
+    )
+    source_post = models.ForeignKey(
+        Post,
+        to_field="tweet_id",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="product_alias_evidence",
+    )
+    source_claim = models.ForeignKey(
+        "EventDossierClaim",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="product_alias_evidence",
+    )
+    author_account = models.ForeignKey(
+        Account,
+        to_field="account_key",
+        db_column="author_account_key",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="product_alias_evidence",
+        db_index=False,
+    )
+    root_post_id = models.TextField(blank=True, default="")
+    observed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "product_alias_evidence"
+        indexes: ClassVar[list] = [
+            models.Index(
+                fields=["product_alias", "author_account"],
+                condition=models.Q(author_account__isnull=False),
+                name="idx_pae_alias_author",
+            ),
+        ]
+        constraints: ClassVar[list] = [
+            models.UniqueConstraint(
+                fields=["product_alias", "source_post"],
+                condition=models.Q(source_post__isnull=False),
+                name="uq_product_alias_evidence_post",
+            ),
+            models.UniqueConstraint(
+                fields=["product_alias", "source_claim"],
+                condition=models.Q(source_claim__isnull=False),
+                name="uq_product_alias_evidence_claim",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(source_post__isnull=False)
+                | models.Q(source_claim__isnull=False),
+                name="ck_product_alias_evidence_source",
+            ),
+        ]
+
+
 class ProductVerificationProposal(models.Model):
     REVIEW_STATUSES = (
         ("pending", "Pending"),

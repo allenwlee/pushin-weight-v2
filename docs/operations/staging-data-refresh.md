@@ -220,7 +220,8 @@ WHERE schemaname = 'public'
     'post_unsanctioned_flag_assignments', 'account_query_memberships',
     'collection_scope_cursor_receipts',
     'collection_scope_request_uses', 'collection_observation_metric_selections',
-    'source_datasets'
+    'source_datasets',
+    'product_aliases', 'product_alias_evidence'
   )
 \gexec
 
@@ -269,7 +270,8 @@ WHERE schemaname = 'public'
     'collection_job_targets_id_seq', 'collection_observation_inputs_id_seq',
     'collection_metric_gaps_id_seq',
     'post_unsanctioned_flag_assignments_id_seq', 'account_query_memberships_id_seq',
-    'source_datasets_id_seq'
+    'source_datasets_id_seq',
+    'product_aliases_id_seq', 'product_alias_evidence_id_seq'
   )
 \gexec
 

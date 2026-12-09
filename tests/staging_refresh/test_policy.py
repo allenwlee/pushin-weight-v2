@@ -874,3 +874,32 @@ def test_dossier_history_is_copied_and_pre_dossier_sources_remain_supported():
     assert tables.isdisjoint(policy.scrub.truncate_tables)
     assert sequences <= policy.relations.sequences
     assert sequences <= policy.relations.optional_source_sequences
+
+
+def test_product_aliases_registry_and_lookup_view_are_classified() -> None:
+    policy = load_policy(POLICY_PATH)
+    tables = frozenset({"product_aliases", "product_alias_evidence"})
+    sequences = frozenset({"product_aliases_id_seq", "product_alias_evidence_id_seq"})
+    assert tables <= policy.relations.copied_tables
+    assert tables <= policy.relations.optional_source_tables
+    assert tables <= set(policy.validation.exact_count_tables)
+    assert tables.isdisjoint(policy.scrub.truncate_tables)
+    assert sequences <= policy.relations.sequences
+    assert sequences <= policy.relations.optional_source_sequences
+    assert "product_lookup_identifiers" in policy.relations.views
+
+    source = _inspection(policy, source=True)
+    authorize(
+        policy,
+        action="preflight",
+        environ=_environment(policy),
+        source=replace(
+            source,
+            base_tables=source.base_tables - tables,
+            readable_tables=source.readable_tables - tables,
+            sequences=source.sequences - sequences,
+            readable_sequences=source.readable_sequences - sequences,
+            views=source.views - {"product_lookup_identifiers"},
+        ),
+        target=_inspection(policy, source=False),
+    )
