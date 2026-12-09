@@ -128,29 +128,66 @@ def brand_label(brand_id):
     return (brand.display_name_en or brand.display_name or brand.nickname or "").strip() or None
 
 
-def graded_names(name, *, finding=None, product=None):
-    """Grade a name by evidence (R4). Independent posts are counted by distinct author."""
-    from core.models import EventDossierClaim, Product
+def graded_names(name, *, finding=None, product=None, include_runtime_corroborated=None):
+    """Grade a name by evidence (R4). Independent posts are counted by distinct non-null author & root."""
+    from django.db.models import Q
 
-    names = []
+    from core.models import EventDossierClaim
+    from core.product_aliases import (
+        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED,
+        lookup_product_identifiers,
+    )
+
     if product is not None and (product.display_name or "").casefold() == name.casefold():
-        names.append(GradedName(name, "confirmed", f"Product {product.pk} display name"))
-    elif Product.objects.filter(display_name__iexact=name).exists():
-        names.append(GradedName(name, "confirmed", "catalog display name"))
-    else:
-        from django.db.models import Q
+        return (GradedName(name, "confirmed", f"Product {product.pk} display name"),)
+    brand_id = finding.get("brand_id") if isinstance(finding, dict) else None
+    effective_rt = (
+        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
+        if include_runtime_corroborated is None
+        else include_runtime_corroborated
+    )
+    hits = lookup_product_identifiers(
+        name,
+        min_trust="corroborated",
+        brand_id=brand_id,
+        finding=finding,
+        include_runtime_corroborated=effective_rt,
+    )
+    confirmed_hit = next((h for h in hits if h.trust_status == "confirmed"), None)
+    if confirmed_hit is not None:
+        return (GradedName(name, "confirmed", confirmed_hit.evidence),)
+    corroborated_hit = next((h for h in hits if h.trust_status == "corroborated"), None)
+    if corroborated_hit is not None:
+        return (GradedName(name, "corroborated", corroborated_hit.evidence),)
 
-        authors = set(
-            EventDossierClaim.objects.filter(
-                Q(scope_key__startswith="pulse-finding-v1:")
-                | Q(scope_key__startswith="pulse-name-v1:"),
-                assertion_text__iexact=name,
-                event_dossier_source__post__isnull=False,
-            ).values_list("event_dossier_source__post__author_id", flat=True)
-        )
-        grade = "corroborated" if len(authors) >= 2 else "observed"
-        names.append(GradedName(name, grade, f"{len(authors)} independent post author(s)"))
-    return tuple(names)
+    rows = EventDossierClaim.objects.filter(
+        Q(scope_key__startswith="pulse-finding-v1:")
+        | Q(scope_key__startswith="pulse-name-v1:"),
+        assertion_text__iexact=name,
+        event_dossier_source__post__isnull=False,
+        event_dossier_source__post__author_id__isnull=False,
+    ).exclude(
+        event_dossier_source__post__is_retweet=True,
+    ).exclude(
+        event_dossier_source__post__is_quote=True,
+        event_dossier_source__post__quoted_status_id__isnull=True,
+    ).values_list(
+        "event_dossier_source__post__author_id",
+        "event_dossier_source__post__quoted_status_id_id",
+        "event_dossier_source__post__conversation_id",
+        "event_dossier_source__post__in_reply_to_id",
+        "event_dossier_source__post__tweet_id",
+    )
+    authors = set()
+    roots = set()
+    for author_id, quoted_id, conv_id, reply_id, tweet_id in rows:
+        root_id = quoted_id or conv_id or reply_id or tweet_id
+        if author_id and root_id:
+            authors.add(author_id)
+            roots.add(root_id)
+    independent = min(len(authors), len(roots))
+    grade = "corroborated" if independent >= 2 else "observed"
+    return (GradedName(name, grade, f"{independent} independent post author(s)"),)
 
 
 def _normalized_company_keys(brand_id):
@@ -278,7 +315,12 @@ def _resolve_canonical_product(candidate_ids, *, brand_id=None, name="", categor
     # (e.g. a real alias conflict between two distinct catalog Products on the same brand).
     from core.product_identity_locks import hf_offering_key
 
-    name_keys = {hf_offering_key(p.display_name or "") for p in valid}
+    name_keys = {
+        hf_offering_key(p.display_name)
+        if (p.display_name or "").strip()
+        else (p.repo_id or str(p.pk)).casefold()
+        for p in valid
+    }
     if len(name_keys) > 1:
         return None
     if brand_id:
@@ -370,7 +412,15 @@ def _suffix_brand_candidates(name, *, brand_id=None, post=None):
     return qualified
 
 
-def identify_product(name, *, finding=None, anchor=None, post=None, allow_existing_dossier_match=False):
+def identify_product(
+    name,
+    *,
+    finding=None,
+    anchor=None,
+    post=None,
+    allow_existing_dossier_match=False,
+    include_runtime_corroborated=None,
+):
     """Stage 5a: resolve a finding's name against our own records; never create or call out."""
     from core.models import Product
     from core.product_identity import release_category_supports_product
@@ -408,8 +458,18 @@ def identify_product(name, *, finding=None, anchor=None, post=None, allow_existi
             if qual not in candidates:
                 candidates.append(qual)
     for candidate in candidates:
-        found = lookup_identifier("product", candidate)
-        names = graded_names(candidate, finding=finding)
+        found = lookup_identifier(
+            "product",
+            candidate,
+            brand_id=brand_id,
+            finding=finding,
+            include_runtime_corroborated=include_runtime_corroborated,
+        )
+        names = graded_names(
+            candidate,
+            finding=finding,
+            include_runtime_corroborated=include_runtime_corroborated,
+        )
         product = None
         extra_evidence = list(found.evidence)
         if found.status == "matched":
@@ -443,7 +503,13 @@ def identify_product(name, *, finding=None, anchor=None, post=None, allow_existi
         alias_ev = finding.get("alias_evidence")
         alias_name = alias_ev.get("observed_name") if isinstance(alias_ev, dict) else None
         if alias_name and alias_name.strip().casefold() != candidate.casefold():
-            alias_found = lookup_identifier("product", alias_name.strip())
+            alias_found = lookup_identifier(
+                "product",
+                alias_name.strip(),
+                brand_id=brand_id,
+                finding=finding,
+                include_runtime_corroborated=include_runtime_corroborated,
+            )
             alias_ids = set(alias_found.candidate_ids or ())
             if alias_found.record_id is not None:
                 alias_ids.add(alias_found.record_id)
@@ -479,7 +545,11 @@ def identify_product(name, *, finding=None, anchor=None, post=None, allow_existi
                 )
                 continue
         return MatchResult("matched", product.pk, names, (*evidence, *extra_evidence), (product.pk,))
-    return MatchResult("pending", names=graded_names(name, finding=finding), evidence=tuple(evidence) or ("no record carries this name",))
+    return MatchResult(
+        "pending",
+        names=graded_names(name, finding=finding, include_runtime_corroborated=include_runtime_corroborated),
+        evidence=tuple(evidence) or ("no record carries this name",),
+    )
 
 
 def _dossier_is_compatible(dossier, finding, brand_id):
@@ -554,7 +624,13 @@ def _pick_canonical_dossier(dossiers):
     return dossiers[0].pk
 
 
-def find_existing_release_dossier(finding, *, post=None, brand_id=None):
+def find_existing_release_dossier(
+    finding,
+    *,
+    post=None,
+    brand_id=None,
+    include_runtime_corroborated=None,
+):
     """Exhaustive DB-only Smart-Matcher search for an existing active ``product_release``
     EventDossier BEFORE creating a new EventDossier for a non-release / secondary finding.
 
@@ -613,6 +689,7 @@ def find_existing_release_dossier(finding, *, post=None, brand_id=None):
         finding={**finding, "brand_id": eff_brand},
         post=post,
         allow_existing_dossier_match=True,
+        include_runtime_corroborated=include_runtime_corroborated,
     )
     if matched.status == "matched" and matched.product_id is not None:
         product = Product.objects.filter(pk=matched.product_id).first()
@@ -731,7 +808,7 @@ def link_identified_product(dossier, anchor, finding, product, reason):
     """Record the link as the identity claim that every anchor reader already trusts."""
     from core.event_dossiers import add_claim
 
-    return add_claim(
+    identity = add_claim(
         anchor.event_dossier_source_id,
         claim_kind="release_context",
         scope_key=IDENTITY_SCOPE + finding["finding_key"],
@@ -743,6 +820,18 @@ def link_identified_product(dossier, anchor, finding, product, reason):
         reported_product_id=product.pk,
         reported_brand_id=product.brand_id or finding.get("brand_id") or anchor.reported_brand_id or None,
     )
+    post = anchor.event_dossier_source.post if anchor.event_dossier_source.post_id else None
+    if post is not None and not finding.get("alias_evidence"):
+        from core.product_aliases import record_runtime_observed_alias
+
+        record_runtime_observed_alias(
+            product,
+            finding.get("observed_name"),
+            post=post,
+            anchor_claim=anchor,
+            finding=finding,
+        )
+    return identity
 
 
 def resolve_product_link(dossier, anchor, finding):

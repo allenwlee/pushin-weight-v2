@@ -150,66 +150,49 @@ def _brand_evidence(value):
                 yield brand, f"{source}: {pattern}"
 
 
-def _product_evidence(value, unresolved):
-    from core.collection_identity import (
-        dedicated_product_mapping,
-        release_metric_mapping_is_current,
+def _product_evidence(
+    value,
+    unresolved,
+    *,
+    brand_id=None,
+    finding=None,
+    include_runtime_corroborated=None,
+):
+    from core.product_aliases import (
+        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED,
+        lookup_product_identifiers,
+        lookup_provider_qualified_identifier,
     )
-    from core.models import Product, SourceSubjectMapping
-    from core.product_identity import _resolved_anchor_product, source_alias_products
+    from core.product_identity import _resolved_anchor_product
 
+    effective_rt = (
+        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
+        if include_runtime_corroborated is None
+        else include_runtime_corroborated
+    )
     # Provider-qualified native IDs carry the source and its namespace.
-    source, separator, rest = value.partition(":")
-    scope, separator2, native = rest.partition(":")
-    if separator and separator2 and source and scope and native:
-        native = native.casefold() if source == "hf" else native
-        mappings = SourceSubjectMapping.objects.filter(
-            source_id=source,
-            identifier_scope__code=scope,
-            normalized_identifier=native,
-            subject__subject_kind="product",
-        ).select_related("subject__product", "contract")
-        for mapping in mappings:
-            if not dedicated_product_mapping(mapping):
-                continue
-            if mapping.purpose == "metric" and (
-                not mapping.reviewed_by.strip()
-                or not mapping.contract.reviewed_by.strip()
-                or not mapping.evidence_url.strip()
-                or not release_metric_mapping_is_current(mapping)
-            ):
-                continue
-            yield mapping.subject.product.pk, f"{mapping.purpose} mapping {mapping.pk}"
+    provider_hits = lookup_provider_qualified_identifier(value)
+    if provider_hits is not None:
+        for hit in provider_hits:
+            yield hit.product_id, hit.evidence
         return
     if "/" in value:
-        for pk in Product.objects.filter(repo_id=value).values_list("pk", flat=True):
-            yield pk, "HF repository ID"
-        mappings = SourceSubjectMapping.objects.filter(
-            purpose="catalog",
-            source_subject_kind="repository",
-            subject__subject_kind="product",
-        ).filter(
-            Q(
-                source_id="hf",
-                identifier_scope__code="model",
-                normalized_identifier=value.casefold(),
-            )
-            | Q(
-                source_id__in=("github", "hf"),
-                identifier_metadata__aliases__contains=[value],
-            )
-        )
-        for mapping in mappings.select_related("subject__product"):
-            if dedicated_product_mapping(mapping):
-                yield mapping.subject.product.pk, f"catalog mapping {mapping.pk}"
+        for hit in lookup_product_identifiers(
+            value,
+            match_mode="native_slug",
+            brand_id=brand_id,
+            finding=finding,
+            include_runtime_corroborated=effective_rt,
+        ):
+            yield hit.product_id, hit.evidence
         return
-    pattern = hf_offering_name_pattern(value)
-    for pk in Product.objects.filter(display_name__iregex=pattern).values_list(
-        "pk", flat=True
+    for hit in lookup_product_identifiers(
+        value,
+        brand_id=brand_id,
+        finding=finding,
+        include_runtime_corroborated=effective_rt,
     ):
-        yield pk, "catalog display name"
-    for pk, claim_id in source_alias_products(value).items():
-        yield pk, f"selected release alias claim {claim_id}"
+        yield hit.product_id, hit.evidence
     for claim, packet in _selected_release_anchors(value):
         product_id = _resolved_anchor_product(
             claim, claim.event_dossier_source.event_dossier, packet=packet
@@ -427,7 +410,15 @@ def _company_evidence(value):
         yield pk, f"company label ({locale})"
 
 
-def _identify(table, string1, *, apply_writers):
+def _identify(
+    table,
+    string1,
+    *,
+    apply_writers,
+    brand_id=None,
+    finding=None,
+    include_runtime_corroborated=None,
+):
     value = string1.strip()
     if table not in {"brand", "company", "product"}:
         raise ValueError("Expected brand, company, or product")
@@ -435,7 +426,13 @@ def _identify(table, string1, *, apply_writers):
     unresolved = []
     if value:
         if table == "product":
-            matches = _product_evidence(value, unresolved)
+            matches = _product_evidence(
+                value,
+                unresolved,
+                brand_id=brand_id,
+                finding=finding,
+                include_runtime_corroborated=include_runtime_corroborated,
+            )
         elif table == "company":
             matches = _company_evidence(value)
         else:
@@ -460,11 +457,39 @@ def _identify(table, string1, *, apply_writers):
     return Identification("conflict" if ids else "pending", None, proof, ids)
 
 
-def lookup_identifier(table: str, string1: str) -> Identification:
+def lookup_identifier(
+    table: str,
+    string1: str,
+    *,
+    brand_id: str | None = None,
+    finding: dict | None = None,
+    include_runtime_corroborated: bool | None = None,
+) -> Identification:
     """Read identity evidence without running a source-qualified writer."""
-    return _identify(table, string1, apply_writers=False)
+    return _identify(
+        table,
+        string1,
+        apply_writers=False,
+        brand_id=brand_id,
+        finding=finding,
+        include_runtime_corroborated=include_runtime_corroborated,
+    )
 
 
-def smartidentifier(table: str, string1: str) -> Identification:
+def smartidentifier(
+    table: str,
+    string1: str,
+    *,
+    brand_id: str | None = None,
+    finding: dict | None = None,
+    include_runtime_corroborated: bool | None = None,
+) -> Identification:
     """Resolve a typed literal and apply qualified local evidence when needed."""
-    return _identify(table, string1, apply_writers=True)
+    return _identify(
+        table,
+        string1,
+        apply_writers=True,
+        brand_id=brand_id,
+        finding=finding,
+        include_runtime_corroborated=include_runtime_corroborated,
+    )

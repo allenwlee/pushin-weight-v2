@@ -394,52 +394,20 @@ _RELEASE_ALIAS_POLICY = "pulse-release-alias-v1"
 
 
 def source_alias_products(name, *, owner=None, finding=None):
-    """Map Product IDs to a currently selected claim proving this literal alias."""
-    from django.db import models
+    """Deploy 1 compatibility shim delegating release-claim alias lookups to core.product_aliases."""
+    from core.product_aliases import lookup_product_identifiers
 
-    from core.classified_product_releases import (
-        read_publication_findings,
-        source_release_names,
+    hits = lookup_product_identifiers(
+        name,
+        min_trust="confirmed",
+        alias_kinds=("release_claim",),
+        match_mode="name",
+        brand_id=owner,
+        finding=finding,
+        entry_sources=("product_alias",),
+        include_legacy_fallback=True,
     )
-    from core.models import EventDossierClaim
-
-    aliases = EventDossierClaim.objects.filter(
-        extraction_version=_RELEASE_ALIAS_POLICY,
-        reported_brand_id=models.F("reported_product__brand_id"),
-        event_dossier_source__post__isnull=False,
-        event_dossier_source__event_dossier__merged_into__isnull=True,
-    ).select_related("event_dossier_source__post", "event_dossier_source__event_dossier")
-    if owner is not None:
-        aliases = aliases.filter(reported_brand_id=owner, assertion_text__iexact=name)
-    else:
-        from core.product_identity_locks import hf_offering_name_pattern
-
-        aliases = aliases.filter(assertion_text__iregex=hf_offering_name_pattern(name))
-    products = {}
-    selected_by_post = {}
-    for alias in aliases:
-        source = alias.event_dossier_source
-        if source.post_id not in selected_by_post:
-            selected_by_post[source.post_id] = read_publication_findings(source.post_id) or ()
-        for row in selected_by_post[source.post_id]:
-            if row["archive_id"] != str(alias.source_archive_id) or row["dossier_id"] != str(source.event_dossier_id):
-                continue
-            previous = row["finding"]
-            if finding is not None and any((previous.get(field) or "").casefold() != (finding.get(field) or "").casefold()
-                   for field in ("version", "variant")):
-                continue
-            if len(source_release_names(source.post, previous)) != 2:
-                continue
-            proof = previous["alias_evidence"]
-            if proof != {"observed_name": alias.assertion_text, "source_excerpt": alias.source_excerpt,
-                         "source_locator": alias.source_locator}:
-                continue
-            anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
-            if _resolved_anchor_product(anchor, source.event_dossier, packet=row) == alias.reported_product_id:
-                products[alias.reported_product_id] = alias.pk
-        if len(products) > 1:
-            break
-    return products
+    return {hit.product_id: hit.product_alias_id or hit.evidence for hit in hits}
 
 
 def _alternate_release_conflicts(product, *, post, alternate, finding):
@@ -1428,9 +1396,14 @@ def resolve_saved_release_finding(*, claim_id):
 def _materialize_reported_relationships(claim, product, finding):
     """Materialize source-reported ``pulse-relationship-v1:`` claims into ``ProductRelationship``
     whenever the related offering uniquely matches an existing catalog Product."""
+    from django.db.models import F, Q
+
     from core.measurement_taxonomy import configure_taxonomy
-    from core.models import EventDossierClaim, Product, ProductRelationship, TaxonomyVersion
-    from core.product_identity_locks import hf_offering_key
+    from core.models import EventDossierClaim, Product, ProductRelationship
+    from core.product_aliases import (
+        lookup_product_identifiers,
+        product_aliases_for_product,
+    )
 
     key = finding.get("finding_key")
     if not key:
@@ -1449,22 +1422,18 @@ def _materialize_reported_relationships(claim, product, finding):
         target_name = (rel_claim.related_offering_name or "").strip()
         if not target_name:
             continue
-        exact = list(Product.objects.filter(display_name__iexact=target_name).exclude(pk=product.pk)[:2])
-        if len(exact) == 1:
-            parent = exact[0]
-        else:
-            norm_key = hf_offering_key(target_name)
-            if not norm_key:
-                continue
-            candidates = [
-                row for row in Product.objects.filter(
-                    display_name__icontains=target_name.split()[0]
-                ).exclude(pk=product.pk)[:25]
-                if hf_offering_key(row.display_name or "") == norm_key
-            ]
-            if len(candidates) != 1:
-                continue
-            parent = candidates[0]
+        target_ids = sorted(
+            {
+                hit.product_id
+                for hit in lookup_product_identifiers(target_name, min_trust="corroborated")
+                if hit.product_id != product.pk
+            }
+        )
+        if len(target_ids) != 1:
+            continue
+        parent = Product.objects.filter(pk=target_ids[0]).first()
+        if parent is None:
+            continue
         if parent.product_type_id is None or product.product_type_id is None:
             continue
         role_code = rel_claim.reported_relationship_type.code
@@ -1505,13 +1474,25 @@ def _materialize_reported_relationships(claim, product, finding):
             )
 
     # Reverse pass: if an earlier resolved offering reported a relationship pointing to this
-    # newly resolved Product by display_name, materialize that edge regardless of arrival order.
-    if product.display_name:
+    # newly resolved Product by display_name or confirmed alias, materialize that edge regardless of arrival order.
+    reverse_names = [product.display_name] if product.display_name else []
+    reverse_names.extend(
+        row.alias
+        for row in product_aliases_for_product(
+            product.pk,
+            min_trust="confirmed",
+            alias_kinds=("release_claim", "manual_alias"),
+        )
+    )
+    if reverse_names:
+        name_filter = Q()
+        for label in reverse_names:
+            name_filter |= Q(related_offering_name__iexact=label)
         incoming = list(
             EventDossierClaim.objects.filter(
+                name_filter,
                 scope_key__startswith="pulse-relationship-v1:",
                 reported_relationship_type_id__isnull=False,
-                related_offering_name__iexact=product.display_name,
             ).exclude(event_dossier_source_id=claim.event_dossier_source_id)
             .select_related("reported_relationship_type")[:10]
         )
@@ -2497,11 +2478,28 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
         if not cursor.fetchone()[0]:
             return None
 
-    # Check for an existing compatible Product by exact display_name before creating.
-    existing = list(
-        Product.objects.select_for_update(of=("self",))
-        .filter(display_name__iexact=name)
-        .select_related("product_type")[:3]
+    # Check for an existing compatible Product via unified lookup before creating.
+    from core.product_aliases import lookup_product_identifiers
+
+    hit_ids = sorted(
+        {
+            hit.product_id
+            for hit in lookup_product_identifiers(
+                name,
+                brand_id=owner_brand,
+                finding=finding,
+                include_inactive=True,
+            )
+        }
+    )
+    existing = (
+        list(
+            Product.objects.select_for_update(of=("self",))
+            .filter(pk__in=hit_ids)
+            .select_related("product_type")[:3]
+        )
+        if hit_ids
+        else []
     )
     compatible = [
         p for p in existing
@@ -2841,13 +2839,26 @@ def _join_reported_successor_family(product, finding, claim):
                  if item.get("relationship_kind") == "new_version"]
     if len(relations) != 1 or not product.brand_id:
         return None
+    from core.product_aliases import lookup_product_identifiers
+
     relation = relations[0]
-    parents = list(Product.objects.filter(brand_id=product.brand_id,
-                                          display_name__iexact=relation["parent_observed_name"])
-                   .exclude(pk=product.pk).order_by("pk")[:2])
-    if len(parents) != 1:
+    parent_ids = sorted(
+        {
+            hit.product_id
+            for hit in lookup_product_identifiers(
+                relation["parent_observed_name"],
+                min_trust="confirmed",
+                brand_id=product.brand_id,
+                include_inactive=True,
+            )
+            if hit.brand_id == product.brand_id and hit.product_id != product.pk
+        }
+    )
+    if len(parent_ids) != 1:
         return None
-    parent = parents[0]
+    parent = Product.objects.filter(pk=parent_ids[0]).first()
+    if parent is None:
+        return None
     if not product.product_type_id or not parent.product_type_id:
         return None
     if product.product_type.code not in {"model-llm", "model-other"} or parent.product_type.code not in {"model-llm", "model-other"}:

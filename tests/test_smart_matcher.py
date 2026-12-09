@@ -221,3 +221,154 @@ def test_a_source_that_names_a_repository_gets_no_name_search():
     linked = {"observed_name": "Clipstral", "category": "model-llm", "brand_id": brand.pk, "assertions": []}
     state, reason = triage(event, EventDossierClaim.objects.get(pk=anchor_id), linked, None)["repository"]
     assert (state, reason.startswith("the source names a repository")) == ("blocked", True)
+
+
+def test_confirmed_alias_grades_confirmed_and_excludes_non_independent_posts():
+    from django.db import connection
+
+    from core.models import Account
+    from core.product_aliases import record_manual_alias
+    from core.smart_matcher import graded_names
+
+    brand = Brand.objects.create(nickname="claude-grade", display_name_en="Claude")
+    product = Product.objects.create(display_name="Claude Opus 5", brand=brand)
+    record_manual_alias(product, "Opus Five", reviewed_by="allen", review_reason="test confirmed alias")
+
+    # Confirmed alias grades as confirmed and identify_product writes zero DB rows
+    queries = []
+
+    def _spy(execute, sql_text, params, many, context):
+        queries.append(sql_text.lstrip().upper())
+        return execute(sql_text, params, many, context)
+
+    with connection.execute_wrapper(_spy):
+        assert graded_names("Opus Five")[0].grade == "confirmed"
+        found = identify_product(
+            "Opus Five",
+            finding={"observed_name": "Opus Five", "brand_id": brand.pk, "category": "model-llm"},
+        )
+    assert found.status == "matched" and found.product_id == product.pk
+    assert not any(q.startswith(("INSERT", "UPDATE", "DELETE")) for q in queries)
+
+    # Uncataloged graded_names excludes NULL author, retweets, unharvested quotes, and same-thread replies
+    a1 = Account.x.create(author_id="grade-a1")
+    a2 = Account.x.create(author_id="grade-a2")
+    p1, _d1, _c1 = saved_finding("grade-p1", "EsotericX 9")
+    Post.objects.filter(pk=p1.pk).update(author=a1)
+    p_null, _, _ = saved_finding("grade-null", "EsotericX 9")
+    Post.objects.filter(pk=p_null.pk).update(author=None)
+    p_rt, _, _ = saved_finding("grade-rt", "EsotericX 9")
+    Post.objects.filter(pk=p_rt.pk).update(author=a2, is_retweet=True)
+    p_uq, _, _ = saved_finding("grade-uq", "EsotericX 9")
+    Post.objects.filter(pk=p_uq.pk).update(author=a2, is_quote=True, quoted_status_id=None)
+    p_rep, _, _ = saved_finding("grade-rep", "EsotericX 9")
+    Post.objects.filter(pk=p_rep.pk).update(author=a2, conversation_id=p1.pk, in_reply_to_id=p1.pk)
+
+    assert graded_names("EsotericX 9")[0].grade == "observed"
+
+    p_indep, _, _ = saved_finding("grade-indep", "EsotericX 9")
+    Post.objects.filter(pk=p_indep.pk).update(author=a2)
+    assert graded_names("EsotericX 9")[0].grade == "corroborated"
+
+
+def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_preempt():
+    from core.models import ProductAlias
+    from core.product_aliases import record_manual_alias
+
+    brand_a = Brand.objects.create(nickname="alpha-cb", display_name_en="Alpha")
+    brand_b = Brand.objects.create(nickname="beta-cb", display_name_en="Beta")
+
+    # Two repo-only products with display_name=None preserve conflict on shared alias
+    r1 = Product.objects.create(brand=brand_a, display_name=None, repo_id="alpha/model-one")
+    r2 = Product.objects.create(brand=brand_a, display_name=None, repo_id="alpha/model-two")
+    record_manual_alias(r1, "SharedRepoAlias", reviewed_by="allen", review_reason="conflict test 1")
+    record_manual_alias(r2, "SharedRepoAlias", reviewed_by="allen", review_reason="conflict test 2")
+    conflict = identify_product(
+        "SharedRepoAlias",
+        finding={"observed_name": "SharedRepoAlias", "brand_id": brand_a.pk, "category": "model-llm"},
+    )
+    assert conflict.status == "conflict"
+    assert set(conflict.candidate_ids) == {r1.pk, r2.pk}
+
+    # Cross-brand corroborated runtime_observed alias on Brand A must NOT preempt Brand B explicit finding
+    prod_a = Product.objects.create(brand=brand_a, display_name="Alpha Nova 2")
+    prod_b = Product.objects.create(brand=brand_b, display_name="Beta Nova 2")
+    ProductAlias.objects.create(
+        product=prod_a,
+        alias="Nova 2",
+        normalized_alias="nova-2",
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.CORROBORATED,
+        policy_version="test-v1",
+    )
+    matched_b = identify_product(
+        "Nova 2",
+        finding={"observed_name": "Nova 2", "brand_id": brand_b.pk, "category": "model-llm"},
+        include_runtime_corroborated=True,
+    )
+    assert matched_b.status == "matched" and matched_b.product_id == prod_b.pk
+
+
+def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier():
+    from django.db import connection
+
+    from core.models import Account, ProductAlias
+    from core.product_identity import resolve_saved_release_finding
+    from core.smart_matcher import find_existing_release_dossier
+
+    brand = Brand.objects.create(nickname="claude-chain", display_name_en="Claude")
+    product = Product.objects.create(display_name="Claude Haiku 5.5", brand=brand)
+    a1 = Account.x.create(author_id="chain-a1")
+    a2 = Account.x.create(author_id="chain-a2")
+
+    # Author 1 post with suffix name "Haiku 5.5" resolves via SmartMatcher and writes observed brand-scoped alias
+    p1, d1, anc1 = saved_finding("chain-p1", "Haiku 5.5", brand=brand, text="Claude launches Haiku 5.5 today")
+    Post.objects.filter(pk=p1.pk).update(author=a1)
+    out1 = resolve_saved_release_finding(claim_id=anc1)
+    assert out1["product_id"] == product.pk
+    alias_row = ProductAlias.objects.get(product=product, normalized_alias="haiku-5.5")
+    assert alias_row.alias_kind == ProductAlias.AliasKind.RUNTIME_OBSERVED
+    assert alias_row.trust_status == ProductAlias.TrustStatus.OBSERVED
+    assert alias_row.scoped_brand_id == brand.pk
+
+    # Author 2 independent post promotes "Haiku 5.5" to corroborated
+    p2, _d2, anc2 = saved_finding("chain-p2", "Haiku 5.5", brand=brand, text="Hands-on with Haiku 5.5")
+    Post.objects.filter(pk=p2.pk).update(author=a2)
+    out2 = resolve_saved_release_finding(claim_id=anc2)
+    assert out2["product_id"] == product.pk
+    alias_row.refresh_from_db()
+    assert alias_row.trust_status == ProductAlias.TrustStatus.CORROBORATED
+
+    # Third post attaches directly to existing EventDossier via find_existing_release_dossier (read-only)
+    queries = []
+
+    def _spy(execute, sql_text, params, many, context):
+        queries.append(sql_text.lstrip().upper())
+        return execute(sql_text, params, many, context)
+
+    p3 = Post.objects.create(tweet_id="chain-p3", text="Benchmarking Haiku 5.5 speed")
+    with connection.execute_wrapper(_spy):
+        found_dossier = find_existing_release_dossier(
+            {"observed_name": "Haiku 5.5", "brand_id": brand.pk, "category": "model-llm", "assertions": []},
+            post=p3,
+            brand_id=brand.pk,
+            include_runtime_corroborated=True,
+        )
+    assert found_dossier == d1.pk
+    assert not any(q.startswith(("INSERT", "UPDATE", "DELETE")) for q in queries)
+
+    # Bare token resolution writes zero product_aliases rows
+    mm_brand = Brand.objects.create(nickname="minimax-chain", display_name_en="MiniMax")
+    mm_prod = Product.objects.create(display_name="MiniMax M4", brand=mm_brand)
+    p_bare, _d_bare, anc_bare = saved_finding("chain-bare", "M4", brand=mm_brand, text="MiniMax M4 is here")
+    Post.objects.filter(pk=p_bare.pk).update(author=a1)
+    assert resolve_saved_release_finding(claim_id=anc_bare)["product_id"] == mm_prod.pk
+    assert not ProductAlias.objects.filter(product=mm_prod).exists()
+
+    # Pass 2 uncataloged esoteric dossier matching remains intact (R14)
+    _p_eso, d_eso, _anc_eso = saved_finding("chain-eso", "EsotericZ 7", text="Released EsotericZ 7")
+    p_eso2 = Post.objects.create(tweet_id="chain-eso2", text="Benchmarks for EsotericZ 7")
+    assert find_existing_release_dossier(
+        {"observed_name": "EsotericZ 7", "category": "model-llm", "assertions": []},
+        post=p_eso2,
+    ) == d_eso.pk

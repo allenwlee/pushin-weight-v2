@@ -1423,12 +1423,20 @@ def _resolve_evidence_subject_identities(
             .distinct()
             .order_by("nickname")[:2]
         )
-        products = list(
-            Product.objects.filter(
-                Q(repo_id__iexact=observed_name) | Q(display_name__iexact=observed_name)
+        from core.product_aliases import lookup_product_identifiers
+
+        product_hits = lookup_product_identifiers(
+            observed_name,
+            min_trust="confirmed",
+            include_inactive=True,
+        )
+        product_ids = sorted({hit.product_id for hit in product_hits})
+        products = (
+            list(
+                Product.objects.filter(pk__in=product_ids[:2]).order_by("display_name", "id")
             )
-            .distinct()
-            .order_by("display_name", "id")[:2]
+            if product_ids
+            else []
         )
         if len(brands) == 1 and not products:
             brand = brands[0]

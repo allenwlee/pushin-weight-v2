@@ -312,3 +312,68 @@ def test_selected_anchors_across_posts(monkeypatch, different):
     assert set(result.candidate_ids) == {product.pk, other.pk}
     assert sum("selected release claim" in row for row in result.evidence) == 2
     assert sorted(calls) == sorted(publications)
+
+
+def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries():
+    from core.models import ProductAlias, TrendNarrativeSubject
+    from core.product_aliases import record_manual_alias
+    from core.product_release_lineage import catalog_parent_ids, quoted_parent_spelling
+    from monitor.trend_narrative_lifecycle import _resolve_evidence_subject_identities
+
+    brand = Brand.objects.create(nickname="lineage-u5", display_name="LineageBrand")
+    inactive_parent = Product.objects.create(brand=brand, display_name="Legacy Parent 1", private=True)
+    active_model = Product.objects.create(brand=brand, display_name="Active Model 2")
+
+    record_manual_alias(inactive_parent, "LP-One", reviewed_by="allen", review_reason="historical parent alias")
+    ProductAlias.objects.create(
+        product=active_model,
+        alias="ThirdPartyClaimAlias",
+        normalized_alias="thirdpartyclaimalias",
+        alias_kind=ProductAlias.AliasKind.RELEASE_CLAIM,
+        trust_status=ProductAlias.TrustStatus.CONFIRMED,
+        policy_version="test-v1",
+    )
+    ProductAlias.objects.create(
+        product=active_model,
+        alias="ObservedOnlyAlias",
+        normalized_alias="observedonlyalias",
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.OBSERVED,
+        policy_version="test-v1",
+    )
+    ProductAlias.objects.create(
+        product=active_model,
+        alias="CorroboratedRuntimeAlias",
+        normalized_alias="corroboratedruntimealias",
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.CORROBORATED,
+        policy_version="test-v1",
+    )
+
+    # catalog_parent_ids + quoted_parent_spelling resolve confirmed manual_alias including inactive parent,
+    # and exclude release_claim / runtime_observed
+    assert catalog_parent_ids("LP-One", 2) == {inactive_parent.pk}
+    assert quoted_parent_spelling("Legacy Parent 1", "Child model fine-tuned from LP-One weights") == "LP-One"
+    assert catalog_parent_ids("ThirdPartyClaimAlias", 2) == set()
+    assert catalog_parent_ids("CorroboratedRuntimeAlias", 2) == set()
+
+    # monitor/trend_narrative_lifecycle restricts unbranded lookups to confirmed aliases and rejects Brand-vs-Product ties
+    def _subject(obs_name):
+        return {
+            "support_type": TrendNarrativeSubject.SupportType.EVIDENCE_ONLY,
+            "identity_type": TrendNarrativeSubject.IdentityType.UNRESOLVED,
+            "observed_name": obs_name,
+        }
+
+    resolved_confirmed = _resolve_evidence_subject_identities([_subject("LP-One")])[0]
+    assert resolved_confirmed["identity_type"] == TrendNarrativeSubject.IdentityType.PRODUCT
+    assert resolved_confirmed["product_id"] == inactive_parent.pk
+
+    for rejected_name in ("ObservedOnlyAlias", "CorroboratedRuntimeAlias"):
+        res = _resolve_evidence_subject_identities([_subject(rejected_name)])[0]
+        assert res["identity_type"] == TrendNarrativeSubject.IdentityType.UNRESOLVED
+
+    # Brand-vs-Product tie stays UNRESOLVED
+    record_manual_alias(active_model, "LineageBrand", reviewed_by="allen", review_reason="tie test")
+    tie = _resolve_evidence_subject_identities([_subject("LineageBrand")])[0]
+    assert tie["identity_type"] == TrendNarrativeSubject.IdentityType.UNRESOLVED

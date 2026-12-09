@@ -1947,8 +1947,22 @@ def _recover_card_owner(anchor, finding, report, budget, now):
             if not owner:
                 transaction.set_rollback(True)
                 return False
+            from django.db.models import Q
+
+            from core.product_aliases import lookup_product_identifiers
+
+            collision_ids = {
+                hit.product_id
+                for hit in lookup_product_identifiers(
+                    name,
+                    min_trust="confirmed",
+                    alias_kinds=("provider_slug", "manual_alias"),
+                    include_inactive=True,
+                )
+                if hit.brand_id == owner
+            }
             candidates = models.Product.objects.select_for_update().filter(
-                brand_id=owner, display_name__iexact=name
+                Q(brand_id=owner, display_name__iexact=name) | Q(pk__in=collision_ids)
             )
             if candidates.exclude(repo_id__iexact=repo).exists():
                 transaction.set_rollback(True)

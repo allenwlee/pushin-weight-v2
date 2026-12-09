@@ -17,7 +17,7 @@ _LIST_ITEM = re.compile(r"(?:[-*•]\s+)?([\w][\w.-]*)")
 def reported_existing_offer(post, finding):
     """Reuse an exact model when its catalogued owner is the subject of the release statement."""
     from core.models import Product
-    from core.product_identity import source_alias_products
+    from core.product_aliases import lookup_product_identifiers
     from core.product_identity_locks import hf_offering_key
     from core.product_release_findings import visible_version_text
     from core.smart_identifier import brand_label_candidates, lookup_identifier
@@ -68,9 +68,18 @@ def reported_existing_offer(post, finding):
     product = Product.objects.filter(pk=identity.record_id, brand__is_sentinel=False).first()
     if product is None or (finding.get("brand_id") and finding["brand_id"] != product.brand_id):
         return None
-    if (hf_offering_key(product.display_name or "") != hf_offering_key(name)
-            and product.pk not in source_alias_products(name, owner=product.brand_id, finding=finding)):
-        return None
+    if hf_offering_key(product.display_name or "") != hf_offering_key(name):
+        alias_hits = lookup_product_identifiers(
+            name,
+            min_trust="confirmed",
+            alias_kinds=("release_claim", "manual_alias"),
+            match_mode="name",
+            brand_id=product.brand_id,
+            finding=finding,
+            entry_sources=("product_alias",),
+        )
+        if not any(hit.product_id == product.pk for hit in alias_hits):
+            return None
     labels = set(brand_label_candidates(publisher).values_list("pk", flat=True)[:2])
     if labels:
         if labels != {product.brand_id}:

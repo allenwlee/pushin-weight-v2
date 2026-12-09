@@ -444,15 +444,24 @@ def publisher_model_candidates_for_hf(account, slug):
         return sorted(product_ids)
 
     from core.classified_product_releases import read_publication_findings
-    from core.product_identity import _RELEASE_ALIAS_POLICY
+    from core.product_aliases import normalize_name_alias
 
     repo_id = f"{account.normalized_identifier}/{slug}"
-    alias_claim = models.EventDossierClaim.objects.filter(
-        reported_product_id=OuterRef("product_id"), reported_brand_id=OuterRef("brand_id"),
-        event_dossier_source__post_id=OuterRef("post_id"), extraction_version=_RELEASE_ALIAS_POLICY,
-        assertion_text__iregex=pattern,
+    slug_norm = normalize_name_alias(slug)
+    alias_evidence = models.ProductAliasEvidence.objects.filter(
+        product_alias__product_id=OuterRef("product_id"),
+        product_alias__alias_kind=models.ProductAlias.AliasKind.RELEASE_CLAIM,
+        product_alias__trust_status=models.ProductAlias.TrustStatus.CONFIRMED,
+        source_post_id=OuterRef("post_id"),
     )
-    cited = edges.filter(Q(source_evidence__cited_repo_id__iexact=repo_id) | Q(Exists(alias_claim))).exclude(
+    slug_alias_evidence = alias_evidence.filter(
+        product_alias__normalized_alias=slug_norm,
+    )
+    cited = edges.filter(
+        Q(source_evidence__cited_repo_id__iexact=repo_id)
+        | Q(Exists(slug_alias_evidence))
+        | Q(Exists(alias_evidence), product__display_name__iregex=pattern)
+    ).exclude(
         product_id__in=product_ids,
     )
     for edge in cited.select_related("post").iterator():

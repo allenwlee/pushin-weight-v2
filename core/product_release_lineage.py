@@ -19,26 +19,21 @@ def _same_product_name(first, second):
 
 def catalog_parent_ids(name, limit):
     """Verified names that can identify a parent independently of its child's publisher."""
-    from django.db.models import Q
-
-    from core.collection_identity import dedicated_product_mapping
-    from core.models import Product, SourceSubjectMapping
+    from core.product_aliases import lookup_product_identifiers
     from core.product_preview_names import preview_targets
 
-    ids = set(Product.objects.filter(
-        Q(display_name__iexact=name) | Q(repo_id__iexact=name)
-    ).order_by("pk").values_list("pk", flat=True)[:limit + 1])
-    ids.update(preview_targets(None, name))
-    mappings = SourceSubjectMapping.objects.filter(
-        purpose="catalog", external_identifier__iexact=name, subject__product__isnull=False,
-    ).select_related("subject__product").only(
-        "subject__product__id", "identity_snapshot", "identifier_metadata"
-    ).order_by("pk")
-    for mapping in mappings:
-        if dedicated_product_mapping(mapping):
-            ids.add(mapping.subject.product.pk)
-            if len(ids) > limit:
-                break
+    ids = set()
+    for hit in lookup_product_identifiers(
+        name,
+        min_trust="confirmed",
+        alias_kinds=("provider_slug", "manual_alias"),
+        include_inactive=True,
+    ):
+        ids.add(hit.product_id)
+        if len(ids) > limit:
+            break
+    if len(ids) <= limit:
+        ids.update(preview_targets(None, name))
     return ids
 
 
@@ -52,6 +47,7 @@ def quoted_parent_spelling(reported, excerpt):
 
     from core.collection_identity import dedicated_product_mapping
     from core.models import Product, SourceSubjectMapping
+    from core.product_aliases import product_aliases_for_product
     from core.product_preview_names import chart_preview_names
 
     def matches(names):
@@ -71,6 +67,14 @@ def quoted_parent_spelling(reported, excerpt):
     spellings = [product.display_name, product.repo_id, *chart_preview_names(product, timezone.now(), False)]
     mappings = SourceSubjectMapping.objects.filter(purpose="catalog", subject__product_id=product.product_key)
     spellings.extend(m.external_identifier for m in mappings if dedicated_product_mapping(m))
+    spellings.extend(
+        row.alias
+        for row in product_aliases_for_product(
+            product.pk,
+            min_trust="confirmed",
+            alias_kinds=("provider_slug", "manual_alias"),
+        )
+    )
     attested = matches(spellings)
     if len(attested) == 1:
         name = attested.pop()

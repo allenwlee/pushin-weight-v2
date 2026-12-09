@@ -2121,9 +2121,9 @@ def test_explicit_release_aliases_share_product_and_launch_evidence(
         assert identified.record_id == product.pk and "selected release claim" in identified.evidence[0]
         for spelling in ("deepseek-v4", "deepseek v4", "dsv4"):
             assert smartidentifier("product", spelling).record_id == product.pk
-        assert any("alias claim" in rule for rule in smartidentifier("product", "DeepSeek V4").evidence)
-        models.Post.objects.filter(pk=first.post_id).update(text="Source corrected.")
         source_only_name = "dsv4" if has_catalog_row else "DeepSeek V4"
+        assert any("release alias" in rule for rule in smartidentifier("product", source_only_name).evidence)
+        models.Post.objects.filter(pk=first.post_id).update(text="Source corrected.")
         assert smartidentifier("product", source_only_name).status == "pending"
         return
     if case_kind.startswith("article-repo"):
