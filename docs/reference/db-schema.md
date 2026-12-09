@@ -1,5 +1,17 @@
 # Database schema reference
 
+The product-alias tables ([`product_aliases`](#table-product_aliases),
+[`product_alias_evidence`](#table-product_alias_evidence)), the unified
+[`product_lookup_identifiers`](#view-product-lookup-identifiers) native view,
+`ck_mapping_no_legacy_aliases` on [`source_subject_mappings`](#table-source_subject_mappings),
+and trigger `pw_retire_pulse_release_alias_v1` on
+[`event_dossier_claims`](#table-event_dossier_claims) are verified against
+migrations `0252_product_aliases_schema`, `0253_backfill_product_aliases`, and
+`0254_clamp_legacy_product_alias_pockets` on a branch-specific PostgreSQL 18
+test database on December 9, 2026 JST. This scoped update adds two physical
+tables and one read-only serving view and does not refresh the older full-schema
+inventory totals below.
+
 The [`ck_metric_quantity`](#table-metrics) value list and the
 [`collection_job_targets`](#table-collection_job_targets) source-guard note are
 checked against migrations `0247_metric_monetary_quantity` and
@@ -324,6 +336,8 @@ listed separately: [home_brand_time_counts](#view-home_brand_time_counts) and [E
 | [posts_brands_signals](#table-posts_brands_signals) | [Posts and classification](#posts) | One post type and sentiment assignment for a post/brand pair. |
 | [posts_unsanctioned_flags](#table-posts_unsanctioned_flags) | [Posts and classification](#posts) | One post’s legacy unsanctioned-flag assignment. |
 | [posts_untracked_brand_promotions](#table-posts_untracked_brand_promotions) | [Posts and classification](#posts) | One current post-level judgment about promotion of an untracked brand. |
+| [product_alias_evidence](#table-product_alias_evidence) | [Products, model releases, and Hugging Face catalog](#products) | One source post or dossier claim witness row supporting a product alias. |
+| [product_aliases](#table-product_aliases) | [Products, model releases, and Hugging Face catalog](#products) | One non-canonical provider slug, release claim, runtime-observed, or manually curated alias for a product. |
 | [product_group_memberships](#table-product_group_memberships) | [Products, model releases, and Hugging Face catalog](#products) | One product belonging to a versioned group. |
 | [product_groups](#table-product_groups) | [Products, model releases, and Hugging Face catalog](#products) | One stable grouping identity for related products. |
 | [product_label_keys](#table-product_label_keys) | [Classification vocabularies and translated labels](#vocabularies) | One independent product-feedback vocabulary key. |
@@ -4498,6 +4512,94 @@ Model: [Product](../../core/models.py#L3350).
 - `pw_rg5_ref_d1c305819077_fk`: `FOREIGN KEY (pipeline_tag_id) REFERENCES model_tasks(id) DEFERRABLE INITIALLY DEFERRED`.
 - `pw_rg5_source_products`: `CREATE TRIGGER pw_rg5_source_products BEFORE INSERT OR UPDATE ON public.products FOR EACH ROW EXECUTE FUNCTION pw_rg5_source_products()`.
 
+<a id="table-product_aliases"></a>
+
+### `product_aliases` — ProductAlias
+
+One non-canonical alias for a product, unified across provider slug redirects/renames (`provider_slug`), release-announcement alternate spellings (`release_claim`), runtime-observed name links (`runtime_observed`), and manually curated aliases (`manual_alias`). Canonical product display names, Hugging Face `repo_id` values, and primary catalog `source_subject_mappings` identifiers remain on their owning tables and are combined with `product_aliases` by the [`product_lookup_identifiers`](#view-product-lookup-identifiers) native view.
+
+Model: [ProductAlias](../../core/models.py#L3663).
+
+**Primary key:** `id`.
+
+| SQL column | PostgreSQL type | NULL allowed | Meaning, relationships, and defaults |
+| --- | --- | --- | --- |
+| `id` | `bigint` | No | PK; database-generated identity. |
+| `product_id` | `bigint` | No | FK → [`products`](#table-products) (`id`); Django deletion: `CASCADE`. Model field: `product`. |
+| `alias` | `text` | No | Preserved display or provider-slug alias spelling; must contain non-whitespace. |
+| `normalized_alias` | `character varying(256)` | No | Collation: `C`. Normalized lookup key (punctuation-folded for names, casefolded native slug for `provider_slug`); non-blank without leading/trailing whitespace. |
+| `alias_kind` | `character varying(32)` | No | Allowed values: `provider_slug`, `release_claim`, `runtime_observed`, `manual_alias`. |
+| `trust_status` | `character varying(16)` | No | Allowed values: `observed`, `corroborated`, `confirmed`, `rejected`. `provider_slug`, `release_claim`, and `manual_alias` allow only `confirmed` or `rejected`; `rejected` is terminal. |
+| `scoped_brand_id` | `character varying(64)` | Yes | Collation: `case_insensitive`. Optional FK → [`brands`](#table-brands) (`nickname`); Django deletion: `PROTECT`. Restricts brand-scoped short aliases to the owning brand or same-company sibling brands. Model field: `scoped_brand`. |
+| `source_id` | `character varying(32)` | Yes | Optional FK → [`data_sources`](#table-data_sources) (`id`); Django deletion: `PROTECT`. Required when `alias_kind='provider_slug'`. Model field: `source`. |
+| `source_subject_mapping_id` | `uuid` | Yes | Optional FK → [`source_subject_mappings`](#table-source_subject_mappings) (`id`); Django deletion: `CASCADE`. Required when `alias_kind='provider_slug'` and must be `NULL` for all other kinds. Model field: `source_subject_mapping`. |
+| `policy_version` | `character varying(64)` | No | Non-blank identifier of the writer or review policy that recorded the alias. |
+| `reviewed_by` | `text` | No | Reviewer actor for manual or reviewed aliases; Django default `''`. |
+| `reviewed_at` | `timestamp with time zone` | Yes | Timestamp of manual curation or review decision. |
+| `review_reason` | `text` | No | Audit rationale for manual curation or review decision; Django default `''`. |
+| `created_at` | `timestamp with time zone` | No | Set by Django on creation. |
+| `updated_at` | `timestamp with time zone` | No | Set by Django on model save. |
+
+**Named indexes:**
+
+- `idx_product_alias_lookup`: `CREATE INDEX idx_product_alias_lookup ON public.product_aliases USING btree (normalized_alias, alias_kind, trust_status)`.
+- `idx_pa_product_trust`: `CREATE INDEX idx_pa_product_trust ON public.product_aliases USING btree (product_id, trust_status)`.
+- `idx_product_alias_mapping`: `CREATE INDEX idx_product_alias_mapping ON public.product_aliases USING btree (source_subject_mapping_id) WHERE (source_subject_mapping_id IS NOT NULL)`.
+
+**Named constraints:**
+
+- `uq_product_alias_mapping`: `CREATE UNIQUE INDEX uq_product_alias_mapping ON public.product_aliases USING btree (product_id, source_subject_mapping_id, normalized_alias) WHERE (source_subject_mapping_id IS NOT NULL)`.
+- `uq_product_alias_non_mapping`: `CREATE UNIQUE INDEX uq_product_alias_non_mapping ON public.product_aliases USING btree (product_id, normalized_alias) WHERE (source_subject_mapping_id IS NULL)`.
+- `ck_product_alias_kind`: `CHECK (alias_kind IN ('provider_slug', 'release_claim', 'runtime_observed', 'manual_alias'))`.
+- `ck_product_alias_trust_status`: `CHECK (trust_status IN ('observed', 'corroborated', 'confirmed', 'rejected'))`.
+- `ck_product_alias_nonblank`: `CHECK (alias ~ '\S')`.
+- `ck_product_alias_normalized_nonblank`: `CHECK (normalized_alias ~ '\S' AND NOT (normalized_alias ~ '^\s|\s$'))`.
+- `ck_product_alias_policy_version`: `CHECK (policy_version ~ '\S')`.
+- `ck_product_alias_provider_mapping`: `CHECK ((alias_kind = 'provider_slug' AND source_id IS NOT NULL AND source_subject_mapping_id IS NOT NULL) OR (alias_kind <> 'provider_slug' AND source_subject_mapping_id IS NULL))`.
+- `ck_product_alias_confirmed_kinds`: `CHECK (NOT (alias_kind IN ('provider_slug', 'release_claim', 'manual_alias')) OR trust_status IN ('confirmed', 'rejected'))`.
+
+[Back to table inventory](#table-inventory)
+
+<a id="table-product_alias_evidence"></a>
+
+### `product_alias_evidence` — ProductAliasEvidence
+
+One source post or dossier-claim witness row supporting a [`product_aliases`](#table-product_aliases) entry. Used for live post-text verification, independent-author and distinct-root-post corroboration counts, and release-claim anchor verification.
+
+Model: [ProductAliasEvidence](../../core/models.py#L3815).
+
+**Primary key:** `id`.
+
+| SQL column | PostgreSQL type | NULL allowed | Meaning, relationships, and defaults |
+| --- | --- | --- | --- |
+| `id` | `bigint` | No | PK; database-generated identity. |
+| `product_alias_id` | `bigint` | No | FK → [`product_aliases`](#table-product_aliases) (`id`); Django deletion: `CASCADE`. Model field: `product_alias`. |
+| `source_post_id` | `text` | Yes | Optional FK → [`posts`](#table-posts) (`tweet_id`); Django deletion: `CASCADE`. Model field: `source_post`. |
+| `source_claim_id` | `uuid` | Yes | Optional FK → [`event_dossier_claims`](#table-event_dossier_claims) (`id`); Django deletion: `CASCADE`. Model field: `source_claim`. |
+| `author_account_key` | `uuid` | Yes | Optional FK → [`accounts`](#table-accounts) (`account_key`); Django deletion: `SET_NULL`. Null for retweets or posts without an author account. Model field: `author_account`. |
+| `root_post_id` | `text` | No | Root thread/quoted/post tweet ID for independent-root corroboration; `''` for unharvested quotes or non-post witnesses. Django default `''`. |
+| `observed_at` | `timestamp with time zone` | No | Observation timestamp; Django default `now` (not an assumed SQL default). |
+
+**Named indexes:**
+
+- `idx_pae_alias_author`: `CREATE INDEX idx_pae_alias_author ON public.product_alias_evidence USING btree (product_alias_id, author_account_key) WHERE (author_account_key IS NOT NULL)`.
+
+**Named constraints:**
+
+- `uq_product_alias_evidence_claim`: `CREATE UNIQUE INDEX uq_product_alias_evidence_claim ON public.product_alias_evidence USING btree (product_alias_id, source_claim_id) WHERE (source_claim_id IS NOT NULL)`.
+- `uq_product_alias_evidence_post`: `CREATE UNIQUE INDEX uq_product_alias_evidence_post ON public.product_alias_evidence USING btree (product_alias_id, source_post_id) WHERE (source_claim_id IS NULL AND source_post_id IS NOT NULL)`.
+- `ck_product_alias_evidence_source`: `CHECK (source_post_id IS NOT NULL OR source_claim_id IS NOT NULL)`.
+
+[Back to table inventory](#table-inventory)
+
+<a id="view-product-lookup-identifiers"></a>
+
+### `product_lookup_identifiers` (native view)
+
+Read-only SQL `UNION ALL` view defined by migration `0252_product_aliases_schema` that projects all active and inactive product lookup identifiers into one uniform 15-column surface (`product_id`, `product_key`, `brand_id`, `scoped_brand_id`, `is_active`, `match_kind`, `raw_value`, `normalized_value`, `entry_source`, `alias_kind`, `trust_status`, `source_id`, `identifier_scope_code`, `source_subject_mapping_id`, `product_alias_id`). Combines `products.display_name` (`product_display_name`), `products.repo_id` (`product_repo_id`), dedicated catalog `source_subject_mappings` (`source_subject_mapping`), and non-rejected `product_aliases` rows (`product_alias`). Exposed read-only to the web serving login via `SERVING_VIEWS` in `core/geolocation_access.py`.
+
+[Back to table inventory](#table-inventory)
+
 [Back to table inventory](#table-inventory)
 
 <a id="table-posts_brands_products"></a>
@@ -6364,6 +6466,9 @@ Model: [EventDossierClaim](../../core/models.py#L10025).
 **Migration-level triggers:**
 
 - `ed_frozen`: `CREATE TRIGGER ed_frozen BEFORE DELETE OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION ed_frozen_v1()`.
+- `pw_pulse_category_evidence_guard`: `CREATE TRIGGER pw_pulse_category_evidence_guard BEFORE INSERT OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_pulse_category_evidence_guard()`.
+- `pw_retire_pulse_release_alias_v1`: `CREATE TRIGGER pw_retire_pulse_release_alias_v1 BEFORE INSERT OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_retire_pulse_release_alias_v1()` (`SECURITY INVOKER`; rejects `extraction_version = 'pulse-release-alias-v1'` with `ERRCODE 23514`).
+- `pw_rg7_release_claim_owner`: `CREATE TRIGGER pw_rg7_release_claim_owner BEFORE INSERT ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_rg7_release_claim_owner()`.
 
 **Physical constraints:**
 
@@ -10324,6 +10429,7 @@ Model: [SourceSubjectMapping](../../core/models.py#L8660).
 - `ck_mapping_subject_kind`: `CONSTRAINT "ck_mapping_subject_kind" CHECK ("source_subject_kind" IN ('repository', 'model', 'lab', 'account'))`.
 - `ck_mapping_identifier`: `CONSTRAINT "ck_mapping_identifier" CHECK ((NOT ("external_identifier" = '') AND NOT ("normalized_identifier" = '')))`.
 - `ck_mapping_hash`: `CONSTRAINT "ck_mapping_hash" CHECK ("mapping_hash"::text ~ '^[0-9a-f]{64}$')`.
+- `ck_mapping_no_legacy_aliases`: `CONSTRAINT "ck_mapping_no_legacy_aliases" CHECK (NOT ("identifier_metadata" ? 'aliases'))`.
 
 
 **Physical constraints, indexes and triggers:**

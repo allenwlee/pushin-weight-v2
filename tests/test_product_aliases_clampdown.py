@@ -556,3 +556,330 @@ def test_serving_grants_and_zero_security_definer_after_0254():
         with connection.cursor() as cursor:
             cursor.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             cursor.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
+    """M18: exercise real production entry points end-to-end against a 0254-clamped DB."""
+
+    from django.utils import timezone
+
+    from core.account_identity import upsert_account
+    from core.collection_identity import review_github_mapping
+    from core.models import (
+        BrandAccount,
+        BrandCompany,
+        Company,
+        CompanyAccount,
+        PostBrand,
+        PostBrandClassificationJudgment,
+        PostEnrichmentState,
+        ProductType,
+        Role,
+        SentimentKey,
+    )
+    from core.product_release_acquisition import publisher_model_candidates_for_hf
+    from core.product_release_detection_queue import drain_posts
+    from core.product_release_pipeline import merge_dossiers
+    from core.release_provider_identity import bind_hf_model, validated_hf_model_payload
+    from core.smart_identifier import smartidentifier
+    from core.smart_matcher import find_existing_release_dossier
+    from monitor import pulse_control
+    from monitor.pulse_processing import process_saved_findings
+
+    settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = False
+    pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="m18-clamp")
+
+    _ensure_source("hf")
+    _ensure_source("github")
+    company = Company.objects.create(nickname="m18_clamp_co")
+    brand = Brand.objects.create(nickname="m18_clamp_b", display_name="M18Clamp", display_name_en="M18Clamp")
+    BrandCompany.objects.create(brand=brand, company=company)
+    llm_type = ProductType.objects.get(code="model-llm")
+    SentimentKey.objects.get_or_create(key="positive")
+    official_role, _ = Role.objects.get_or_create(key="official")
+
+    # Official X publisher account + official HF account + official GitHub account
+    x_pub = Account.x.create(author_id="m18-x-pub", handle="m18official")
+    BrandAccount.objects.create(brand=brand, account=x_pub, role=official_role)
+    CompanyAccount.objects.create(
+        company=company,
+        account=x_pub,
+        role=official_role,
+        ownership_confirmed=True,
+    )
+    hf_pub = upsert_account(source="hf", external_identifier="m18org", handle="m18org")
+    CompanyAccount.objects.create(
+        company=company,
+        account=hf_pub,
+        role=official_role,
+        ownership_confirmed=True,
+    )
+    gh_pub = upsert_account(source="github", external_identifier="777111", handle="m18org")
+    CompanyAccount.objects.create(
+        company=company,
+        account=gh_pub,
+        role=official_role,
+        ownership_confirmed=True,
+    )
+
+    product = Product.objects.create(
+        brand=brand,
+        display_name="M18Clamp Alpha 1",
+        product_type=llm_type,
+        hf_type="model",
+    )
+    subject = MeasurementSubject.objects.create(subject_kind="product", product=product)
+
+    # 1. bind_hf_model() with redirected old HF slug writes ProductAlias(provider_slug), zero legacy metadata
+    hf_payload = validated_hf_model_payload(
+        "m18org/M18Clamp-Alpha-1",
+        json.dumps(
+            {
+                "id": "m18org/M18Clamp-Alpha-1",
+                "_id": "6ae06c0a47bfb08eb1bba8c7",
+                "private": False,
+                "createdAt": "2026-10-27T09:16:58Z",
+                "downloads": 500,
+            }
+        ).encode(),
+    )
+    assert bind_hf_model(
+        product,
+        hf_payload,
+        "https://huggingface.co/m18org/M18Clamp-Alpha-1",
+        cited_repo="m18org/M18Clamp-Old-1",
+    )
+    product.refresh_from_db()
+    assert product.repo_id == "m18org/M18Clamp-Alpha-1"
+    hf_mapping = SourceSubjectMapping.objects.get(
+        purpose="catalog", source_id="hf", subject__product=product
+    )
+    assert "aliases" not in hf_mapping.identifier_metadata
+    assert ProductAlias.objects.filter(
+        product=product,
+        source_subject_mapping=hf_mapping,
+        normalized_alias="m18org/m18clamp-old-1",
+        alias_kind=ProductAlias.AliasKind.PROVIDER_SLUG,
+        trust_status=ProductAlias.TrustStatus.CONFIRMED,
+    ).exists()
+
+    # 2. review_github_mapping() with rename writes ProductAlias(provider_slug) and rejects retired 'aliases'
+    gh_repo = {
+        "id": 919191,
+        "full_name": "m18org/m18clamp-v1",
+        "private": False,
+        "owner": {"id": 777111, "login": "m18org"},
+    }
+    gh_mapping = review_github_mapping(
+        subject=subject,
+        repo=gh_repo,
+        role="dedicated_model",
+        evidence_url="https://github.com/m18org/m18clamp-v1",
+        reviewed_by="tester",
+    )
+    gh_renamed = {**gh_repo, "full_name": "m18org/m18clamp-renamed"}
+    gh_mapping = review_github_mapping(
+        subject=subject,
+        repo=gh_renamed,
+        role="dedicated_model",
+        evidence_url="https://github.com/m18org/m18clamp-renamed",
+        reviewed_by="tester",
+    )
+    assert "aliases" not in gh_mapping.identifier_metadata
+    assert set(
+        ProductAlias.objects.filter(
+            product=product,
+            source_subject_mapping=gh_mapping,
+            alias_kind=ProductAlias.AliasKind.PROVIDER_SLUG,
+        ).values_list("normalized_alias", flat=True)
+    ) == {"m18org/m18clamp-v1", "m18org/m18clamp-renamed"}
+
+    with pytest.raises(ValueError, match="product_aliases"):
+        review_github_mapping(
+            subject=subject,
+            repo=gh_renamed,
+            role="dedicated_model",
+            evidence_url="https://github.com/m18org/m18clamp-renamed",
+            reviewed_by="tester",
+            identifier_metadata={"aliases": ["m18org/forbidden"]},
+        )
+
+    # 3. process_saved_findings() -> drain_posts() -> resolve_saved_release_finding() / follow_up / reconcile
+    import hashlib
+
+    from core.classified_product_releases import _encoded, _output_manifest
+    from core.product_release_detection_queue import enqueue_saved_post
+
+    content_prompt_version = "compressed8-pulse-content-v2"
+
+    post_text = "We released M18Clamp Alpha 1 aka M18A1 open weights today."
+    post = Post.objects.create(
+        tweet_id="m18-clamp-post-1",
+        author=x_pub,
+        text=post_text,
+        tweet_url="https://x.com/m18official/status/m18-clamp-post-1",
+        created_at=timezone.now(),
+    )
+    PostBrand.objects.get_or_create(post=post, brand=brand)
+    finding_key = hashlib.sha256(f"{post.pk}:M18Clamp Alpha 1".encode()).hexdigest()
+    finding = {
+        "finding_key": finding_key,
+        "observed_name": "M18Clamp Alpha 1",
+        "brand_id": brand.pk,
+        "brand_candidate_id": None,
+        "category": "model-llm",
+        "novelty": "new_release",
+        "version": None,
+        "variant": None,
+        "candidate_repo_id": None,
+        "issuer_evidence": {
+            "relation": "source_author",
+            "source_excerpt": post_text,
+            "source_locator": post.tweet_url,
+        },
+        "alias_evidence": {
+            "observed_name": "M18A1",
+            "source_excerpt": post_text,
+            "source_locator": post.tweet_url,
+        },
+        "assertions": [
+            {
+                "claim_kind": "release_report",
+                "assertion_text": post_text,
+                "source_excerpt": post_text,
+                "source_locator": post.tweet_url,
+            }
+        ],
+    }
+    fingerprint = hashlib.sha256(f"fp:{post.pk}".encode()).hexdigest()
+    revision_id = hashlib.sha256(
+        _encoded({"post_id": post.pk, "fingerprint": fingerprint, "producer": "pulse-release-only-v1"}).encode()
+    ).hexdigest()
+    packet = {
+        "schema": "pulse-release-intake-v1",
+        "source": {"kind": "post", "id": post.pk},
+        "revision_id": revision_id,
+        "content_fingerprint": fingerprint,
+        "extraction_version": content_prompt_version,
+        "finding": finding,
+    }
+    archive = archive_document(
+        json.dumps(packet, sort_keys=True, separators=(",", ":")).encode(),
+        encoding="selected-json-canonical-v1",
+        capture_kind="product_release_intake",
+    )
+    dossier = EventDossier.objects.create(
+        event_kind_reference=EventKind.objects.get(code="product_release"),
+        identity_key=hashlib.sha256(f"dossier:{post.pk}".encode()).hexdigest(),
+    )
+    dossier_source = EventDossierSource.objects.create(event_dossier=dossier, post=post)
+    maturity = ReleaseMaturity.objects.order_by("code").first()
+    add_claim(
+        dossier_source.pk,
+        claim_kind="release_report",
+        scope_key=f"pulse-finding-v1:{finding_key}",
+        assertion_text="M18Clamp Alpha 1",
+        source_excerpt=post_text,
+        source_locator=post.tweet_url,
+        extraction_version=f"pulse-classified-findings-v1:{revision_id}",
+        source_archive_id=archive.pk,
+        reported_brand_id=brand.pk,
+        release_maturity_id=maturity.pk,
+    )
+    PostBrandClassificationJudgment.objects.create(
+        post=post,
+        brand=brand,
+        stage="content",
+        contract_version="pulse-release-only-v1",
+        taxonomy_version="pulse-release-only-v1",
+        prompt_version=content_prompt_version,
+        selector_version="pulse-release-only-v1",
+        provider_role="classifier-release",
+        model="fixture-model",
+        revision_id=revision_id,
+        input_context_fingerprint=fingerprint,
+        validation_state="release_only",
+        canonical_judgment={},
+        changes_json={
+            "release_output": _output_manifest([finding]),
+            "brand_ids": [brand.pk],
+        },
+    )
+    PostEnrichmentState.objects.create(post=post)
+    with transaction.atomic():
+        enqueue_saved_post(post.pk, evidence_ready=True)
+
+    pf_result = process_saved_findings(limit=5, max_seconds=10)
+    assert pf_result["status"] == "running"
+    assert pf_result["failed"] == 0
+    assert pf_result["processed"] == 1
+
+    # Also exercise drain_posts() directly on the same post id (idempotent replay on clamped DB)
+    drain_result = drain_posts(limit=5, max_seconds=10, post_ids=[post.pk])
+    assert drain_result["failed"] == 0
+
+    # Release alias persisted to product_aliases, zero pulse-release-alias-v1 rows in event_dossier_claims
+    assert ProductAlias.objects.filter(
+        product=product,
+        normalized_alias="m18a1",
+        alias_kind=ProductAlias.AliasKind.RELEASE_CLAIM,
+        trust_status=ProductAlias.TrustStatus.CONFIRMED,
+    ).exists()
+    assert not EventDossierClaim.objects.filter(extraction_version="pulse-release-alias-v1").exists()
+
+    # 4. find_existing_release_dossier() matches a third-party post using the recorded release alias
+    p_followup = Post.objects.create(
+        tweet_id="m18-clamp-post-2",
+        text="Benchmarking M18A1 latency on local GPUs.",
+    )
+    found_dossier_id = find_existing_release_dossier(
+        {"observed_name": "M18A1", "brand_id": brand.pk, "category": "model-llm", "assertions": []},
+        post=p_followup,
+        brand_id=brand.pk,
+    )
+    assert found_dossier_id == dossier.pk
+
+    # 5. publisher_model_candidates_for_hf() resolves via PostBrandProduct + ProductAliasEvidence on clamped DB
+    assert publisher_model_candidates_for_hf(hf_pub, "M18Clamp-Alpha-1") == [product.pk]
+    assert publisher_model_candidates_for_hf(hf_pub, "M18A1") == []
+
+    # 6. merge_dossiers() succeeds cleanly on the clamped DB
+    extra_dossier = EventDossier.objects.create(
+        event_kind_reference=EventKind.objects.get(code="product_release"),
+        identity_key="7" * 64,
+    )
+    extra_source = EventDossierSource.objects.create(event_dossier=extra_dossier, post=p_followup)
+    add_claim(
+        extra_source.pk,
+        claim_kind="release_context",
+        scope_key="pulse-followup-v1:" + "7" * 64,
+        assertion_text="M18A1 benchmark report",
+        source_excerpt=p_followup.text,
+        source_locator=f"https://x.com/i/status/{p_followup.pk}",
+        extraction_version="pulse-context-v1",
+        reported_product_id=product.pk,
+        reported_brand_id=brand.pk,
+    )
+    merge_dossiers(extra_dossier.pk, dossier.pk, actor="tester", reason="m18 clamp merge")
+    extra_dossier.refresh_from_db()
+    assert extra_dossier.merged_into_id == dossier.pk
+
+    # 7. smartidentifier() resolves canonical display name, HF redirected slug, GitHub renamed slug, and release alias
+    for query in (
+        "M18Clamp Alpha 1",
+        "m18org/M18Clamp-Old-1",
+        "m18org/m18clamp-v1",
+        "m18org/m18clamp-renamed",
+        "M18A1",
+    ):
+        found = smartidentifier("product", query)
+        assert found.status == "matched" and found.record_id == product.pk, f"Failed query {query!r}: {found}"
+
+    # Final invariant: zero legacy alias keys or retired claim rows anywhere in the clamped DB
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT count(*) FROM source_subject_mappings WHERE identifier_metadata ? 'aliases'"
+        )
+        assert cursor.fetchone()[0] == 0
+    assert EventDossierClaim.objects.filter(extraction_version="pulse-release-alias-v1").count() == 0

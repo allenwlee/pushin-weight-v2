@@ -416,3 +416,79 @@ def test_classification_projection_grants_and_fallback(serving_login):
             sql.Identifier('home_post_classification_facts'), sql.Identifier(role)))
     with patch.object(connections['default'], 'connection', serving):
         assert read_home_multibrand_sentiment_counts(**args) == expected
+
+
+def test_product_aliases_catalogue_and_lookup_view_grants(serving_login):
+    from core.geolocation_access import CATALOGUES, SERVING_VIEWS, serving_grants_ready
+    from core.models import Brand, Product, ProductAlias, ProductAliasEvidence
+
+    assert "product_lookup_identifiers" in SERVING_VIEWS
+    assert {"product_aliases", "product_alias_evidence"} <= CATALOGUES
+
+    brand = Brand.objects.create(nickname="pa_grant_b", display_name="PAGrant")
+    product = Product.objects.create(brand=brand, display_name="PAGrant Model 1")
+    post = Post.objects.create(tweet_id="pa-grant-post-1", text="PAGrant Model 1 aka PGM1")
+    alias = ProductAlias.objects.create(
+        product=product,
+        alias="PGM1",
+        normalized_alias="pgm1",
+        alias_kind=ProductAlias.AliasKind.MANUAL_ALIAS,
+        trust_status=ProductAlias.TrustStatus.CONFIRMED,
+        policy_version="manual-alias-v1",
+        reviewed_by="tester",
+        review_reason="grant check",
+    )
+    evidence = ProductAliasEvidence.objects.create(
+        product_alias=alias,
+        source_post=post,
+        root_post_id=post.tweet_id,
+    )
+
+    serving, role, _owner, _report = serving_login
+    with patch.object(connections["default"], "connection", serving):
+        assert serving_grants_ready(connections["default"]) is True
+    with serving.cursor() as cursor:
+        cursor.execute("SELECT id, normalized_alias FROM product_aliases WHERE id = %s", [alias.pk])
+        assert cursor.fetchone() == (alias.pk, "pgm1")
+        cursor.execute("SELECT id, product_alias_id FROM product_alias_evidence WHERE id = %s", [evidence.pk])
+        assert cursor.fetchone() == (evidence.pk, alias.pk)
+        cursor.execute(
+            "SELECT product_id, normalized_value FROM product_lookup_identifiers WHERE product_alias_id = %s",
+            [alias.pk],
+        )
+        assert cursor.fetchone() == (product.pk, "pgm1")
+
+        # Catalogue tables are strictly read-only for the serving login
+        for mutation in (
+            (
+                "INSERT INTO product_aliases (product_id, alias, normalized_alias, alias_kind, trust_status, "
+                "policy_version, reviewed_by, review_reason, created_at, updated_at) "
+                "VALUES (%s, 'Bad', 'bad', 'manual_alias', 'confirmed', 'test', 'u', 'r', NOW(), NOW())",
+                [product.pk],
+            ),
+            ("UPDATE product_aliases SET review_reason = 'hack' WHERE id = %s", [alias.pk]),
+            ("DELETE FROM product_aliases WHERE id = %s", [alias.pk]),
+            (
+                "INSERT INTO product_alias_evidence (product_alias_id, source_post_id, root_post_id, observed_at) "
+                "VALUES (%s, %s, %s, NOW())",
+                [alias.pk, post.pk, post.pk],
+            ),
+            ("UPDATE product_alias_evidence SET root_post_id = 'x' WHERE id = %s", [evidence.pk]),
+            ("DELETE FROM product_alias_evidence WHERE id = %s", [evidence.pk]),
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                cursor.execute(mutation[0], mutation[1])
+
+    # Revoking SELECT on product_lookup_identifiers fails serving_grants_ready() until restored
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL("REVOKE SELECT ON {} FROM {}").format(
+            sql.Identifier("product_lookup_identifiers"), sql.Identifier(role)))
+    try:
+        with patch.object(connections["default"], "connection", serving):
+            assert serving_grants_ready(connections["default"]) is False
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(sql.SQL("GRANT SELECT ON {} TO {}").format(
+                sql.Identifier("product_lookup_identifiers"), sql.Identifier(role)))
+    with patch.object(connections["default"], "connection", serving):
+        assert serving_grants_ready(connections["default"]) is True
