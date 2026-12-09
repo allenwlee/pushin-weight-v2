@@ -7,6 +7,7 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
+from monitor.backfill_database import relocated_database
 from monitor.backfill_promotion import (
     MAX_BYTES,
     encoded,
@@ -28,9 +29,15 @@ class Command(BaseCommand):
         export.add_argument("--output", type=Path, required=True)
         export.add_argument("--after", default="")
         export.add_argument("--limit", type=int, default=100)
+        export.add_argument("--relocation-receipt", type=Path, default=None)
+        export.add_argument("--relocation-sha256", default="")
+        export.add_argument("--allow-partial", action="store_true")
         inspect = actions.add_parser("inspect-source")
         inspect.add_argument("--job", required=True)
         inspect.add_argument("--after", default="")
+        inspect.add_argument("--relocation-receipt", type=Path, default=None)
+        inspect.add_argument("--relocation-sha256", default="")
+        inspect.add_argument("--allow-partial", action="store_true")
         for name in ("promote", "reconcile-quotes", "reconcile-saved", "pull"):
             child = actions.add_parser(name)
             if name in {"promote", "reconcile-quotes"}:
@@ -50,9 +57,26 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         try:
             if options["action"] == "inspect-source":
-                result = inspect_source(options["job"], after=options["after"])
+                with relocated_database(
+                    options["relocation_receipt"],
+                    options["relocation_sha256"] or None,
+                ):
+                    result = inspect_source(
+                        options["job"],
+                        after=options["after"],
+                        allow_partial=options["allow_partial"],
+                    )
             elif options["action"] == "export":
-                package = export_posts(options["job"], after=options["after"], limit=options["limit"])
+                with relocated_database(
+                    options["relocation_receipt"],
+                    options["relocation_sha256"] or None,
+                ):
+                    package = export_posts(
+                        options["job"],
+                        after=options["after"],
+                        limit=options["limit"],
+                        allow_partial=options["allow_partial"],
+                    )
                 if package is None:
                     result = {"exhausted": True, "posts": 0}
                 else:

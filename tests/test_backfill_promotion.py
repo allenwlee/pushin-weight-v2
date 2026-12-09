@@ -295,3 +295,219 @@ def test_live_arriving_during_quote_repair_rolls_back_links(exported, monkeypatc
         assert pending[0].result(timeout=10)
     assert not Post.objects.filter(pk__in=package["ids"], quoted_status_id__isnull=False).exists()
     assert "quote_reconciliation" not in run_report_document(CollectionJob.objects.get(pk=result["job_id"]).last_success)
+
+
+def test_lookup_foreign_keys_remap_by_natural_key_across_divergent_pks(exported):
+    from core.collection_capture import archive_legacy
+    from core.models import (
+        AccountProfileSnapshot,
+        AccountVerificationType,
+        Geolocation,
+        ProviderLabelDisplayType,
+        ProviderLabelType,
+        ProviderLinkType,
+        XAccountDetail,
+    )
+
+    geo = Geolocation.objects.filter(geonames_id=6252001).first() or Geolocation.objects.create(
+        geonames_id=6252001,
+        place_kind=Geolocation.Kind.COUNTRY_AREA,
+        iso2_country_code="US",
+        source_archive=archive_legacy({"geo": "US"}),
+    )
+    vtype, _ = AccountVerificationType.objects.get_or_create(data_source_id="x", code="Business")
+    link_type, _ = ProviderLinkType.objects.get_or_create(data_source_id="x", code="DeepLink")
+    label_type, _ = ProviderLabelType.objects.get_or_create(data_source_id="x", code="BusinessLabel")
+    disp_type, _ = ProviderLabelDisplayType.objects.get_or_create(data_source_id="x", code="Badge")
+
+    # Attach all 5 lookup FKs to the source rows, export cleanly, then rewrite every lookup PK
+    # to synthetic divergent IDs (+100000) while preserving natural keys in package["lookups"].
+    src_post = Post.objects.get(pk=exported["ids"][0])
+    Account.objects.filter(pk=src_post.author_id).update(based_in_location=geo, profile_location=geo)
+    XAccountDetail.objects.update_or_create(
+        account_id=src_post.author_id,
+        defaults={
+            "verified_type": vtype,
+            "affiliate_label_url_type": link_type,
+            "affiliate_label_user_label_type": label_type,
+            "affiliate_label_user_label_display_type": disp_type,
+            "identity_profile_label_url_type": link_type,
+            "identity_profile_label_user_label_type": label_type,
+            "identity_profile_label_user_label_display_type": disp_type,
+        },
+    )
+    Post.objects.filter(pk=src_post.pk).update(author_geolocation=geo, author_verified_type=vtype)
+    AccountProfileSnapshot.objects.filter(account_id=src_post.author_id).update(
+        geolocation=geo,
+        verified_type=vtype,
+        affiliate_label_type=label_type,
+        affiliate_display_type=disp_type,
+    )
+
+    fresh = promotion.export_posts(exported["source"]["job_id"])
+    fresh["source"]["database"]["name"] = "separate_staging_fixture"
+    assert set(fresh["lookups"]) == {
+        "Geolocation",
+        "AccountVerificationType",
+        "ProviderLinkType",
+        "ProviderLabelType",
+        "ProviderLabelDisplayType",
+    }
+
+    package = destination_package(fresh, new_authors=True)
+    remap_synthetic = {
+        "Geolocation": (geo.pk, geo.pk + 100000),
+        "AccountVerificationType": (vtype.pk, vtype.pk + 100000),
+        "ProviderLinkType": (link_type.pk, link_type.pk + 100000),
+        "ProviderLabelType": (label_type.pk, label_type.pk + 100000),
+        "ProviderLabelDisplayType": (disp_type.pk, disp_type.pk + 100000),
+    }
+    for model_name, (old_pk, synth_pk) in remap_synthetic.items():
+        package["lookups"][model_name] = {
+            str(synth_pk): package["lookups"][model_name][str(old_pk)]
+        }
+    for model in promotion.MODELS:
+        for field in promotion._lookup_fields(model):
+            old_pk, synth_pk = remap_synthetic[field.related_model.__name__]
+            for row in package["rows"][model.__name__]:
+                if row.get(field.attname) == old_pk:
+                    row[field.attname] = synth_pk
+    seal(package)
+
+    target = promotion.database_identity()
+    result = promotion.promote_posts(package, target=target, execute=True)
+    assert len(result["new_post_ids"]) == 2
+    promoted_post = Post.objects.select_related("author__x_details").get(pk="promoted-" + src_post.pk)
+    assert promoted_post.author_geolocation_id == geo.pk
+    assert promoted_post.author_verified_type_id == vtype.pk
+    assert promoted_post.author.based_in_location_id == geo.pk
+    assert promoted_post.author.profile_location_id == geo.pk
+    detail = promoted_post.author.x_details
+    assert detail.verified_type_id == vtype.pk
+    assert detail.affiliate_label_url_type_id == link_type.pk
+    assert detail.affiliate_label_user_label_type_id == label_type.pk
+    assert detail.affiliate_label_user_label_display_type_id == disp_type.pk
+    snap = promoted_post.author.profile_snapshots.first()
+    assert snap.geolocation_id == geo.pk
+    assert snap.verified_type_id == vtype.pk
+    assert snap.affiliate_label_type_id == label_type.pk
+    assert snap.affiliate_display_type_id == disp_type.pk
+
+    # Missing target lookup natural key must refuse before any write.
+    missing_pkg = destination_package(fresh, new_authors=True)
+    missing_pkg["lookups"]["Geolocation"][str(geo.pk)] = {"geonames_id": 999999999}
+    seal(missing_pkg)
+    with pytest.raises(ValueError, match="lookup reference missing"):
+        promotion.promote_posts(missing_pkg, target=target, execute=True)
+
+
+def test_relocated_database_export_requires_verified_receipt(
+    http_pages, tmp_path, monkeypatch  # noqa: F811
+):
+    from monitor.backfill_database import relocated_database
+    from tests.test_backfill_database_relocation import moved_job, receipt_for
+
+    monkeypatch.setattr(
+        "monitor.backfill_database.copy_verified", lambda sha: sha == "a" * 64
+    )
+    monkeypatch.setenv("X_MONITOR_DEPLOYMENT_ENVIRONMENT", "backfill")
+    job = moved_job()
+    receipt_path, receipt_sha = receipt_for(job, tmp_path)
+    with relocated_database(receipt_path, receipt_sha), http_pages(result_for):
+        execute_job(job.pk, collection_options={"concurrency": 1})
+
+    # Without relocation receipt, export fails closed.
+    with pytest.raises(ValueError):
+        promotion.export_posts(job.pk)
+
+    out_path = tmp_path / "relocated_export.json"
+    stdout = StringIO()
+    call_command(
+        "transfer_backfill",
+        "export",
+        job=str(job.pk),
+        output=out_path,
+        relocation_receipt=receipt_path,
+        relocation_sha256=receipt_sha,
+        stdout=stdout,
+    )
+    exported_pkg = json.loads(out_path.read_text())
+    assert len(exported_pkg["ids"]) == 1
+    assert exported_pkg["source"]["database"] == promotion.database_identity()
+    assert json.loads(stdout.getvalue())["sha256"] == exported_pkg["sha256"]
+
+
+def test_partial_source_job_export_requires_explicit_opt_in_and_preserves_provenance(
+    exported, tmp_path
+):
+    job = CollectionJob.objects.get(pk=exported["source"]["job_id"])
+    CollectionJob.objects.filter(pk=job.pk).update(state="paused", last_success=None)
+
+    # Strict default still refuses non-completed jobs.
+    with pytest.raises(ValueError, match="completed direct-staging collection required"):
+        promotion.export_posts(job.pk)
+
+    out_path = tmp_path / "partial_export.json"
+    stdout = StringIO()
+    call_command(
+        "transfer_backfill",
+        "export",
+        job=str(job.pk),
+        output=out_path,
+        allow_partial=True,
+        stdout=stdout,
+    )
+    partial_pkg = json.loads(out_path.read_text())
+    assert partial_pkg["ids"] == exported["ids"]
+    assert partial_pkg["source"]["source_job_state"] == "paused"
+
+    partial_pkg["source"]["database"]["name"] = "separate_staging_fixture"
+    promoted_pkg = destination_package(seal(partial_pkg), new_authors=True)
+    result = promotion.promote_posts(
+        promoted_pkg, target=promotion.database_identity(), execute=True
+    )
+    assert result["new_post_ids"] == promoted_pkg["ids"]
+    promoted_job = CollectionJob.objects.get(pk=result["job_id"])
+    assert promoted_job.scope["source"]["source_job_state"] == "paused"
+
+
+def test_existing_legacy_handle_post_accepted_only_when_immutable_content_matches(
+    exported,
+):
+    target = promotion.database_identity()
+    package = destination_package(exported, new_authors=True)
+    # Pre-seed the first promoted post under a legacy v1 handle:* placeholder account.
+    first_post_row = package["rows"]["Post"][0]
+    first_author_row = next(
+        a for a in package["rows"]["Account"] if a["account_key"] == first_post_row["author_id"]
+    )
+    legacy_account = Account.objects.create(
+        data_source_id="x",
+        external_identifier=f"handle:{first_author_row['handle'] or 'legacy_user'}",
+        normalized_identifier=f"handle:{first_author_row['handle'] or 'legacy_user'}",
+        author_id=f"handle:{first_author_row['handle'] or 'legacy_user'}",
+        handle=first_author_row["handle"] or "legacy_user",
+        normalized_handle=(first_author_row["handle"] or "legacy_user").casefold(),
+    )
+    existing_post = Post.objects.create(
+        tweet_id=first_post_row["tweet_id"],
+        text=first_post_row["text"],
+        created_at=Post._meta.get_field("created_at").to_python(first_post_row["created_at"]),
+        created_at_epoch=first_post_row["created_at_epoch"],
+        author=legacy_account,
+    )
+
+    # Identical (tweet_id, created_at, text) succeeds without touching the existing row.
+    result = promotion.promote_posts(package, target=target, execute=True)
+    assert result["existing_posts"] == 1
+    assert first_post_row["tweet_id"] not in result["new_post_ids"]
+    assert len(result["new_post_ids"]) == 1
+    existing_post.refresh_from_db()
+    assert existing_post.author_id == legacy_account.pk
+
+    # Divergent text on an existing post with a different author must still fail closed.
+    bad_pkg = destination_package(exported, new_authors=True)
+    bad_pkg["rows"]["Post"][0]["text"] = "different text for same tweet id"
+    seal(bad_pkg)
+    with pytest.raises(ValueError, match="existing Post author identity mismatch"):
+        promotion.promote_posts(bad_pkg, target=target, execute=True)

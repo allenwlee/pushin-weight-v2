@@ -22,23 +22,37 @@ from core.measurement_taxonomy import require
 from core.models import (
     Account,
     AccountProfileSnapshot,
+    AccountVerificationType,
     Brand,
     CollectionJob,
     CollectionObservation,
     CollectionScopeRun,
     DataSource,
+    Geolocation,
     Post,
     PostBrand,
     PostBrandMention,
     PostEnrichmentState,
+    ProviderLabelDisplayType,
+    ProviderLabelType,
+    ProviderLinkType,
     XAccountDetail,
 )
 from core.provider_batches import record_post_membership, save_post_membership
+from monitor.backfill_database import job_database_matches
 from monitor.backfill_staging import validate_staging
 from monitor.run_lock import backfill_yield_requested, harvest_writer_lock
 
 FORMAT = "x-staging-posts/v1"
 MODELS = (Account, XAccountDetail, Post, PostBrand, PostBrandMention, AccountProfileSnapshot)
+LOOKUP_MODELS = {
+    "Geolocation": Geolocation,
+    "AccountVerificationType": AccountVerificationType,
+    "ProviderLinkType": ProviderLinkType,
+    "ProviderLabelType": ProviderLabelType,
+    "ProviderLabelDisplayType": ProviderLabelDisplayType,
+}
+PARTIAL_SOURCE_STATES = frozenset({"paused", "ready"})
 MAX_BYTES = 8 * 1024 * 1024
 COPY_PHASE = "typed-x-promotion-v1"
 QUOTE_PHASE = "typed-x-promotion-quotes-v1"
@@ -253,20 +267,175 @@ def rows(query):
     return json.loads(encoded(list(query.values(*[f.attname for f in fields(query.model)]))))
 
 
-def _completed_source(job_id):
+def _lookup_fields(model):
+    return [
+        field
+        for field in fields(model)
+        if field.is_relation and field.related_model.__name__ in LOOKUP_MODELS
+    ]
+
+
+def _lookup_natural_key(model_name, obj):
+    if model_name == "Geolocation":
+        return {"geonames_id": obj.geonames_id}
+    return {"data_source_id": obj.data_source_id, "code": obj.code}
+
+
+def _collect_lookups(row_map):
+    referenced = {name: set() for name in LOOKUP_MODELS}
+    for model in MODELS:
+        lookup_fields = _lookup_fields(model)
+        if not lookup_fields:
+            continue
+        for row in row_map[model.__name__]:
+            for field in lookup_fields:
+                value = row.get(field.attname)
+                if value is not None:
+                    referenced[field.related_model.__name__].add(value)
+    lookups = {}
+    for model_name, pks in referenced.items():
+        if not pks:
+            continue
+        model = LOOKUP_MODELS[model_name]
+        found = {obj.pk: obj for obj in model.objects.filter(pk__in=pks)}
+        require(len(found) == len(pks), f"export lookup reference missing: {model_name}")
+        lookups[model_name] = {
+            str(pk): _lookup_natural_key(model_name, found[pk])
+            for pk in sorted(found)
+        }
+    return lookups
+
+
+def _resolve_lookups(package):
+    referenced = {name: set() for name in LOOKUP_MODELS}
+    for model in MODELS:
+        lookup_fields = _lookup_fields(model)
+        if not lookup_fields:
+            continue
+        for row in package["rows"][model.__name__]:
+            for field in lookup_fields:
+                value = row.get(field.attname)
+                if value is not None:
+                    require(
+                        type(value) is int and value > 0,
+                        f"invalid lookup key on {model.__name__}.{field.attname}",
+                    )
+                    referenced[field.related_model.__name__].add(value)
+    raw_lookups = package.get("lookups")
+    if raw_lookups is None:
+        require(
+            not any(referenced.values()),
+            "export lookup mapping missing",
+        )
+        return {}
+    require(
+        isinstance(raw_lookups, dict) and set(raw_lookups) <= set(LOOKUP_MODELS),
+        "invalid export lookups",
+    )
+    resolved = {}
+    for model_name, entries in raw_lookups.items():
+        require(isinstance(entries, dict), f"invalid export lookup map: {model_name}")
+        model = LOOKUP_MODELS[model_name]
+        expected_keys = {"geonames_id"} if model_name == "Geolocation" else {"data_source_id", "code"}
+        for raw_pk, natural in entries.items():
+            require(
+                isinstance(raw_pk, str) and raw_pk.isdigit()
+                and isinstance(natural, dict) and set(natural) == expected_keys,
+                f"invalid export lookup entry: {model_name}",
+            )
+            if model_name == "Geolocation":
+                require(type(natural["geonames_id"]) is int, "invalid geolocation key")
+            else:
+                require(
+                    isinstance(natural["data_source_id"], str) and bool(natural["data_source_id"])
+                    and isinstance(natural["code"], str),
+                    f"invalid lookup natural key: {model_name}",
+                )
+        pks = referenced[model_name]
+        if not pks:
+            continue
+        for pk in sorted(pks):
+            require(str(pk) in entries, f"export lookup mapping missing: {model_name}:{pk}")
+        if model_name == "Geolocation":
+            wanted_ids = {entries[str(pk)]["geonames_id"] for pk in pks}
+            by_key = {
+                gn: target_pk
+                for target_pk, gn in model.objects.filter(
+                    geonames_id__in=wanted_ids
+                ).values_list("pk", "geonames_id")
+            }
+            mapping = {}
+            for pk in sorted(pks):
+                natural = entries[str(pk)]
+                target = by_key.get(natural["geonames_id"])
+                require(target is not None, f"lookup reference missing: {model_name}:{natural}")
+                mapping[pk] = target
+        else:
+            wanted_sources = {entries[str(pk)]["data_source_id"] for pk in pks}
+            wanted_codes = {entries[str(pk)]["code"] for pk in pks}
+            by_key = {
+                (source_id, code): target_pk
+                for target_pk, source_id, code in model.objects.filter(
+                    data_source_id__in=wanted_sources, code__in=wanted_codes
+                ).values_list("pk", "data_source_id", "code")
+            }
+            mapping = {}
+            for pk in sorted(pks):
+                natural = entries[str(pk)]
+                target = by_key.get((natural["data_source_id"], natural["code"]))
+                require(target is not None, f"lookup reference missing: {model_name}:{natural}")
+                mapping[pk] = target
+        resolved[model_name] = mapping
+    for model_name, pks in referenced.items():
+        if pks:
+            require(model_name in resolved, f"export lookup mapping missing: {model_name}")
+    return resolved
+
+
+def _remap_lookup_fks(model, values, lookup_map):
+    remapped = dict(values)
+    for field in _lookup_fields(model):
+        raw_pk = remapped.get(field.attname)
+        if raw_pk is not None:
+            remapped[field.attname] = lookup_map[field.related_model.__name__][raw_pk]
+    return remapped
+
+
+def _completed_source(job_id, *, allow_partial=False):
     with connection.cursor() as cursor:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cursor.execute("SET LOCAL statement_timeout='20s'")
     job = CollectionJob.objects.select_related("last_success").get(pk=job_id)
     validate_staging(job.scope)
-    require(job.scope.get("response_storage") == "staging" and job.state == "completed"
-            and job.last_success_id and run_report_document(job.last_success).get("collection_drained"),
-            "completed direct-staging collection required")
+    require(job.scope.get("response_storage") == "staging", "completed direct-staging collection required")
+    source_job_state = None
+    if (
+        job.state == "completed"
+        and job.last_success_id
+        and run_report_document(job.last_success).get("collection_drained")
+    ):
+        run_id = job.last_success_id
+    elif allow_partial and job.state in PARTIAL_SOURCE_STATES:
+        latest_run = job.runs.order_by("-started_at", "-pk").first()
+        require(latest_run is not None, "partial staging collection requires at least one run")
+        run_id = latest_run.pk
+        source_job_state = job.state
+    else:
+        raise ValueError("completed direct-staging collection required")
     identity = database_identity()
-    require(job.scope["database"] == {k: identity[k] for k in ("name", "user")}, "staging identity mismatch")
-    return job, {"database": identity, "job_id": str(job.pk), "run_id": str(job.last_success_id),
-        "definition_sha256": job.definition_sha256, "since_epoch": job.scope["since_epoch"],
-        "until_epoch": job.scope["until_epoch"], "historical_keyword_recall": "incomplete"}
+    require(job_database_matches(job, identity), "staging identity mismatch")
+    source = {
+        "database": identity,
+        "job_id": str(job.pk),
+        "run_id": str(run_id),
+        "definition_sha256": job.definition_sha256,
+        "since_epoch": job.scope["since_epoch"],
+        "until_epoch": job.scope["until_epoch"],
+        "historical_keyword_recall": "incomplete",
+    }
+    if source_job_state is not None:
+        source["source_job_state"] = source_job_state
+    return job, source
 
 
 def membership(query):
@@ -279,18 +448,18 @@ def membership(query):
 
 
 @transaction.atomic
-def inspect_source(job_id, *, after=""):
-    job, source = _completed_source(job_id)
+def inspect_source(job_id, *, after="", allow_partial=False):
+    job, source = _completed_source(job_id, allow_partial=allow_partial)
     query = CollectionObservation.objects.filter(run__job=job, source_subject_kind="post")
     return {"source": source, "schema": schema_signature(), "members": membership(query),
             "prefix": membership(query.filter(post_id__lte=after))}
 
 
 @transaction.atomic
-def export_posts(job_id, *, after="", limit=100):
+def export_posts(job_id, *, after="", limit=100, allow_partial=False):
     """Keyset-paginated, stable read of one completed staging collection job."""
     require(type(limit) is int and 1 <= limit <= 100, "export limit must be 1–100")
-    job, source = _completed_source(job_id)
+    job, source = _completed_source(job_id, allow_partial=allow_partial)
     ids = list(CollectionObservation.objects.filter(run__job=job, source_subject_kind="post",
         post_id__gt=after).order_by("post_id").values_list("post_id", flat=True).distinct()[:limit])
     if not ids:
@@ -302,22 +471,30 @@ def export_posts(job_id, *, after="", limit=100):
     # requires a source profile; discovery/review work remains on its own ledger.
     profiles = AccountProfileSnapshot.objects.filter(account_id__in=accounts).order_by(
         "account_id", "-last_observed_at", "-pk").distinct("account_id")
-    package = {"format": FORMAT, "schema": schema_signature(), "source": source,
-        "after": after, "next_after": ids[-1], "ids": ids, "rows": {
+    row_map = {
         "Account": rows(Account.objects.filter(pk__in=accounts).order_by("pk")),
         "XAccountDetail": rows(XAccountDetail.objects.filter(account_id__in=accounts).order_by("pk")),
-        "Post": rows(posts), "PostBrand": rows(PostBrand.objects.filter(post_id__in=ids).order_by("pk")),
+        "Post": rows(posts),
+        "PostBrand": rows(PostBrand.objects.filter(post_id__in=ids).order_by("pk")),
         "PostBrandMention": rows(PostBrandMention.objects.filter(post_id__in=ids).order_by("pk")),
         "AccountProfileSnapshot": rows(profiles),
-    }}
+    }
+    lookups = _collect_lookups(row_map)
+    package = {"format": FORMAT, "schema": schema_signature(), "source": source,
+        "after": after, "next_after": ids[-1], "ids": ids, "rows": row_map}
+    if lookups:
+        package["lookups"] = lookups
     require(len(encoded(package)) <= MAX_BYTES, "export exceeds byte limit; reduce --limit")
     package["sha256"] = signature(package)
     return package
 
 
 def validate_package(package):
-    require(isinstance(package, dict) and set(package) == {
-        "format", "schema", "source", "after", "next_after", "ids", "rows", "sha256"}, "invalid export fields")
+    base_keys = {"format", "schema", "source", "after", "next_after", "ids", "rows", "sha256"}
+    require(
+        isinstance(package, dict) and base_keys <= set(package) <= (base_keys | {"lookups"}),
+        "invalid export fields",
+    )
     require(package["format"] == FORMAT and package["schema"] == schema_signature(), "export schema mismatch")
     require(signature({k: v for k, v in package.items() if k != "sha256"}) == package["sha256"], "export hash mismatch")
     require(len(encoded(package)) <= MAX_BYTES + 100, "export too large")
@@ -326,9 +503,15 @@ def validate_package(package):
             and ids == sorted(set(ids)) and package["next_after"] == ids[-1]
             and isinstance(package["after"], str) and all(i > package["after"] for i in ids), "invalid export cohort")
     source = package["source"]
-    require(set(source) == {"database", "job_id", "run_id", "definition_sha256", "since_epoch", "until_epoch",
-                           "historical_keyword_recall"} and source["historical_keyword_recall"] == "incomplete",
-            "invalid source provenance")
+    base_source_keys = {"database", "job_id", "run_id", "definition_sha256", "since_epoch", "until_epoch",
+                        "historical_keyword_recall"}
+    require(
+        isinstance(source, dict)
+        and base_source_keys <= set(source) <= (base_source_keys | {"source_job_state"})
+        and source["historical_keyword_recall"] == "incomplete"
+        and ("source_job_state" not in source or source["source_job_state"] in PARTIAL_SOURCE_STATES),
+        "invalid source provenance",
+    )
     require(set(source["database"]) == {"host", "name", "user"}, "invalid source database")
     require(all(isinstance(v, str) and v for v in source["database"].values()), "invalid source database values")
     for key in ("job_id", "run_id"):
@@ -357,21 +540,46 @@ def validate_package(package):
     for name in ("PostBrand", "PostBrandMention"):
         require(all(r["post_id"] in ids for r in package["rows"][name]), "export relation outside cohort")
     author_ids = {a["account_key"]: a["normalized_identifier"] for a in accounts}
+    posts_by_id = {p["tweet_id"]: p for p in posts}
+    created_field = Post._meta.get_field("created_at")
     for existing in Post.objects.filter(pk__in=ids).select_related("author"):
-        incoming = next(p for p in posts if p["tweet_id"] == existing.pk)
-        require(existing.author_id and existing.author.data_source_id == "x"
-                and existing.author.normalized_identifier == author_ids[incoming["author_id"]],
-                "existing Post author identity mismatch")
+        incoming = posts_by_id[existing.pk]
+        same_author = (
+            existing.author_id
+            and existing.author.data_source_id == "x"
+            and existing.author.normalized_identifier == author_ids[incoming["author_id"]]
+        )
+        # Existing live rows are never overwritten by _copy(). Legacy v1 posts in
+        # production may still hold handle:* placeholder accounts or a post-rename
+        # handle reconciliation; identical (tweet_id, created_at, text) proves the
+        # same immutable X post without relaxing corruption checks.
+        same_immutable_post = (
+            existing.author_id
+            and existing.author.data_source_id == "x"
+            and existing.text == incoming["text"]
+            and existing.created_at == created_field.to_python(incoming["created_at"])
+        )
+        require(same_author or same_immutable_post, "existing Post author identity mismatch")
+    brand_ids = {r["brand_id"] for r in package["rows"]["PostBrand"]}
+    existing_brands = dict(Brand.objects.filter(pk__in=brand_ids).values_list("pk", "is_sentinel"))
+    require(len(existing_brands) == len(brand_ids), "export brand missing")
+    sentinel_brands = {pk for pk, is_sentinel in existing_brands.items() if is_sentinel}
+    brands_by_post = {}
+    for row in package["rows"]["PostBrand"]:
+        brands_by_post.setdefault(row["post_id"], set()).add(row["brand_id"])
+    mentions_by_post = {}
+    for row in package["rows"]["PostBrandMention"]:
+        mentions_by_post.setdefault(row["post_id"], set()).add(row["brand_id"])
     for post in posts:
-        created = Post._meta.get_field("created_at").to_python(post["created_at"])
+        created = created_field.to_python(post["created_at"])
         require(post["text"] and created and timezone.is_aware(created)
                 and source["since_epoch"] <= created.timestamp() < source["until_epoch"], "invalid source Post")
         require(post["created_at_epoch"] in {None, int(created.timestamp())}, "source Post timestamp mismatch")
-        brands = {r["brand_id"] for r in package["rows"]["PostBrand"] if r["post_id"] == post["tweet_id"]}
-        mentions = {r["brand_id"] for r in package["rows"]["PostBrandMention"] if r["post_id"] == post["tweet_id"]}
-        require(bool(brands) and Brand.objects.filter(pk__in=brands).count() == len(brands), "export brand missing")
-        require(brands - set(Brand.objects.filter(pk__in=brands, is_sentinel=True).values_list("pk", flat=True)) <= mentions,
-                "export brand mention missing")
+        brands = brands_by_post.get(post["tweet_id"], set())
+        mentions = mentions_by_post.get(post["tweet_id"], set())
+        require(bool(brands), "export brand missing")
+        require(brands - sentinel_brands <= mentions, "export brand mention missing")
+    return _resolve_lookups(package)
 
 
 def insert_rows(model, records):
@@ -388,7 +596,8 @@ def insert_rows(model, records):
     return objects
 
 
-def _copy(package, run, scope):
+def _copy(package, run, scope, *, lookup_map=None):
+    lookup_map = _resolve_lookups(package) if lookup_map is None else lookup_map
     source = package["rows"]
     existing = set(Post.objects.filter(pk__in=package["ids"]).values_list("pk", flat=True))
     new = set(package["ids"]) - existing
@@ -400,19 +609,30 @@ def _copy(package, run, scope):
             continue
         current = Account.objects.filter(data_source_id="x", normalized_identifier=row["normalized_identifier"]).first()
         if current is None:
-            values = dict(row)
+            values = _remap_lookup_fks(Account, row, lookup_map)
             values["account_key"] = str(uuid.uuid4())
-            # Textual source/country/region keys are portable. Refuse any future
-            # unmodeled integer relationship rather than treating its ID as global.
+            # Textual source/country/region keys and natural-keyed lookup tables
+            # are portable. Refuse any future unmodeled integer relationship
+            # rather than treating its ID as global.
             for field in fields(Account):
                 if field.is_relation and values[field.attname] is not None:
-                    require(field.related_model.__name__ in {"DataSource", "Country", "Region"}, "account relation needs mapping")
+                    related = field.related_model.__name__
+                    require(
+                        related in {"DataSource", "Country", "Region"} or related in LOOKUP_MODELS,
+                        "account relation needs mapping",
+                    )
                     require(field.related_model.objects.filter(pk=values[field.attname]).exists(), "account reference missing")
             current = insert_rows(Account, [values])[0]
             created_accounts.add(row["account_key"])
         account_map[row["account_key"]] = str(current.pk)
-    insert_rows(XAccountDetail, [{**r, "account_id": account_map[r["account_id"]]} for r in source["XAccountDetail"]
-                                if r["account_id"] in created_accounts])
+    insert_rows(
+        XAccountDetail,
+        [
+            _remap_lookup_fks(XAccountDetail, {**r, "account_id": account_map[r["account_id"]]}, lookup_map)
+            for r in source["XAccountDetail"]
+            if r["account_id"] in created_accounts
+        ],
+    )
     available = new | set(Post.objects.filter(pk__in=[p["quoted_status_id_id"] for p in source["Post"]
         if p["quoted_status_id_id"]]).values_list("pk", flat=True))
     pending_quotes = {}
@@ -420,7 +640,7 @@ def _copy(package, run, scope):
     for row in source["Post"]:
         if row["tweet_id"] not in new:
             continue
-        values = {**row, "author_id": account_map[row["author_id"]]}
+        values = _remap_lookup_fks(Post, {**row, "author_id": account_map[row["author_id"]]}, lookup_map)
         if values["quoted_status_id_id"] and values["quoted_status_id_id"] not in available:
             pending_quotes[row["tweet_id"]] = {"parent": values["quoted_status_id_id"],
                                                "text_sha256": signature(row["text"])}
@@ -433,7 +653,7 @@ def _copy(package, run, scope):
         require(not backfill_yield_requested(), "promotion yielding to live writer")
         if row["account_id"] not in needed_authors:
             continue
-        values = {**row, "account_id": account_map[row["account_id"]]}
+        values = _remap_lookup_fks(AccountProfileSnapshot, {**row, "account_id": account_map[row["account_id"]]}, lookup_map)
         values.pop("id")
         if not Post.objects.filter(pk=values["first_source_post_id"]).exists():
             values["first_source_post_id"] = None
@@ -464,7 +684,7 @@ def _copy(package, run, scope):
 def promote_posts(package, *, target, execute=False):
     """Default read-only inspection; apply one atomic cohort under live priority."""
     require(database_identity() == target, "promotion target database mismatch")
-    validate_package(package)
+    lookup_map = validate_package(package)
     require(tuple(package["source"]["database"][k] for k in ("host", "name"))
             != tuple(target[k] for k in ("host", "name")), "source and target database must differ")
     ids = package["ids"]
@@ -497,7 +717,7 @@ def promote_posts(package, *, target, execute=False):
             set_job_state(job.pk, "ready")
             claim = claim_job(job.pk, manual_authorized=True, typed=True)
             def write(run, scope):
-                summary.update(_copy(package, run, scope))
+                summary.update(_copy(package, run, scope, lookup_map=lookup_map))
                 scope.phase = COPY_PHASE
                 scope.save(update_fields=["phase"])
             checkpoint_scope(claim, scope_key="staging-posts", scope_kind="staged_post_copy", ownership=definition["scope"],
