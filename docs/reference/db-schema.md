@@ -168,7 +168,7 @@ for staff. Job listings retain their own source text and language fields.
 
 Each of the 219 local physical core application tables appears once in this inventory and once in
 the detailed sections. All 219 have managed models; unmanaged source projections add no tables. The native derived views are
-listed separately: [home_brand_time_counts](#view-home_brand_time_counts) and [Each source/saved facts](#view-each-brand-post-facts). The three [benchmark serving views](#benchmark-serving-views) are also outside the physical-table count.
+listed separately: [home_brand_time_counts](#view-home_brand_time_counts), [Each source/saved facts](#view-each-brand-post-facts), and [product_lookup_identifiers](#view-product-lookup-identifiers). The three [benchmark serving views](#benchmark-serving-views) are also outside the physical-table count.
 
 | Table | Subject | What one row represents |
 | --- | --- | --- |
@@ -4512,6 +4512,8 @@ Model: [Product](../../core/models.py#L3350).
 - `pw_rg5_ref_d1c305819077_fk`: `FOREIGN KEY (pipeline_tag_id) REFERENCES model_tasks(id) DEFERRABLE INITIALLY DEFERRED`.
 - `pw_rg5_source_products`: `CREATE TRIGGER pw_rg5_source_products BEFORE INSERT OR UPDATE ON public.products FOR EACH ROW EXECUTE FUNCTION pw_rg5_source_products()`.
 
+[Back to table inventory](#table-inventory)
+
 <a id="table-product_aliases"></a>
 
 ### `product_aliases` — ProductAlias
@@ -4525,14 +4527,14 @@ Model: [ProductAlias](../../core/models.py#L3663).
 | SQL column | PostgreSQL type | NULL allowed | Meaning, relationships, and defaults |
 | --- | --- | --- | --- |
 | `id` | `bigint` | No | PK; database-generated identity. |
-| `product_id` | `bigint` | No | FK → [`products`](#table-products) (`id`); Django deletion: `CASCADE`. Model field: `product`. |
+| `product_id` | `bigint` | No | FK → [`products`](#table-products) (`id`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Model field: `product`. |
 | `alias` | `text` | No | Preserved display or provider-slug alias spelling; must contain non-whitespace. |
 | `normalized_alias` | `character varying(256)` | No | Collation: `C`. Normalized lookup key (punctuation-folded for names, casefolded native slug for `provider_slug`); non-blank without leading/trailing whitespace. |
 | `alias_kind` | `character varying(32)` | No | Allowed values: `provider_slug`, `release_claim`, `runtime_observed`, `manual_alias`. |
 | `trust_status` | `character varying(16)` | No | Allowed values: `observed`, `corroborated`, `confirmed`, `rejected`. `provider_slug`, `release_claim`, and `manual_alias` allow only `confirmed` or `rejected`; `rejected` is terminal. |
-| `scoped_brand_id` | `character varying(64)` | Yes | Collation: `case_insensitive`. Optional FK → [`brands`](#table-brands) (`nickname`); Django deletion: `PROTECT`. Restricts brand-scoped short aliases to the owning brand or same-company sibling brands. Model field: `scoped_brand`. |
-| `source_id` | `character varying(32)` | Yes | Optional FK → [`data_sources`](#table-data_sources) (`id`); Django deletion: `PROTECT`. Required when `alias_kind='provider_slug'`. Model field: `source`. |
-| `source_subject_mapping_id` | `uuid` | Yes | Optional FK → [`source_subject_mappings`](#table-source_subject_mappings) (`id`); Django deletion: `CASCADE`. Required when `alias_kind='provider_slug'` and must be `NULL` for all other kinds. Model field: `source_subject_mapping`. |
+| `scoped_brand_id` | `character varying(64)` | Yes | Collation: `case_insensitive`. Optional FK → [`brands`](#table-brands) (`nickname`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Restricts brand-scoped short aliases to the owning brand or same-company sibling brands. Model field: `scoped_brand`. |
+| `source_id` | `character varying(32)` | Yes | Optional FK → [`data_sources`](#table-data_sources) (`id`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Required when `alias_kind='provider_slug'`. Model field: `source`. |
+| `source_subject_mapping_id` | `uuid` | Yes | Optional FK → [`source_subject_mappings`](#table-source_subject_mappings) (`id`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Required when `alias_kind='provider_slug'` and must be `NULL` for all other kinds. Model field: `source_subject_mapping`. |
 | `policy_version` | `character varying(64)` | No | Non-blank identifier of the writer or review policy that recorded the alias. |
 | `reviewed_by` | `text` | No | Reviewer actor for manual or reviewed aliases; Django default `''`. |
 | `reviewed_at` | `timestamp with time zone` | Yes | Timestamp of manual curation or review decision. |
@@ -4573,10 +4575,10 @@ Model: [ProductAliasEvidence](../../core/models.py#L3815).
 | SQL column | PostgreSQL type | NULL allowed | Meaning, relationships, and defaults |
 | --- | --- | --- | --- |
 | `id` | `bigint` | No | PK; database-generated identity. |
-| `product_alias_id` | `bigint` | No | FK → [`product_aliases`](#table-product_aliases) (`id`); Django deletion: `CASCADE`. Model field: `product_alias`. |
-| `source_post_id` | `text` | Yes | Optional FK → [`posts`](#table-posts) (`tweet_id`); Django deletion: `CASCADE`. Model field: `source_post`. |
-| `source_claim_id` | `uuid` | Yes | Optional FK → [`event_dossier_claims`](#table-event_dossier_claims) (`id`); Django deletion: `CASCADE`. Model field: `source_claim`. |
-| `author_account_key` | `uuid` | Yes | Optional FK → [`accounts`](#table-accounts) (`account_key`); Django deletion: `SET_NULL`. Null for retweets or posts without an author account. Model field: `author_account`. |
+| `product_alias_id` | `bigint` | No | FK → [`product_aliases`](#table-product_aliases) (`id`); Django deletion: `CASCADE`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Model field: `product_alias`. |
+| `source_post_id` | `text` | Yes | Optional FK → [`posts`](#table-posts) (`tweet_id`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Model field: `source_post`. |
+| `source_claim_id` | `uuid` | Yes | Optional FK → [`event_dossier_claims`](#table-event_dossier_claims) (`id`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Model field: `source_claim`. |
+| `author_account_key` | `uuid` | Yes | Optional FK → [`accounts`](#table-accounts) (`account_key`); Django deletion: `PROTECT`; PostgreSQL FK uses NO ACTION, normally deferred to transaction end. Null for retweets or posts without an author account. Model field: `author_account`. |
 | `root_post_id` | `text` | No | Root thread/quoted/post tweet ID for independent-root corroboration; `''` for unharvested quotes or non-post witnesses. Django default `''`. |
 | `observed_at` | `timestamp with time zone` | No | Observation timestamp; Django default `now` (not an assumed SQL default). |
 
@@ -4596,9 +4598,25 @@ Model: [ProductAliasEvidence](../../core/models.py#L3815).
 
 ### `product_lookup_identifiers` (native view)
 
-Read-only SQL `UNION ALL` view defined by migration `0252_product_aliases_schema` that projects all active and inactive product lookup identifiers into one uniform 15-column surface (`product_id`, `product_key`, `brand_id`, `scoped_brand_id`, `is_active`, `match_kind`, `raw_value`, `normalized_value`, `entry_source`, `alias_kind`, `trust_status`, `source_id`, `identifier_scope_code`, `source_subject_mapping_id`, `product_alias_id`). Combines `products.display_name` (`product_display_name`), `products.repo_id` (`product_repo_id`), dedicated catalog `source_subject_mappings` (`source_subject_mapping`), and non-rejected `product_aliases` rows (`product_alias`). Exposed read-only to the web serving login via `SERVING_VIEWS` in `core/geolocation_access.py`.
+Read-only SQL `UNION ALL` view defined by migration [0252_product_aliases_schema](../../core/migrations/0252_product_aliases_schema.py) that projects all active and inactive product lookup identifiers into one uniform 15-column surface. Combines `products.display_name` (`product_display_name`), `products.repo_id` (`product_repo_id`), dedicated catalog `source_subject_mappings` (`source_subject_mapping`), and non-rejected `product_aliases` rows (`product_alias`, with `provider_slug` rows restricted to dedicated catalog `source_subject_mappings` having role `dedicated_model` or `dedicated_product`). Exposed read-only to the web serving login via `SERVING_VIEWS` in `core/geolocation_access.py`.
 
-[Back to table inventory](#table-inventory)
+| SQL column | PostgreSQL type | Collation | Meaning |
+| --- | --- | --- | --- |
+| `product_id` | `bigint` | — | Target [`products`](#table-products) primary key. |
+| `product_key` | `uuid` | — | Target product stable UUID. |
+| `brand_id` | `text` | `C` | Product owning brand slug, or `NULL`. |
+| `scoped_brand_id` | `text` | `C` | Brand-scope restriction for brand-scoped aliases, or `NULL`. |
+| `is_active` | `boolean` | — | `TRUE` when `private IS NOT TRUE AND disabled IS NOT TRUE`. |
+| `match_kind` | `text` | `C` | `name` (punctuation-folded display/alias name) or `native_slug` (exact casefolded slug). |
+| `raw_value` | `text` | `C` | Unnormalized display name, slug, or alias text. |
+| `normalized_value` | `text` | `C` | Normalized lookup key matching `match_kind`. |
+| `entry_source` | `text` | `C` | `product_display_name`, `product_repo_id`, `source_subject_mapping`, or `product_alias`. |
+| `alias_kind` | `text` | `C` | `product_aliases.alias_kind` for `product_alias` rows, or `NULL`. |
+| `trust_status` | `text` | `C` | `confirmed` for canonical rows, or `product_aliases.trust_status`. |
+| `source_id` | `text` | `C` | Data source ID for mapping/provider-slug rows, or `NULL`. |
+| `identifier_scope_code` | `text` | `C` | Namespace scope code for mapping/provider-slug rows, or `NULL`. |
+| `source_subject_mapping_id` | `uuid` | — | Linked [`source_subject_mappings`](#table-source_subject_mappings) UUID, or `NULL`. |
+| `product_alias_id` | `bigint` | — | Linked [`product_aliases`](#table-product_aliases) ID, or `NULL`. |
 
 [Back to table inventory](#table-inventory)
 
@@ -6417,7 +6435,7 @@ All four study tables reject UPDATE and DELETE through `ed_frozen`. `ed_study_ch
 
 One extracted assertion from an attached source, with its scope, excerpt, method version and date precision.
 
-Model: [EventDossierClaim](../../core/models.py#L10025).
+Model: [EventDossierClaim](../../core/models.py#L11055).
 
 **Primary key:** `id`.
 
@@ -6467,7 +6485,7 @@ Model: [EventDossierClaim](../../core/models.py#L10025).
 
 - `ed_frozen`: `CREATE TRIGGER ed_frozen BEFORE DELETE OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION ed_frozen_v1()`.
 - `pw_pulse_category_evidence_guard`: `CREATE TRIGGER pw_pulse_category_evidence_guard BEFORE INSERT OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_pulse_category_evidence_guard()`.
-- `pw_retire_pulse_release_alias_v1`: `CREATE TRIGGER pw_retire_pulse_release_alias_v1 BEFORE INSERT OR UPDATE ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_retire_pulse_release_alias_v1()` (`SECURITY INVOKER`; rejects `extraction_version = 'pulse-release-alias-v1'` with `ERRCODE 23514`).
+- `pw_retire_pulse_release_alias_v1`: `CREATE TRIGGER pw_retire_pulse_release_alias_v1 BEFORE INSERT OR UPDATE OF extraction_version, scope_key ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_retire_pulse_release_alias_v1()` (`SECURITY INVOKER`; rejects case/whitespace-folded `extraction_version = 'pulse-release-alias-v1'` or `scope_key LIKE 'pulse-release-alias-v1:%'` with `ERRCODE 23514`).
 - `pw_rg7_release_claim_owner`: `CREATE TRIGGER pw_rg7_release_claim_owner BEFORE INSERT ON public.event_dossier_claims FOR EACH ROW EXECUTE FUNCTION pw_rg7_release_claim_owner()`.
 
 **Physical constraints:**
@@ -10391,7 +10409,7 @@ One reviewed external source identifier mapped to a measurement subject. Catalog
 relations can represent a family repository shared by multiple models; they do
 not automatically admit numeric measurements under a metric contract.
 
-Model: [SourceSubjectMapping](../../core/models.py#L8660).
+Model: [SourceSubjectMapping](../../core/models.py#L9245).
 
 **Primary key:** `id`.
 

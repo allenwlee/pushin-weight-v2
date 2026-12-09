@@ -271,7 +271,7 @@ def test_confirmed_alias_grades_confirmed_and_excludes_non_independent_posts():
     assert graded_names("EsotericX 9")[0].grade == "corroborated"
 
 
-def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_preempt(monkeypatch):
+def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_preempt():
     from core.models import ProductAlias
     from core.product_aliases import record_manual_alias
 
@@ -355,7 +355,7 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
     assert graded_names("Nova 2", finding={"brand_id": brand_a.pk})[0].grade == "corroborated"
 
 
-def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier(monkeypatch):
+def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier():
     from django.db import connection
 
     from core.models import Account, ProductAlias

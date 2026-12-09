@@ -25,15 +25,16 @@ backfill_product_aliases_db = import_module(
 
 CLAMP_BACKFILL_POLICY_VERSION = "backfill-0254-v1"
 
-_INSTALL_TRIGGER_SQL = """
+_INSTALL_TRIGGER_SQL = r"""
 CREATE OR REPLACE FUNCTION pw_retire_pulse_release_alias_v1()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY INVOKER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog
 AS $$
 BEGIN
-    IF NEW.extraction_version = 'pulse-release-alias-v1' THEN
+    IF lower(btrim(COALESCE(NEW.extraction_version, ''), E' \t\r\n\f\v\u00a0\u3000')) = 'pulse-release-alias-v1'
+       OR lower(btrim(COALESCE(NEW.scope_key, ''), E' \t\r\n\f\v\u00a0\u3000')) LIKE 'pulse-release-alias-v1:%' THEN
         RAISE EXCEPTION
             'extraction_version pulse-release-alias-v1 is retired; write product_aliases instead'
             USING ERRCODE = '23514';
@@ -43,7 +44,7 @@ END;
 $$;
 DROP TRIGGER IF EXISTS pw_retire_pulse_release_alias_v1 ON event_dossier_claims;
 CREATE TRIGGER pw_retire_pulse_release_alias_v1
-    BEFORE INSERT OR UPDATE ON event_dossier_claims
+    BEFORE INSERT OR UPDATE OF extraction_version, scope_key ON event_dossier_claims
     FOR EACH ROW
     EXECUTE FUNCTION pw_retire_pulse_release_alias_v1();
 """
@@ -64,17 +65,38 @@ def _delta_backfill_and_strip_legacy_aliases(apps, schema_editor):
         cursor.execute("SET LOCAL lock_timeout = '5s'")
         cursor.execute(
             """
-            SELECT count(*)
+            SELECT
+                count(*) FILTER (WHERE ssm.purpose = 'metric'),
+                count(*) FILTER (
+                    WHERE ssm.purpose <> 'metric'
+                      AND ms.subject_kind <> 'product'
+                      AND ssm.identifier_metadata->'aliases' NOT IN ('[]'::jsonb, 'null'::jsonb)
+                ),
+                count(*) FILTER (
+                    WHERE ssm.purpose <> 'metric'
+                      AND ms.subject_kind = 'product'
+                      AND jsonb_typeof(ssm.identifier_metadata->'aliases') NOT IN ('array', 'null')
+                )
             FROM source_subject_mappings ssm
-            WHERE ssm.purpose = 'metric'
-              AND ssm.identifier_metadata ? 'aliases'
+            JOIN measurement_subjects ms ON ms.id = ssm.subject_id
+            WHERE ssm.identifier_metadata ? 'aliases'
             """
         )
-        metric_alias_rows = cursor.fetchone()[0]
+        metric_alias_rows, non_product_alias_rows, malformed_product_alias_rows = cursor.fetchone()
         if metric_alias_rows:
             raise RuntimeError(
                 f"Refusing to clamp source_subject_mappings: found {metric_alias_rows} "
                 "purpose='metric' row(s) with identifier_metadata['aliases']"
+            )
+        if non_product_alias_rows:
+            raise RuntimeError(
+                f"Refusing to clamp source_subject_mappings: found {non_product_alias_rows} "
+                "non-product row(s) with non-empty identifier_metadata['aliases']"
+            )
+        if malformed_product_alias_rows:
+            raise RuntimeError(
+                f"Refusing to clamp source_subject_mappings: found {malformed_product_alias_rows} "
+                "product row(s) with non-array identifier_metadata['aliases']"
             )
         cursor.execute(
             """

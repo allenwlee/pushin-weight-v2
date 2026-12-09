@@ -31,11 +31,6 @@ from core.models import (
     SourceSubjectMapping,
 )
 
-# Corroborated runtime_observed aliases (verified against >=2 independent authors and
-# root posts on live text) are active in default lookups starting in Deploy 2; callers
-# may still opt out explicitly via ``include_runtime_corroborated=False``.
-DEPLOY1_INCLUDE_RUNTIME_CORROBORATED = True
-
 MAX_NORMALIZED_LENGTH = 256
 MAX_RUNTIME_OBSERVED_LENGTH = 64
 
@@ -462,7 +457,7 @@ def lookup_product_identifiers(
     strict_owner_brand_id: str | None = None,
     strict_finding: Mapping[str, Any] | None = None,
     include_inactive: bool = False,
-    include_runtime_corroborated: bool | None = None,
+    include_runtime_corroborated: bool = True,
     entry_sources: Sequence[str] | None = None,
 ) -> list[ProductLookupHit]:
     """Read-only unified lookup over canonical products, mappings, and ``product_aliases``."""
@@ -470,11 +465,7 @@ def lookup_product_identifiers(
         return []
     if match_mode not in {"auto", "name", "native_slug"}:
         raise ValueError(f"Unsupported match_mode: {match_mode!r}")
-    effective_rt = (
-        DEPLOY1_INCLUDE_RUNTIME_CORROBORATED
-        if include_runtime_corroborated is None
-        else include_runtime_corroborated
-    )
+    effective_rt = include_runtime_corroborated
     allowed_trusts = _allowed_trusts(min_trust)
     allowed_alias_kinds = set(alias_kinds) if alias_kinds is not None else None
     allowed_entry_sources = set(entry_sources) if entry_sources is not None else None

@@ -1252,6 +1252,7 @@ def resolve_saved_release_finding(*, claim_id):
             reported_product_id=product.pk,
         )
         if trusted_finding and post and product.brand_id and finding.get("alias_evidence"):
+            from core.classified_product_releases import source_release_names
             from core.product_aliases import normalize_name_alias, record_release_claim_alias
 
             release_names = source_release_names(linked.post, finding)
@@ -1416,7 +1417,7 @@ def _materialize_reported_relationships(claim, product, finding):
         target_ids = sorted(
             {
                 hit.product_id
-                for hit in lookup_product_identifiers(target_name, min_trust="corroborated")
+                for hit in lookup_product_identifiers(target_name, min_trust="confirmed")
                 if hit.product_id != product.pk
             }
         )
@@ -2466,7 +2467,7 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
     primary_repo = _matching_primary_github_repo(post, wanted_key)
     corroborated = (
         looks_like_product_name(name, {**finding, "brand_id": owner_brand})
-        and graded_names(name, finding=finding)[0].grade == "corroborated"
+        and graded_names(name, finding={**finding, "brand_id": owner_brand})[0].grade == "corroborated"
     )
     if not primary_repo and not corroborated:
         return None
@@ -2488,6 +2489,7 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
             hit.product_id
             for hit in lookup_product_identifiers(
                 name,
+                min_trust="confirmed",
                 brand_id=owner_brand,
                 finding=finding,
                 include_inactive=True,

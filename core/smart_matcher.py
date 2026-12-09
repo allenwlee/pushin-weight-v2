@@ -484,14 +484,19 @@ def identify_product(
             extra_evidence.append(resolve_note)
 
         # Guard against alias conflict: if the finding explicitly declares an alias that
-        # already maps to a DIFFERENT catalog Product, preserve conflict instead of linking.
+        # already maps to a DIFFERENT confirmed catalog Product, preserve conflict instead of linking.
         alias_ev = finding.get("alias_evidence")
         alias_name = alias_ev.get("observed_name") if isinstance(alias_ev, dict) else None
         if alias_name and alias_name.strip().casefold() != candidate.casefold():
-            alias_found = lookup_identifier("product", alias_name.strip())
-            alias_ids = set(alias_found.candidate_ids or ())
-            if alias_found.record_id is not None:
-                alias_ids.add(alias_found.record_id)
+            from core.product_aliases import lookup_product_identifiers
+
+            alias_ids = {
+                hit.product_id
+                for hit in lookup_product_identifiers(
+                    alias_name.strip(),
+                    min_trust="confirmed",
+                )
+            }
             if alias_ids - {product.pk}:
                 return MatchResult(
                     "conflict",

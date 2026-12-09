@@ -314,7 +314,7 @@ def test_selected_anchors_across_posts(monkeypatch, different):
     assert sorted(calls) == sorted(publications)
 
 
-def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries(monkeypatch):
+def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries():
     from core.models import (
         Account,
         DataSource,
@@ -339,7 +339,6 @@ def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries(monkeyp
     from monitor.trend_narrative_lifecycle import _resolve_evidence_subject_identities
     from tests.test_product_aliases_service import _create_release_post_and_dossier
 
-    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
     brand = Brand.objects.create(nickname="lineage-u5", display_name="LineageBrand")
     inactive_parent = Product.objects.create(brand=brand, display_name="Legacy Parent 1", private=True)
     active_model = Product.objects.create(brand=brand, display_name="Active Model 2")
@@ -361,7 +360,7 @@ def test_lineage_and_narrative_callers_enforce_trust_and_kind_boundaries(monkeyp
     record_release_claim_alias(active_model, "ThirdPartyClaimAlias", post=p_rel, anchor_claim=anc_rel)
     assert [h.product_id for h in lookup_product_identifiers("ThirdPartyClaimAlias")] == [active_model.pk]
 
-    # Real witnessed corroborated runtime_observed alias that resolves when DEPLOY1 flag is True
+    # Real witnessed corroborated runtime_observed alias (active by default in Deploy 2)
     p_rt1 = Post.objects.create(tweet_id="lin-u5-rt1", author=a1, text="Testing CorroboratedRuntimeAlias")
     p_rt2 = Post.objects.create(tweet_id="lin-u5-rt2", author=a2, text="Benchmarks for CorroboratedRuntimeAlias")
     corrob = ProductAlias.objects.create(

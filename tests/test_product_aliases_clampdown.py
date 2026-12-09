@@ -384,6 +384,25 @@ def test_migration_0254_aborts_loudly_if_metric_mapping_carries_aliases(migratio
     bad_mapping.refresh_from_db()
     assert bad_mapping.identifier_metadata == {"aliases": ["org/metric-legacy"]}
 
+    # Remove the metric mapping and seed a non-product catalog mapping with non-empty aliases -> must abort loudly
+    bad_mapping.delete()
+    acct = Account.x.create(author_id="nonprod-abort-acct")
+    acct_subject = MeasurementSubject.objects.create(subject_kind="account", account=acct)
+    bad_nonprod = _make_catalog_mapping(
+        acct_subject,
+        source_id="github",
+        subject_kind="account",
+        scope_code="account_id",
+        external_identifier="778899",
+        normalized_identifier="778899",
+        identifier_metadata={"aliases": ["org/nonprod-should-not-vanish"]},
+    )
+    with pytest.raises(RuntimeError, match="non-product"):
+        MigrationExecutor(connection).migrate([("core", "0254_clamp_legacy_product_alias_pockets")])
+
+    bad_nonprod.refresh_from_db()
+    assert bad_nonprod.identifier_metadata == {"aliases": ["org/nonprod-should-not-vanish"]}
+
 
 def test_postgresql_clampdown_blocks_legacy_writes_orm_and_raw_sql():
     brand = Brand.objects.create(nickname="neg_clamp_b", display_name="NegClamp")
@@ -458,7 +477,8 @@ def test_postgresql_clampdown_blocks_legacy_writes_orm_and_raw_sql():
     assert isinstance(exc_info.value.__cause__, IntegrityError)
     assert _pgcode_of(exc_info.value) == "23514"
 
-    # Valid claim succeeds, then direct ORM create and raw SQL UPDATE/INSERT fail with ERRCODE 23514
+    # Valid claim succeeds; direct ORM create and raw SQL INSERT (including case/whitespace/scope_key
+    # variants) fail with ERRCODE 23514 (note ed_frozen already blocks UPDATE on event_dossier_claims).
     good_claim = add_claim(
         dossier_source.pk,
         claim_kind="release_context",
@@ -513,6 +533,41 @@ def test_postgresql_clampdown_blocks_legacy_writes_orm_and_raw_sql():
         )
     assert _pgcode_of(exc_info.value) == "23514"
     assert "pulse-release-alias-v1 is retired" in str(exc_info.value)
+
+    # Case, whitespace, and scope_key prefix bypass variants are all rejected with ERRCODE 23514
+    for bad_version, bad_scope in (
+        ("PULSE-RELEASE-ALIAS-V1", "pulse-context-v1:" + "1" * 64),
+        (" pulse-release-alias-v1 ", "pulse-context-v1:" + "2" * 64),
+        ("pulse-context-v1", "pulse-release-alias-v1:" + "3" * 64),
+        ("pulse-context-v1", " PULSE-RELEASE-ALIAS-V1:" + "4" * 64),
+    ):
+        with pytest.raises(IntegrityError) as exc_info, transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO event_dossier_claims (
+                    id, event_dossier_source_id, claim_kind_id, scope_key,
+                    claim_hash, source_hash, effective_precision,
+                    assertion_text, source_excerpt, source_locator,
+                    extraction_version, recorded_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 'unknown', %s, %s, %s, %s, NOW())
+                """,
+                [
+                    uuid.uuid4(),
+                    dossier_source.pk,
+                    good_claim.claim_kind_reference_id,
+                    bad_scope,
+                    uuid.uuid4().hex + uuid.uuid4().hex,
+                    "f" * 64,
+                    "Bypass Attempt",
+                    post.text,
+                    post.tweet_url,
+                    bad_version,
+                ],
+            )
+        assert _pgcode_of(exc_info.value) == "23514"
+        assert "pulse-release-alias-v1 is retired" in str(exc_info.value)
+
     assert EventDossierClaim.objects.filter(extraction_version="pulse-release-alias-v1").count() == 0
 
 
@@ -587,6 +642,7 @@ def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
     from monitor.pulse_processing import process_saved_findings
 
     settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)
+    settings.PULSE_CONTROL_R2_BUCKET = ""
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = False
     pulse_control.initialize(directory=tmp_path, state="running", actor="fixture", reason="m18-clamp")
 
@@ -775,7 +831,7 @@ def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
     )
     dossier_source = EventDossierSource.objects.create(event_dossier=dossier, post=post)
     maturity = ReleaseMaturity.objects.order_by("code").first()
-    add_claim(
+    anchor_claim = add_claim(
         dossier_source.pk,
         claim_kind="release_report",
         scope_key=f"pulse-finding-v1:{finding_key}",
@@ -815,9 +871,13 @@ def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
     assert pf_result["failed"] == 0
     assert pf_result["processed"] == 1
 
-    # Also exercise drain_posts() directly on the same post id (idempotent replay on clamped DB)
+    # Also exercise drain_posts() and direct replay of resolve_saved_release_finding() on already-linked post
+    from core.product_identity import resolve_saved_release_finding
+
     drain_result = drain_posts(limit=5, max_seconds=10, post_ids=[post.pk])
     assert drain_result["failed"] == 0
+    replayed = resolve_saved_release_finding(claim_id=anchor_claim.pk)
+    assert replayed["product_id"] == product.pk
 
     # Release alias persisted to product_aliases, zero pulse-release-alias-v1 rows in event_dossier_claims
     assert ProductAlias.objects.filter(
@@ -827,6 +887,101 @@ def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
         trust_status=ProductAlias.TrustStatus.CONFIRMED,
     ).exists()
     assert not EventDossierClaim.objects.filter(extraction_version="pulse-release-alias-v1").exists()
+
+    # Second official post naming ONLY the alias "M18A1" exercises the inlined alias_ids lookup
+    # in resolve_saved_release_finding() end-to-end on the clamped DB
+    post_alias_only = Post.objects.create(
+        tweet_id="m18-clamp-post-alias-only",
+        author=x_pub,
+        text="We released M18A1 open weights today.",
+        tweet_url="https://x.com/m18official/status/m18-clamp-post-alias-only",
+        created_at=timezone.now(),
+    )
+    PostBrand.objects.get_or_create(post=post_alias_only, brand=brand)
+    fk2 = hashlib.sha256(f"{post_alias_only.pk}:M18A1".encode()).hexdigest()
+    finding2 = {
+        "finding_key": fk2,
+        "observed_name": "M18A1",
+        "brand_id": brand.pk,
+        "brand_candidate_id": None,
+        "category": "model-llm",
+        "novelty": "new_release",
+        "version": None,
+        "variant": None,
+        "candidate_repo_id": None,
+        "issuer_evidence": {
+            "relation": "source_author",
+            "source_excerpt": post_alias_only.text,
+            "source_locator": post_alias_only.tweet_url,
+        },
+        "assertions": [
+            {
+                "claim_kind": "release_report",
+                "assertion_text": post_alias_only.text,
+                "source_excerpt": post_alias_only.text,
+                "source_locator": post_alias_only.tweet_url,
+            }
+        ],
+    }
+    fp2 = hashlib.sha256(f"fp:{post_alias_only.pk}".encode()).hexdigest()
+    rev2 = hashlib.sha256(
+        _encoded({"post_id": post_alias_only.pk, "fingerprint": fp2, "producer": "pulse-release-only-v1"}).encode()
+    ).hexdigest()
+    arch2 = archive_document(
+        json.dumps(
+            {
+                "schema": "pulse-release-intake-v1",
+                "source": {"kind": "post", "id": post_alias_only.pk},
+                "revision_id": rev2,
+                "content_fingerprint": fp2,
+                "extraction_version": content_prompt_version,
+                "finding": finding2,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode(),
+        encoding="selected-json-canonical-v1",
+        capture_kind="product_release_intake",
+    )
+    d2 = EventDossier.objects.create(
+        event_kind_reference=EventKind.objects.get(code="product_release"),
+        identity_key=hashlib.sha256(f"dossier:{post_alias_only.pk}".encode()).hexdigest(),
+    )
+    ds2 = EventDossierSource.objects.create(event_dossier=d2, post=post_alias_only)
+    anc2 = add_claim(
+        ds2.pk,
+        claim_kind="release_report",
+        scope_key=f"pulse-finding-v1:{fk2}",
+        assertion_text="M18A1",
+        source_excerpt=post_alias_only.text,
+        source_locator=post_alias_only.tweet_url,
+        extraction_version=f"pulse-classified-findings-v1:{rev2}",
+        source_archive_id=arch2.pk,
+        reported_brand_id=brand.pk,
+        release_maturity_id=maturity.pk,
+    )
+    PostBrandClassificationJudgment.objects.create(
+        post=post_alias_only,
+        brand=brand,
+        stage="content",
+        contract_version="pulse-release-only-v1",
+        taxonomy_version="pulse-release-only-v1",
+        prompt_version=content_prompt_version,
+        selector_version="pulse-release-only-v1",
+        provider_role="classifier-release",
+        model="fixture-model",
+        revision_id=rev2,
+        input_context_fingerprint=fp2,
+        validation_state="release_only",
+        canonical_judgment={},
+        changes_json={"release_output": _output_manifest([finding2]), "brand_ids": [brand.pk]},
+    )
+    PostEnrichmentState.objects.create(post=post_alias_only)
+    with transaction.atomic():
+        enqueue_saved_post(post_alias_only.pk, evidence_ready=True)
+    pf_alias_only = process_saved_findings(limit=5, max_seconds=10)
+    assert pf_alias_only["failed"] == 0 and pf_alias_only["processed"] == 1
+    assert resolve_saved_release_finding(claim_id=anc2.pk)["product_id"] == product.pk
 
     # 4. find_existing_release_dossier() matches a third-party post using the recorded release alias
     p_followup = Post.objects.create(
@@ -883,3 +1038,109 @@ def test_m18_end_to_end_clamped_production_call_chains(tmp_path, settings):
         )
         assert cursor.fetchone()[0] == 0
     assert EventDossierClaim.objects.filter(extraction_version="pulse-release-alias-v1").count() == 0
+
+
+def test_corroborated_runtime_alias_cannot_mutate_taxonomy_or_hijack_brand():
+    """Guardrails for Deploy 2 activation: corroborated runtime aliases never mutate taxonomy or brand."""
+    from core.models import (
+        ProductAliasEvidence,
+        ProductRelationship,
+        ProductRelationshipType,
+        ProductType,
+    )
+    from core.product_identity import (
+        _materialize_reported_relationships,
+        _resolve_corroborated_or_repo_product,
+    )
+
+    llm_type = ProductType.objects.get(code="model-llm")
+    brand_a = Brand.objects.create(nickname="rtguard_a", display_name="RTGuardA")
+    brand_b = Brand.objects.create(nickname="rtguard_b", display_name="RTGuardB")
+    unbranded = Product.objects.create(brand=None, display_name="Unbranded Base 1", product_type=llm_type)
+    child = Product.objects.create(brand=brand_b, display_name="GuardChild 2", product_type=llm_type)
+
+    a1 = Account.x.create(author_id="rtguard-a1")
+    a2 = Account.x.create(author_id="rtguard-a2")
+    p1 = Post.objects.create(tweet_id="rtguard-p1", author=a1, text="Testing MirageCore 7 today")
+    p2 = Post.objects.create(tweet_id="rtguard-p2", author=a2, text="Benchmarks for MirageCore 7")
+    corrob = ProductAlias.objects.create(
+        product=unbranded,
+        alias="MirageCore 7",
+        normalized_alias="miragecore-7",
+        alias_kind=ProductAlias.AliasKind.RUNTIME_OBSERVED,
+        trust_status=ProductAlias.TrustStatus.CORROBORATED,
+        policy_version="test-v1",
+    )
+    ProductAliasEvidence.objects.create(product_alias=corrob, source_post=p1, author_account=a1, root_post_id=p1.tweet_id)
+    ProductAliasEvidence.objects.create(product_alias=corrob, source_post=p2, author_account=a2, root_post_id=p2.tweet_id)
+
+    # 1. _materialize_reported_relationships() requires confirmed target; corroborated runtime alias writes 0 edges
+    dossier = EventDossier.objects.create(
+        event_kind_reference=EventKind.objects.get(code="product_release"),
+        identity_key="6" * 64,
+    )
+    ds = EventDossierSource.objects.create(event_dossier=dossier, post=p1)
+    rel_type = ProductRelationshipType.objects.order_by("pk").first()
+    maturity = ReleaseMaturity.objects.order_by("code").first()
+    guard_archive = archive_document(
+        b'{"guard":"rt"}',
+        encoding="selected-json-canonical-v1",
+        capture_kind="product_release_intake",
+    )
+    fk = "5" * 64
+    anchor = add_claim(
+        ds.pk,
+        claim_kind="release_report",
+        scope_key=f"pulse-finding-v1:{fk}",
+        assertion_text="GuardChild 2",
+        source_excerpt=p1.text,
+        source_locator="https://x.com/i/status/rtguard-p1",
+        extraction_version="pulse-test-v1",
+        source_archive_id=guard_archive.pk,
+        reported_brand_id=brand_b.pk,
+        release_maturity_id=maturity.pk,
+    )
+    add_claim(
+        ds.pk,
+        claim_kind="release_context",
+        scope_key=f"pulse-relationship-v1:{fk}:0",
+        assertion_text="GuardChild 2 builds on MirageCore 7",
+        source_excerpt=p1.text,
+        source_locator="https://x.com/i/status/rtguard-p1",
+        extraction_version="pulse-test-v1",
+        reported_brand_id=brand_b.pk,
+        reported_relationship_type_id=rel_type.pk,
+        related_offering_name="MirageCore 7",
+    )
+    _materialize_reported_relationships(anchor, child, {"finding_key": fk})
+    assert not ProductRelationship.objects.filter(child_product_id=child.product_key).exists()
+
+    # 2. _resolve_corroborated_or_repo_product() must NOT overwrite unbranded.brand_id from runtime_observed alias
+    p_single = Post.objects.create(tweet_id="rtguard-p3", author=a1, text="MirageCore 7 update from RTGuardA")
+    ds_single = EventDossierSource.objects.create(event_dossier=dossier, post=p_single)
+    single_claim = add_claim(
+        ds_single.pk,
+        claim_kind="release_report",
+        scope_key="pulse-finding-v1:" + "4" * 64,
+        assertion_text="MirageCore 7",
+        source_excerpt=p_single.text,
+        source_locator="https://x.com/i/status/rtguard-p3",
+        extraction_version="pulse-test-v1",
+        source_archive_id=guard_archive.pk,
+        reported_brand_id=brand_a.pk,
+        release_maturity_id=maturity.pk,
+    )
+    with transaction.atomic():
+        _resolve_corroborated_or_repo_product(
+            dossier,
+            single_claim,
+            {
+                "finding_key": "4" * 64,
+                "observed_name": "MirageCore 7",
+                "brand_id": None,
+                "category": "model-llm",
+                "novelty": "new_release",
+            },
+        )
+    unbranded.refresh_from_db()
+    assert unbranded.brand_id is None
