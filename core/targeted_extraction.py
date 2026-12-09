@@ -10,6 +10,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -2485,6 +2486,527 @@ def _increment_discovery_counts(
         model.objects.filter(pk=run_id).update(**updates)
 
 
+@dataclass(frozen=True)
+class TargetedExtractionWorkItem:
+    post: Post
+    post_types: set[str]
+    release_persist: Callable | None = None
+    release_context: list | None = None
+    release_source_text: str | None = None
+    release_source_retweet: bool | None = None
+    release_reusable: bool | None = None
+
+
+@dataclass
+class _PreparedTargetedCall:
+    item_index: int
+    role: str
+    post: Post
+    role_config: Any
+    call: TargetedCall
+    state: TargetedExtractionState
+    dispatched_state_updated_at: datetime
+    system: str
+    user: str
+    prompt_version: str
+    content_identity: str
+    release_persist: Callable | None
+
+
+@dataclass
+class _ItemExtractionAcc:
+    post: Post
+    roles: list[str]
+    calls_made: int = 0
+    records_written: int = 0
+    evidence_written: int = 0
+    candidates_written: int = 0
+    failed: list[str] = None  # type: ignore[assignment]
+    deferred: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.failed is None:
+            self.failed = []
+        if self.deferred is None:
+            self.deferred = []
+
+    def finalize(self) -> TargetedExtractionResult:
+        if (
+            self.roles
+            and not self.failed
+            and not self.deferred
+            and TargetedExtractionState.objects.filter(
+                post=self.post, role__in=self.roles, status="succeeded"
+            ).count() == len(set(self.roles))
+        ):
+            RareTypeSearchHit.objects.filter(
+                post=self.post,
+                gate_state=RareTypeSearchHit.GateState.KEPT,
+                extracted_at__isnull=True,
+            ).update(extracted_at=timezone.now())
+        return TargetedExtractionResult(
+            calls_made=self.calls_made,
+            records_written=self.records_written,
+            evidence_written=self.evidence_written,
+            organization_candidates_written=self.candidates_written,
+            failed_roles=tuple(self.failed),
+            deferred_roles=tuple(self.deferred),
+        )
+
+
+def _resolve_item_roles(item: TargetedExtractionWorkItem) -> list[str]:
+    roles = [
+        TYPE_TO_ROLE[key]
+        for key in TYPE_TO_ROLE
+        if key in item.post_types
+    ]
+    if "model_release_extraction" in roles:
+        from core.classified_product_releases import (
+            classifier_owns_release_extraction,
+            selected_release_revision,
+        )
+
+        if (
+            (
+                item.release_reusable
+                if item.release_reusable is not None
+                else selected_release_revision(item.post.pk) is not None
+            )
+            if item.release_persist
+            else classifier_owns_release_extraction(item.post.pk)
+        ):
+            roles.remove("model_release_extraction")
+    has_ambiguous_profile = AffiliationClaimEvidence.objects.filter(
+        pk__in=PersonBrandAffiliationEvidence.objects.filter(
+            source_profile_snapshot__first_source_post=item.post,
+        ).values("pk"),
+        extracted_claim_data__candidate_role="unknown",
+    ).exists()
+    has_profile_movement = ProfileMovementCandidate.objects.filter(
+        source_post=item.post, status__in=["pending", "failed"]
+    ).exists()
+    if has_ambiguous_profile or has_profile_movement:
+        roles.append("profile_affiliation_extraction")
+    return roles
+
+
+def _prepare_targeted_call(
+    *,
+    item_index: int,
+    role: str,
+    item: TargetedExtractionWorkItem,
+    config: TargetedExtractionConfig,
+    calls: Mapping[str, TargetedCall],
+    acc: _ItemExtractionAcc,
+) -> _PreparedTargetedCall | None:
+    """Validate and build one provider request on the main DB thread."""
+    call = calls.get(role)
+    if role == "model_release_extraction" and item.release_persist is not None:
+        call = calls.get(_PULSE_RELEASE_CONTRACT, call)
+    if call is None:
+        acc.failed.append(role)
+        return None
+    role_config = config.roles[role]
+    state = None
+    dispatched_state_updated_at = None
+    post = item.post
+    if role == "model_release_extraction" and item.release_persist:
+        state, _ = TargetedExtractionState.objects.get_or_create(
+            post=post, role=role,
+            defaults={
+                "content_identity": "0" * 64,
+                "model": role_config.model,
+                "prompt_version": "model-release-extraction-v2",
+                "status": "pending",
+            },
+        )
+        dispatched_state_updated_at = state.updated_at
+        current_post = Post.objects.get(pk=post.pk)
+        context = {
+            row.get("provenance"): row.get("text")
+            for row in (item.release_context or [])
+            if isinstance(row, dict)
+        }
+        current_parent = Post.objects.filter(pk=current_post.in_reply_to_id).values_list(
+            "text", flat=True
+        ).first()
+        if item.release_source_text is not None and (
+            item.release_source_text != (current_post.text or "")
+            or item.release_source_retweet != current_post.is_retweet
+            or context.get("stored_quote", "") != (current_post.quoted_text or "")
+            or context.get("local_parent", "") != (current_parent or "")
+        ):
+            acc.failed.append(role)
+            return None
+        if (current_post.text, current_post.quoted_text, _source_urls(current_post)) != (
+            post.text, post.quoted_text, _source_urls(post),
+        ):
+            acc.failed.append(role)
+            return None
+    try:
+        system, user, prompt_version, content_identity = targeted_request_input(
+            role,
+            post,
+            role_config,
+            pulse_release=item.release_persist is not None,
+            release_context=item.release_context,
+        )
+    except (TypeError, ValueError) as exc:
+        if role != "model_release_extraction" or item.release_persist is None:
+            raise
+        state.status = "failed"
+        state.attempts += 1
+        state.last_error_code = type(exc).__name__[:128]
+        TargetedExtractionState.objects.filter(
+            pk=state.pk, updated_at=dispatched_state_updated_at
+        ).update(
+            status=state.status,
+            attempts=state.attempts,
+            last_error_code=state.last_error_code,
+            updated_at=timezone.now(),
+        )
+        acc.failed.append(role)
+        return None
+    if state is None:
+        state, _ = TargetedExtractionState.objects.get_or_create(
+            post=post,
+            role=role,
+            defaults={
+                "content_identity": content_identity,
+                "model": role_config.model,
+                "prompt_version": prompt_version,
+            },
+        )
+    if state.status == "succeeded" and state.content_identity == content_identity:
+        return None
+    if state.content_identity != content_identity:
+        state.attempts = 0
+    if dispatched_state_updated_at is None:
+        dispatched_state_updated_at = state.updated_at
+    return _PreparedTargetedCall(
+        item_index=item_index,
+        role=role,
+        post=post,
+        role_config=role_config,
+        call=call,
+        state=state,
+        dispatched_state_updated_at=dispatched_state_updated_at,
+        system=system,
+        user=user,
+        prompt_version=prompt_version,
+        content_identity=content_identity,
+        release_persist=item.release_persist,
+    )
+
+
+def _persist_targeted_call_outcome(
+    prepared: _PreparedTargetedCall,
+    *,
+    attempted_at: datetime,
+    started: float,
+    response: Any = None,
+    call_error: Exception | None = None,
+    acc: _ItemExtractionAcc,
+) -> bool:
+    """Persist one completed provider response on the main DB thread.
+
+    Returns False when the provider call was refused by LLMCallBudgetExhausted
+    so the caller marks remaining roles deferred and stops dispatching.
+    """
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    outcome = "failed"
+    error_code = ""
+    result_hash = None
+    role = prepared.role
+    post = prepared.post
+    state = prepared.state
+    role_config = prepared.role_config
+    prompt_version = prepared.prompt_version
+    content_identity = prepared.content_identity
+    dispatched_state_updated_at = prepared.dispatched_state_updated_at
+    release_persist = prepared.release_persist
+    try:
+        if call_error is not None:
+            raise call_error
+        records, usage = _parse_response(response)
+        with transaction.atomic():
+            if role == "model_release_extraction" and release_persist:
+                from core.models import PostEnrichmentState
+
+                PostEnrichmentState.objects.select_for_update().filter(post=post).first()
+                current = TargetedExtractionState.objects.select_for_update().get(pk=state.pk)
+                if current.updated_at != dispatched_state_updated_at:
+                    raise ValueError("targeted_release_input_changed_during_request")
+            persist = (
+                release_persist
+                if role == "model_release_extraction" and release_persist
+                else _PERSISTERS[role]
+            )
+            written, evidence, candidates = persist(post, records, prompt_version)
+        acc.records_written += written
+        acc.evidence_written += evidence
+        acc.candidates_written += candidates
+        if written or evidence or candidates:
+            _increment_discovery_counts(
+                post=post,
+                role=role,
+                records_written=written,
+                evidence_written=evidence,
+                candidates_written=candidates,
+            )
+        result_hash = _hash(records)
+        outcome = "succeeded"
+    except LLMCallBudgetExhausted:
+        acc.deferred.append(role)
+        return False
+    except Exception as exc:  # noqa: BLE001 - one failed role must not stop the cycle
+        if isinstance(exc, _TargetedResponseError):
+            error_code = (
+                "release_response_" + exc.code
+                if role == "model_release_extraction"
+                else "ValueError"
+            )
+        else:
+            error_code = type(exc).__name__[:128]
+        acc.failed.append(role)
+    acc.calls_made += 1
+
+    def record_superseded_attempt():
+        TargetedExtractionAttempt.objects.create(
+            state_id=state.pk,
+            attempt_identity=_hash(
+                {"state": state.pk, "at": attempted_at.isoformat(), "result": "superseded"}
+            ),
+            attempted_at=attempted_at,
+            outcome="failed",
+            model=role_config.model,
+            prompt_version=prompt_version,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            latency_ms=max(round((time.monotonic() - started) * 1000), 0),
+            error_code="input_superseded",
+        )
+
+    if (
+        role == "model_release_extraction"
+        and release_persist
+        and TargetedExtractionState.objects.filter(pk=state.pk)
+        .exclude(updated_at=dispatched_state_updated_at)
+        .exists()
+        and outcome != "succeeded"
+    ):
+        # A newer harvest request owns this state. Never overwrite it with
+        # the result of an older provider call.
+        record_superseded_attempt()
+        return True
+    latency_ms = max(round((time.monotonic() - started) * 1000), 0)
+    state.content_identity = content_identity
+    state.model = role_config.model
+    state.prompt_version = prompt_version
+    state.attempts += 1
+    state.status = outcome
+    state.result_hash = result_hash
+    state.last_error_code = error_code
+    state.last_attempted_at = attempted_at
+    state.completed_at = attempted_at if outcome == "succeeded" else None
+    if role == "model_release_extraction" and release_persist:
+        changed = TargetedExtractionState.objects.filter(
+            pk=state.pk, updated_at=dispatched_state_updated_at,
+        ).update(
+            content_identity=state.content_identity,
+            model=state.model,
+            prompt_version=state.prompt_version,
+            attempts=state.attempts,
+            status=state.status,
+            result_hash=state.result_hash,
+            last_error_code=state.last_error_code,
+            last_attempted_at=state.last_attempted_at,
+            completed_at=state.completed_at,
+            updated_at=timezone.now(),
+        )
+        if not changed:
+            record_superseded_attempt()
+            return True
+    else:
+        state.save()
+    if role == "profile_affiliation_extraction":
+        ProfileMovementCandidate.objects.filter(source_post=post).update(
+            status=outcome,
+            attempts=F("attempts") + 1,
+            last_error_code=error_code,
+        )
+    TargetedExtractionAttempt.objects.create(
+        state=state,
+        attempt_identity=_hash(
+            {
+                "state": state.pk,
+                "attempt": state.attempts,
+                "at": attempted_at.isoformat(),
+            }
+        ),
+        attempted_at=attempted_at,
+        outcome=outcome,
+        model=role_config.model,
+        prompt_version=prompt_version,
+        input_tokens=usage["input_tokens"],
+        output_tokens=usage["output_tokens"],
+        latency_ms=latency_ms,
+        error_code=error_code,
+    )
+    return True
+
+
+def run_targeted_extractions_batch(
+    items: list[TargetedExtractionWorkItem],
+    *,
+    config: TargetedExtractionConfig,
+    calls: Mapping[str, TargetedCall],
+    max_calls: int,
+    max_workers: int = 1,
+    deadline: Any | None = None,
+    before_provider_call: Callable[[], None] | None = None,
+) -> list[TargetedExtractionResult]:
+    """Run targeted extractions across a batch with pure-HTTP concurrency.
+
+    All Django ORM reads and writes stay on the calling thread; worker threads
+    only invoke the provider HTTP callable through the shared thread-safe guard.
+    """
+    if not items:
+        return []
+    if not config.enabled or max_calls < 1:
+        return [TargetedExtractionResult() for _ in items]
+
+    accs: list[_ItemExtractionAcc] = []
+    planned: list[_PreparedTargetedCall] = []
+    budget_exhausted = False
+    for idx, item in enumerate(items):
+        roles = _resolve_item_roles(item)
+        acc = _ItemExtractionAcc(post=item.post, roles=roles)
+        accs.append(acc)
+        for role_index, role in enumerate(roles):
+            if len(planned) >= max_calls:
+                acc.deferred.extend(roles[role_index:])
+                break
+            if deadline is not None and not deadline.can_start(
+                config.request_timeout_seconds + 8
+            ):
+                acc.deferred.extend(roles[role_index:])
+                break
+            prep = _prepare_targeted_call(
+                item_index=idx,
+                role=role,
+                item=item,
+                config=config,
+                calls=calls,
+                acc=acc,
+            )
+            if prep is not None:
+                planned.append(prep)
+
+    if planned and before_provider_call is not None:
+        before_provider_call()
+        if deadline is not None and not deadline.can_start(
+            config.request_timeout_seconds + 8
+        ):
+            for prep in planned:
+                accs[prep.item_index].deferred.append(prep.role)
+            return [acc.finalize() for acc in accs]
+
+    if not planned:
+        return [acc.finalize() for acc in accs]
+
+    effective_workers = max(1, min(int(max_workers or 1), len(planned)))
+    if effective_workers == 1:
+        for pos, prep in enumerate(planned):
+            if budget_exhausted or (
+                deadline is not None
+                and not deadline.can_start(config.request_timeout_seconds + 8)
+            ):
+                accs[prep.item_index].deferred.append(prep.role)
+                continue
+            attempted_at = timezone.now()
+            started = time.monotonic()
+            response = None
+            call_error = None
+            try:
+                response = prep.call(
+                    prep.system, prep.user, prep.role_config.model, prep.role_config.max_tokens
+                )
+            except Exception as exc:  # noqa: BLE001
+                call_error = exc
+            keep_going = _persist_targeted_call_outcome(
+                prep,
+                attempted_at=attempted_at,
+                started=started,
+                response=response,
+                call_error=call_error,
+                acc=accs[prep.item_index],
+            )
+            if not keep_going:
+                budget_exhausted = True
+                for rest in planned[pos + 1 :]:
+                    accs[rest.item_index].deferred.append(rest.role)
+                break
+        return [acc.finalize() for acc in accs]
+
+    def _invoke(prep: _PreparedTargetedCall):
+        from django.db import connections
+
+        attempted_at = timezone.now()
+        started = time.monotonic()
+        try:
+            response = prep.call(
+                prep.system, prep.user, prep.role_config.model, prep.role_config.max_tokens
+            )
+            return attempted_at, started, response, None
+        except Exception as exc:  # noqa: BLE001
+            return attempted_at, started, None, exc
+        finally:
+            connections.close_all()
+
+    next_index = 0
+    in_flight: dict[Any, _PreparedTargetedCall] = {}
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        while next_index < len(planned) or in_flight:
+            while (
+                next_index < len(planned)
+                and len(in_flight) < effective_workers
+                and not budget_exhausted
+            ):
+                if deadline is not None and not deadline.can_start(
+                    config.request_timeout_seconds + 8
+                ):
+                    for rest in planned[next_index:]:
+                        accs[rest.item_index].deferred.append(rest.role)
+                    next_index = len(planned)
+                    break
+                prep = planned[next_index]
+                next_index += 1
+                in_flight[pool.submit(_invoke, prep)] = prep
+            if not in_flight:
+                break
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in done:
+                prep = in_flight.pop(future)
+                attempted_at, started, response, call_error = future.result()
+                keep_going = _persist_targeted_call_outcome(
+                    prep,
+                    attempted_at=attempted_at,
+                    started=started,
+                    response=response,
+                    call_error=call_error,
+                    acc=accs[prep.item_index],
+                )
+                if not keep_going:
+                    budget_exhausted = True
+            if budget_exhausted and next_index < len(planned):
+                for rest in planned[next_index:]:
+                    accs[rest.item_index].deferred.append(rest.role)
+                next_index = len(planned)
+
+    return [acc.finalize() for acc in accs]
+
+
 def run_targeted_extractions(
     *,
     post: Post,
@@ -2500,232 +3022,23 @@ def run_targeted_extractions(
     release_source_retweet: bool | None = None,
     release_reusable: bool | None = None,
 ) -> TargetedExtractionResult:
-    if not config.enabled or max_calls < 1:
-        return TargetedExtractionResult()
-    roles = [
-        TYPE_TO_ROLE[key]
-        for key in TYPE_TO_ROLE
-        if key in post_types
-    ]
-    if "model_release_extraction" in roles:
-        from core.classified_product_releases import classifier_owns_release_extraction, selected_release_revision
-
-        if ((release_reusable if release_reusable is not None else selected_release_revision(post.pk) is not None) if release_persist
-                else classifier_owns_release_extraction(post.pk)):
-            roles.remove("model_release_extraction")
-    has_ambiguous_profile = AffiliationClaimEvidence.objects.filter(
-        pk__in=PersonBrandAffiliationEvidence.objects.filter(
-            source_profile_snapshot__first_source_post=post,
-        ).values("pk"),
-        extracted_claim_data__candidate_role="unknown",
-    ).exists()
-    has_profile_movement = ProfileMovementCandidate.objects.filter(
-        source_post=post, status__in=["pending", "failed"]
-    ).exists()
-    if has_ambiguous_profile or has_profile_movement:
-        roles.append("profile_affiliation_extraction")
-    calls_made = records_written = evidence_written = candidates_written = 0
-    failed: list[str] = []
-    deferred: list[str] = []
-    for role_index, role in enumerate(roles):
-        if calls_made >= max_calls:
-            deferred.extend(roles[role_index:])
-            break
-        if deadline is not None and not deadline.can_start(
-            config.request_timeout_seconds + 8
-        ):
-            deferred.extend(roles[role_index:])
-            break
-        call = calls.get(role)
-        if role == "model_release_extraction" and release_persist is not None:
-            call = calls.get(_PULSE_RELEASE_CONTRACT, call)
-        if call is None:
-            failed.append(role)
-            continue
-        role_config = config.roles[role]
-        state = None
-        dispatched_state_updated_at = None
-        if role == "model_release_extraction" and release_persist:
-            state, _ = TargetedExtractionState.objects.get_or_create(
-                post=post, role=role,
-                defaults={"content_identity": "0" * 64, "model": role_config.model,
-                          "prompt_version": "model-release-extraction-v2", "status": "pending"},
-            )
-            dispatched_state_updated_at = state.updated_at
-            current_post = Post.objects.get(pk=post.pk)
-            context = {row.get("provenance"): row.get("text") for row in (release_context or []) if isinstance(row, dict)}
-            current_parent = Post.objects.filter(pk=current_post.in_reply_to_id).values_list("text", flat=True).first()
-            if release_source_text is not None and (
-                release_source_text != (current_post.text or "")
-                or release_source_retweet != current_post.is_retweet
-                or context.get("stored_quote", "") != (current_post.quoted_text or "")
-                or context.get("local_parent", "") != (current_parent or "")
-            ):
-                failed.append(role)
-                continue
-            if (current_post.text, current_post.quoted_text, _source_urls(current_post)) != (
-                post.text, post.quoted_text, _source_urls(post),
-            ):
-                failed.append(role)
-                continue
-        try:
-            system, user, prompt_version, content_identity = targeted_request_input(
-                role, post, role_config, pulse_release=release_persist is not None,
+    results = run_targeted_extractions_batch(
+        [
+            TargetedExtractionWorkItem(
+                post=post,
+                post_types=post_types,
+                release_persist=release_persist,
                 release_context=release_context,
+                release_source_text=release_source_text,
+                release_source_retweet=release_source_retweet,
+                release_reusable=release_reusable,
             )
-        except (TypeError, ValueError) as exc:
-            if role != "model_release_extraction" or release_persist is None:
-                raise
-            state.status = "failed"
-            state.attempts += 1
-            state.last_error_code = type(exc).__name__[:128]
-            TargetedExtractionState.objects.filter(pk=state.pk, updated_at=dispatched_state_updated_at).update(
-                status=state.status, attempts=state.attempts, last_error_code=state.last_error_code,
-                updated_at=timezone.now(),
-            )
-            failed.append(role)
-            continue
-        if state is None:
-            state, _ = TargetedExtractionState.objects.get_or_create(
-                post=post, role=role,
-                defaults={"content_identity": content_identity, "model": role_config.model,
-                          "prompt_version": prompt_version},
-            )
-        if state.status == "succeeded" and state.content_identity == content_identity:
-            continue
-        if state.content_identity != content_identity:
-            state.attempts = 0
-        if dispatched_state_updated_at is None:
-            dispatched_state_updated_at = state.updated_at
-        if before_provider_call is not None:
-            before_provider_call()
-            if deadline is not None and not deadline.can_start(config.request_timeout_seconds + 8):
-                deferred.extend(roles[role_index:])
-                break
-        attempted_at = timezone.now()
-        started = time.monotonic()
-        usage = {"input_tokens": 0, "output_tokens": 0}
-        outcome = "failed"
-        error_code = ""
-        result_hash = None
-        try:
-            response = call(system, user, role_config.model, role_config.max_tokens)
-            records, usage = _parse_response(response)
-            with transaction.atomic():
-                if role == "model_release_extraction" and release_persist:
-                    from core.models import PostEnrichmentState
-
-                    PostEnrichmentState.objects.select_for_update().filter(post=post).first()
-                    current = TargetedExtractionState.objects.select_for_update().get(pk=state.pk)
-                    if current.updated_at != dispatched_state_updated_at:
-                        raise ValueError("targeted_release_input_changed_during_request")
-                persist = release_persist if role == "model_release_extraction" and release_persist else _PERSISTERS[role]
-                written, evidence, candidates = persist(post, records, prompt_version)
-            records_written += written
-            evidence_written += evidence
-            candidates_written += candidates
-            if written or evidence or candidates:
-                _increment_discovery_counts(
-                    post=post,
-                    role=role,
-                    records_written=written,
-                    evidence_written=evidence,
-                    candidates_written=candidates,
-                )
-            result_hash = _hash(records)
-            outcome = "succeeded"
-        except LLMCallBudgetExhausted:
-            deferred.extend(roles[role_index:])
-            break
-        except Exception as exc:  # noqa: BLE001 - one failed role must not stop the cycle
-            if isinstance(exc, _TargetedResponseError):
-                error_code = "release_response_" + exc.code if role == "model_release_extraction" else "ValueError"
-            else:
-                error_code = type(exc).__name__[:128]
-            failed.append(role)
-        calls_made += 1
-        def record_superseded_attempt():
-            TargetedExtractionAttempt.objects.create(
-                state_id=state.pk,
-                attempt_identity=_hash({"state": state.pk, "at": attempted_at.isoformat(), "result": "superseded"}),
-                attempted_at=attempted_at, outcome="failed", model=role_config.model,
-                prompt_version=prompt_version, input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
-                latency_ms=max(round((time.monotonic() - started) * 1000), 0), error_code="input_superseded",
-            )
-        if (role == "model_release_extraction" and release_persist
-                and TargetedExtractionState.objects.filter(pk=state.pk).exclude(
-                    updated_at=dispatched_state_updated_at,
-                ).exists() and outcome != "succeeded"):
-            # A newer harvest request owns this state. Never overwrite it with
-            # the result of an older provider call.
-            record_superseded_attempt()
-            continue
-        latency_ms = max(round((time.monotonic() - started) * 1000), 0)
-        state.content_identity = content_identity
-        state.model = role_config.model
-        state.prompt_version = prompt_version
-        state.attempts += 1
-        state.status = outcome
-        state.result_hash = result_hash
-        state.last_error_code = error_code
-        state.last_attempted_at = attempted_at
-        state.completed_at = attempted_at if outcome == "succeeded" else None
-        if role == "model_release_extraction" and release_persist:
-            changed = TargetedExtractionState.objects.filter(
-                pk=state.pk, updated_at=dispatched_state_updated_at,
-            ).update(content_identity=state.content_identity, model=state.model,
-                     prompt_version=state.prompt_version, attempts=state.attempts,
-                     status=state.status, result_hash=state.result_hash,
-                     last_error_code=state.last_error_code, last_attempted_at=state.last_attempted_at,
-                     completed_at=state.completed_at, updated_at=timezone.now())
-            if not changed:
-                record_superseded_attempt()
-                continue
-        else:
-            state.save()
-        if role == "profile_affiliation_extraction":
-            ProfileMovementCandidate.objects.filter(source_post=post).update(
-                status=outcome,
-                attempts=F("attempts") + 1,
-                last_error_code=error_code,
-            )
-        TargetedExtractionAttempt.objects.create(
-            state=state,
-            attempt_identity=_hash(
-                {
-                    "state": state.pk,
-                    "attempt": state.attempts,
-                    "at": attempted_at.isoformat(),
-                }
-            ),
-            attempted_at=attempted_at,
-            outcome=outcome,
-            model=role_config.model,
-            prompt_version=prompt_version,
-            input_tokens=usage["input_tokens"],
-            output_tokens=usage["output_tokens"],
-            latency_ms=latency_ms,
-            error_code=error_code,
-        )
-    if (
-        roles
-        and not failed
-        and not deferred
-        and TargetedExtractionState.objects.filter(
-            post=post, role__in=roles, status="succeeded"
-        ).count() == len(set(roles))
-    ):
-        RareTypeSearchHit.objects.filter(
-            post=post,
-            gate_state=RareTypeSearchHit.GateState.KEPT,
-            extracted_at__isnull=True,
-        ).update(extracted_at=timezone.now())
-
-    return TargetedExtractionResult(
-        calls_made=calls_made,
-        records_written=records_written,
-        evidence_written=evidence_written,
-        organization_candidates_written=candidates_written,
-        failed_roles=tuple(failed),
-        deferred_roles=tuple(deferred),
+        ],
+        config=config,
+        calls=calls,
+        max_calls=max_calls,
+        max_workers=1,
+        deadline=deadline,
+        before_provider_call=before_provider_call,
     )
+    return results[0] if results else TargetedExtractionResult()

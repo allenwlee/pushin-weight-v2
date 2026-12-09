@@ -290,6 +290,8 @@ harvest:
     translation_concurrency: 6
     classification_concurrency: 3
     pulse_classification_concurrency: 6
+    targeted_extraction_max_calls_per_batch: 60
+    targeted_extraction_concurrency: 6
     max_worker_processes: 1
     poll_seconds: 5
     max_calls_per_batch: 600

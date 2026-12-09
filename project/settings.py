@@ -313,6 +313,7 @@ CELERY_TASK_ROUTES = {
     "monitor.tasks.review_graphics_package": {"queue": "graphics-review"},
     "monitor.tasks.chatter_stage": {"queue": "trend-narratives"},
     "monitor.tasks.acquire_product_release": {"queue": "trend-narratives"},
+    "monitor.tasks.drain_product_release_detections": {"queue": "trend-narratives"},
     "monitor.tasks.recover_due_product_releases": {"queue": "trend-narratives"},
     "monitor.tasks.refresh_editorial": {"queue": "trend-narratives"},
     "monitor.tasks.poll_editorial_picture": {"queue": "trend-narratives"},

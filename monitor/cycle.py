@@ -4362,6 +4362,17 @@ class CycleRunner:
                 logger.exception("Classified Pulse recovery failed")
                 result["product_release_recovery"] = {"status": "error"}
             try:
+                recovery = result.get("product_release_recovery")
+                if isinstance(recovery, dict) and (
+                    recovery.get("status") == "busy" or recovery.get("due_remaining")
+                ):
+                    from core.product_release_acquisition import dispatch_detection_drain
+
+                    result["product_release_detection_dispatch"] = dispatch_detection_drain()
+            except Exception:
+                logger.exception("Post-collection release detection drain dispatch failed")
+                result["product_release_detection_dispatch"] = {"status": "error"}
+            try:
                 if self.cycle_kind == "scheduled" or source_ids or (
                     compressed_wakeup_since is not None and claimed_ids
                     and _has_published_model_findings(claimed_ids, since=compressed_wakeup_since)
@@ -5050,21 +5061,6 @@ class CycleRunner:
                 classification_tweets, **({"tail_wait_deadline": feed_tail_deadline} if feed_tail_deadline else {}),
             )
 
-        # Keep the tail claim through publication of head results. Those answers
-        # can uncover new downstream provider work on the only available worker.
-        waiting_tail = [
-            tweet for tweet, result in zip(classification_tweets, results)
-            if "batch_wait_until" in result
-        ] if feed_tail_deadline else []
-        flushed_tail = {}
-
-        def flush_waiting_tail():
-            if waiting_tail:
-                replies = classify_group(waiting_tail)
-                for i, tweet in enumerate(waiting_tail):
-                    flushed_tail[tweet["tweet_id"]] = replies[i] if i < len(replies) else {}
-                waiting_tail.clear()
-
         if repair_manifest is not None:
             # A repair is an exact-set operation. Inspect every complete result
             # before the first current judgment can be replaced; a model drift
@@ -5084,15 +5080,35 @@ class CycleRunner:
                 classification_error_code = "repair_manifest_mismatch"
                 results = []
 
+        # Keep the tail claim through publication of head results. Those answers
+        # can uncover new downstream provider work on the only available worker.
+        waiting_tail = [
+            tweet for tweet, result in zip(classification_tweets, results)
+            if "batch_wait_until" in result
+        ] if feed_tail_deadline else []
+        waiting_tail_wait_until = (
+            next(
+                (result["batch_wait_until"] for result in results if "batch_wait_until" in result),
+                None,
+            )
+            if waiting_tail else None
+        )
+        flushed_tail_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        finished_classification_ids: set[str] = set()
+
         classification_succeeded: set[str] = set()
         counters["n_tracked_promotion_subjects_removed"] = 0
-        targeted_calls_remaining = (
-            0 if repair_manifest is not None
-            else (
-                self._optional_calls_remaining if self.cfg.official_company.enabled
-                else self.cfg.targeted_extraction.max_calls_per_cycle
+        if repair_manifest is not None or self.cfg.targeted_extraction.max_calls_per_cycle == 0:
+            targeted_calls_remaining = 0
+        elif self.cfg.official_company.enabled:
+            targeted_calls_remaining = self._optional_calls_remaining
+        elif fair_queue and self.cfg.targeted_extraction.max_calls_per_cycle >= 20:
+            targeted_calls_remaining = max(
+                self.cfg.targeted_extraction.max_calls_per_cycle,
+                enrichment_cfg.targeted_extraction_max_calls_per_batch,
             )
-        )
+        else:
+            targeted_calls_remaining = self.cfg.targeted_extraction.max_calls_per_cycle
         counters["n_targeted_extraction_calls"] = 0
         counters["n_targeted_records_written"] = 0
         counters["n_targeted_evidence_written"] = 0
@@ -5100,65 +5116,118 @@ class CycleRunner:
         counters["targeted_failed_roles"] = []
         counters["targeted_deferred_roles"] = []
         actual_classification_ids = set(classification_publish_ids)
-        retry_pairs = []
-        for tweet in release_retry_tweets if classifier_profile == "deepseek_0731" else []:
-            tid = str(tweet["tweet_id"])
-            classification_publish_ids.add(tid)
-            result = {"valid": True, "by_brand": {}, "release_candidate": True}
-            retry_pairs.append((tweet, result))
-            published_results[tid] = (result, _ClassificationPublishOutcome(outcome="preserved"), 0)
-        for i, (tweet, result) in enumerate(retry_pairs + list(zip(classification_tweets, results))):
-            tid = tweet["tweet_id"]
-            if waiting_tail and "batch_wait_until" in result:
-                wait_until = result["batch_wait_until"]
-                if time.time() >= wait_until:
-                    flush_waiting_tail()
-                else:
-                    counters["classification_batch_waiting_ids"] = [t["tweet_id"] for t in waiting_tail]
-                    counters["n_classification_batch_waiting"] = len(waiting_tail)
-                    counters["classification_batch_wait_until"] = wait_until
-                    for pending in waiting_tail:
-                        pending_id = pending["tweet_id"]
-                        actual_classification_ids.discard(pending_id)
-                        classification_publish_ids.discard(pending_id)
-                        _release_enrichment_claim(pending_id, run_id=run_id)
-                    waiting_tail.clear()
-            if tid not in classification_publish_ids:
-                continue
-            if tid in flushed_tail:
-                result = flushed_tail[tid]
-            if tid not in published_results:
-                publish_result(tweet, result)
-            result, flag_result, removed_subjects = published_results[tid]
-            if flag_result is not None and flag_result.outcome in {"persisted", "cleared", "preserved"}:
-                counters["n_tracked_promotion_subjects_removed"] += removed_subjects
-                if tid in actual_classification_ids and not result.get("release_unresolved") and not result.get("promotion_unresolved"):
-                    classification_succeeded.add(tid)
-                if flag_result.outcome != "preserved":
-                    counters[
-                        "n_unsanctioned_persisted"
-                        if flag_result.outcome == "persisted"
-                        else "n_unsanctioned_cleared"
-                    ] += 1
-                if repair_manifest is not None or pulse_backfill:
-                    # Exact Stage 1 repair is not a targeted-extraction run.
+
+        def _record_published_stage1(
+            pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+        ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+            nonlocal newly_failed
+            eligible_for_targeted: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            batch_actual_ids: list[str] = []
+            for tweet, result in pairs:
+                tid = str(tweet["tweet_id"])
+                if tid not in classification_publish_ids:
+                    continue
+                if tid not in published_results:
+                    publish_result(tweet, result)
+                result, flag_result, removed_subjects = published_results[tid]
+                if tid in actual_classification_ids and tid not in finished_classification_ids:
+                    batch_actual_ids.append(tid)
+                if flag_result is not None and flag_result.outcome in {"persisted", "cleared", "preserved"}:
+                    counters["n_tracked_promotion_subjects_removed"] += removed_subjects
+                    if tid in actual_classification_ids and not result.get("release_unresolved") and not result.get("promotion_unresolved"):
+                        classification_succeeded.add(tid)
+                    if flag_result.outcome != "preserved":
+                        counters[
+                            "n_unsanctioned_persisted"
+                            if flag_result.outcome == "persisted"
+                            else "n_unsanctioned_cleared"
+                        ] += 1
+                    if repair_manifest is not None or pulse_backfill:
+                        # Exact Stage 1 repair is not a targeted-extraction run.
+                        counters["n_classifications_published"] = (
+                            counters.get("n_classifications_published", 0) + 1
+                        )
+                        continue
+                    eligible_for_targeted.append((tweet, result))
+                if flag_result is not None and flag_result.degraded:
+                    self._error_counts["classifier_flags_invalid"] += 1
+                    self._errors.append(f"post_fetch.classifier_flags_invalid:{tid}")
+                    if flag_result.dead_letter is not None:
+                        counters["flag_dead_letters"].append(flag_result.dead_letter)
+                if flag_result is not None and tid in actual_classification_ids:
                     counters["n_classifications_published"] = (
                         counters.get("n_classifications_published", 0) + 1
                     )
-                    continue
-                from core.targeted_extraction import run_targeted_extractions
+            if batch_actual_ids:
+                newly_failed += _finish_enrichment_stage(
+                    post_ids=batch_actual_ids,
+                    run_id=run_id,
+                    stage="classification",
+                    succeeded_ids=classification_succeeded,
+                    error_code=classification_error_code,
+                    error_codes=classification_errors,
+                    cfg=enrichment_cfg,
+                    called_ids=started_ids["classification"],
+                    attempts_recorded=True,
+                )
+                finished_classification_ids.update(batch_actual_ids)
+            return eligible_for_targeted
 
+        def flush_waiting_tail():
+            if waiting_tail:
+                tail_batch = list(waiting_tail)
+                waiting_tail.clear()
+                replies = classify_group(tail_batch)
+                pairs = [
+                    (tweet, replies[i] if i < len(replies) else {})
+                    for i, tweet in enumerate(tail_batch)
+                ]
+                flushed_tail_pairs.extend(_record_published_stage1(pairs))
+
+        def _run_targeted_batch(
+            pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+            *,
+            before_provider_call: Callable[[], None] | None = None,
+        ) -> None:
+            nonlocal targeted_calls_remaining
+            if not pairs or repair_manifest is not None or pulse_backfill:
+                return
+            from collections import defaultdict
+
+            from core.targeted_extraction import (
+                TargetedExtractionWorkItem,
+                run_targeted_extractions_batch,
+            )
+
+            pair_ids = [str(tweet["tweet_id"]) for tweet, _ in pairs]
+            posts_by_id = Post.objects.in_bulk(pair_ids)
+            signals_by_post: dict[str, set[str]] = defaultdict(set)
+            for post_id, post_type_id in PostBrandSignal.objects.filter(
+                post_id__in=posts_by_id
+            ).values_list("post_id", "post_type_id"):
+                signals_by_post[str(post_id)].add(post_type_id)
+
+            release_enabled = (
+                settings.PRODUCT_RELEASE_BACKGROUND_ENABLED
+                and self.cfg.targeted_extraction.enabled
+                and classifier_profile == "deepseek_0731"
+                and self.cycle_kind != "backfill"
+                and source_collection_job_id is None
+            )
+            work_items: list[TargetedExtractionWorkItem] = []
+            item_meta: list[tuple[str, dict[str, Any], set[str], Callable | None]] = []
+            for tweet, result in pairs:
+                tid = str(tweet["tweet_id"])
+                post = posts_by_id.get(tid)
+                if post is None:
+                    continue
                 post_types = {
                     post_type
                     for classification in (result.get("by_brand") or {}).values()
                     if isinstance(classification, dict)
                     for post_type in classification.get("post_types", [])
                 }
-                post_types.update(
-                    PostBrandSignal.objects.filter(post_id=tid).values_list(
-                        "post_type_id", flat=True
-                    )
-                )
+                post_types.update(signals_by_post.get(tid, ()))
                 if result.get("release_candidate") is True:
                     post_types.add("releases_updates")
                 if result.get("_release_reassessment") is True:
@@ -5167,26 +5236,24 @@ class CycleRunner:
                     post_types = {"releases_updates"}
                 release_persist = None
                 release_reusable = None
-                if (settings.PRODUCT_RELEASE_BACKGROUND_ENABLED and self.cfg.targeted_extraction.enabled
-                        and classifier_profile == "deepseek_0731"
-                        and self.cycle_kind != "backfill" and source_collection_job_id is None):
+                if release_enabled:
                     from core.classified_product_releases import (
                         persist_release_only,
-                        targeted_release_findings,
                         selected_release_matches,
+                        targeted_release_findings,
                     )
                     from core.product_release_findings import SCHEMA
 
                     release_reusable = selected_release_matches(tid, tweet)
 
-                    def release_persist(post, records, version):
+                    def release_persist(post, records, version, _tid=tid, _tweet=tweet):
                         from core.classified_product_releases import TARGETED_RELEASE_REVISION
 
                         if version != TARGETED_RELEASE_REVISION:
                             raise ValueError("targeted_release_revision_mismatch")
-                        findings = targeted_release_findings(post=post, tweet=tweet, records=records)
+                        findings = targeted_release_findings(post=post, tweet=_tweet, records=records)
                         saved = persist_release_only(
-                            post_id=tid, tweet=tweet,
+                            post_id=_tid, tweet=_tweet,
                             result={"valid": False, "release_only": True,
                                     "release_findings_version": SCHEMA,
                                     "release_findings": findings},
@@ -5200,20 +5267,63 @@ class CycleRunner:
                         persist_pulse_release_projections(post, findings, version, reconcile=True)
                         return len(findings), len(findings), 0
 
-                targeted = run_targeted_extractions(
-                    post=Post.objects.get(pk=tid),
-                    post_types=post_types,
+                work_items.append(
+                    TargetedExtractionWorkItem(
+                        post=post,
+                        post_types=post_types,
+                        release_persist=release_persist,
+                        release_context=tweet.get("context") if release_persist else None,
+                        release_source_text=tweet.get("text") if release_persist else None,
+                        release_source_retweet=tweet.get("is_retweet") if release_persist else None,
+                        release_reusable=release_reusable,
+                    )
+                )
+                item_meta.append((tid, tweet, post_types, release_persist))
+
+            effective_workers = (
+                enrichment_cfg.targeted_extraction_concurrency
+                if fair_queue
+                else 1
+            )
+            if effective_workers > 1 and len(work_items) > 1:
+                targeted_results = run_targeted_extractions_batch(
+                    work_items,
                     config=self.cfg.targeted_extraction,
                     calls=getattr(self, "_targeted_extraction_calls", {}),
-                    **({"before_provider_call": flush_waiting_tail} if waiting_tail else {}),
                     max_calls=targeted_calls_remaining,
+                    max_workers=effective_workers,
                     deadline=deadline,
-                    release_persist=release_persist,
-                    release_context=tweet.get("context") if release_persist else None,
-                    release_source_text=tweet.get("text") if release_persist else None,
-                    release_source_retweet=tweet.get("is_retweet") if release_persist else None,
-                    release_reusable=release_reusable,
+                    before_provider_call=before_provider_call,
                 )
+            else:
+                from core.targeted_extraction import run_targeted_extractions
+
+                targeted_results = []
+                remaining_for_loop = targeted_calls_remaining
+                for item in work_items:
+                    item_result = run_targeted_extractions(
+                        post=item.post,
+                        post_types=item.post_types,
+                        config=self.cfg.targeted_extraction,
+                        calls=getattr(self, "_targeted_extraction_calls", {}),
+                        **(
+                            {"before_provider_call": before_provider_call}
+                            if before_provider_call and waiting_tail
+                            else {}
+                        ),
+                        max_calls=remaining_for_loop,
+                        deadline=deadline,
+                        release_persist=item.release_persist,
+                        release_context=item.release_context,
+                        release_source_text=item.release_source_text,
+                        release_source_retweet=item.release_source_retweet,
+                        release_reusable=item.release_reusable,
+                    )
+                    targeted_results.append(item_result)
+                    remaining_for_loop = max(
+                        0, remaining_for_loop - item_result.calls_made
+                    )
+            for (tid, tweet, post_types, release_persist), targeted in zip(item_meta, targeted_results):
                 if release_persist and "releases_updates" in post_types:
                     from core.classified_product_releases import selected_release_matches
 
@@ -5248,28 +5358,75 @@ class CycleRunner:
                         f"post_fetch.targeted_extraction_failed:{role}"
                         for role in targeted.failed_roles
                     )
-            if flag_result is not None and flag_result.degraded:
-                self._error_counts["classifier_flags_invalid"] += 1
-                self._errors.append(f"post_fetch.classifier_flags_invalid:{tid}")
-                if flag_result.dead_letter is not None:
-                    counters["flag_dead_letters"].append(flag_result.dead_letter)
 
-            if flag_result is not None and tid in actual_classification_ids:
-                counters["n_classifications_published"] = (
-                    counters.get("n_classifications_published", 0) + 1
-                )
+        # Phase 1: publish and mark every ready Stage 1 classification succeeded
+        # BEFORE targeted extraction runs, so a slow or interrupted extraction
+        # can never forfeit already-paid Stage 1 work.
+        ready_pairs = [
+            (tweet, result)
+            for tweet, result in zip(classification_tweets, results)
+            if "batch_wait_until" not in result
+        ]
+        published_for_targeted = _record_published_stage1(ready_pairs)
 
-        newly_failed += _finish_enrichment_stage(
-            post_ids=list(actual_classification_ids),
-            run_id=run_id,
-            stage="classification",
-            succeeded_ids=classification_succeeded,
-            error_code=classification_error_code,
-            error_codes=classification_errors,
-            cfg=enrichment_cfg,
-            called_ids=started_ids["classification"],
-            attempts_recorded=True,
+        if waiting_tail and waiting_tail_wait_until is not None and time.time() >= waiting_tail_wait_until:
+            flush_waiting_tail()
+            published_for_targeted.extend(flushed_tail_pairs)
+            flushed_tail_pairs.clear()
+
+        retry_pairs = []
+        for tweet in release_retry_tweets if classifier_profile == "deepseek_0731" else []:
+            tid = str(tweet["tweet_id"])
+            classification_publish_ids.add(tid)
+            result = {"valid": True, "by_brand": {}, "release_candidate": True}
+            retry_pairs.append((tweet, result))
+            published_results[tid] = (result, _ClassificationPublishOutcome(outcome="preserved"), 0)
+
+        # Phase 2: run targeted extractions with fresh Stage 1 posts ahead of
+        # older model-release retry carryovers, using bounded pure-HTTP
+        # concurrency in worker mode.
+        _run_targeted_batch(
+            published_for_targeted + retry_pairs,
+            before_provider_call=flush_waiting_tail if waiting_tail else None,
         )
+        if flushed_tail_pairs:
+            extra_pairs = list(flushed_tail_pairs)
+            flushed_tail_pairs.clear()
+            _run_targeted_batch(extra_pairs)
+
+        if waiting_tail:
+            if waiting_tail_wait_until is not None and time.time() >= waiting_tail_wait_until:
+                flush_waiting_tail()
+                if flushed_tail_pairs:
+                    extra_pairs = list(flushed_tail_pairs)
+                    flushed_tail_pairs.clear()
+                    _run_targeted_batch(extra_pairs)
+            else:
+                counters["classification_batch_waiting_ids"] = [t["tweet_id"] for t in waiting_tail]
+                counters["n_classification_batch_waiting"] = len(waiting_tail)
+                counters["classification_batch_wait_until"] = waiting_tail_wait_until
+                for pending in waiting_tail:
+                    pending_id = pending["tweet_id"]
+                    actual_classification_ids.discard(pending_id)
+                    classification_publish_ids.discard(pending_id)
+                    _release_enrichment_claim(pending_id, run_id=run_id)
+                waiting_tail.clear()
+
+        remaining_classification_ids = [
+            tid for tid in actual_classification_ids if tid not in finished_classification_ids
+        ]
+        if remaining_classification_ids:
+            newly_failed += _finish_enrichment_stage(
+                post_ids=remaining_classification_ids,
+                run_id=run_id,
+                stage="classification",
+                succeeded_ids=classification_succeeded,
+                error_code=classification_error_code,
+                error_codes=classification_errors,
+                cfg=enrichment_cfg,
+                called_ids=started_ids["classification"],
+                attempts_recorded=True,
+            )
 
         translation_succeeded: set[str] = set()
         bounded_translator_client = None

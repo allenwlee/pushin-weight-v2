@@ -142,33 +142,251 @@ class EnrichmentClaimBatch:
         return tuple(str(state.pk) for state in self.carryover_states)
 
 
-def _first_attempt_share(ordered, limit: int, now: datetime) -> list[PostEnrichmentState]:
-    """Reserve most slots for first classifications, keeping other due work moving."""
+def _hydrate_posts(states: list[PostEnrichmentState]) -> None:
+    """Attach Post rows via one bounded PK lookup instead of joining across the queue."""
+    if not states:
+        return
+    from core.models import Post
+
+    missing = [state for state in states if "post" not in state._state.fields_cache]
+    if not missing:
+        return
+    posts = Post.objects.in_bulk([state.post_id for state in missing])
+    for state in missing:
+        post = posts.get(state.post_id)
+        if post is not None:
+            state.post = post
+
+
+def _sort_newest(states: list[PostEnrichmentState]) -> list[PostEnrichmentState]:
+    """Match ORDER BY post.created_at DESC NULLS LAST, post_id DESC."""
+    by_id = sorted(states, key=lambda s: s.post_id, reverse=True)
+    with_ts = sorted(
+        (s for s in by_id if s.post.created_at is not None),
+        key=lambda s: s.post.created_at,
+        reverse=True,
+    )
+    without_ts = [s for s in by_id if s.post.created_at is None]
+    return with_ts + without_ts
+
+
+def _interleave_unique(primary: list[Any], secondary: list[Any], limit: int) -> list[Any]:
+    """Alternate two ordered lists (e.g. newest and oldest) without duplicates."""
+    out: list[Any] = []
+    seen: set[Any] = set()
+    i = j = 0
+    while len(out) < limit and (i < len(primary) or j < len(secondary)):
+        while i < len(primary):
+            item = primary[i]
+            i += 1
+            key = item.pk if hasattr(item, "pk") else item
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+                break
+        if len(out) >= limit:
+            break
+        while j < len(secondary):
+            item = secondary[j]
+            j += 1
+            key = item.pk if hasattr(item, "pk") else item
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+                break
+    return out
+
+
+def _select_other_candidates(
+    *,
+    cls_retry_qs,
+    trans_other_qs,
+    release_newest_qs,
+    release_oldest_qs,
+    limit: int,
+    newest_first: bool,
+    balanced_release: bool,
+    exclude_ids: set[str],
+) -> list[PostEnrichmentState]:
+    """Merge non-first-attempt due lanes using separate index-backed queries."""
     if limit <= 0:
         return []
-    first_due = (
-        Q(classification_attempts=0, source_collection_job_id__isnull=True)
-        & stage_due_q("classification", now)
-        & Q(Exists(PostBrand.objects.filter(post_id=OuterRef("post_id"))))
+    order_fields = (
+        (F("post__created_at").desc(nulls_last=True), "-post_id")
+        if newest_first
+        else ("created_at", "post_id")
     )
-    # Production allocations reserve 80% for first attempts and 20% for
-    # retries/translation. Small allocations retain at least one other slot.
+
+    def _fetch(qs, cap: int) -> list[PostEnrichmentState]:
+        if qs is None or cap <= 0:
+            return []
+        if exclude_ids:
+            qs = qs.exclude(pk__in=exclude_ids)
+        if newest_first:
+            qs = qs.select_related("post")
+        return list(qs.order_by(*order_fields)[:cap])
+
+    cls_rows = _fetch(cls_retry_qs, limit)
+    trans_rows = _fetch(trans_other_qs, limit)
+
+    if balanced_release and (release_newest_qs is not None or release_oldest_qs is not None):
+        rel_new = (
+            list(
+                release_newest_qs.exclude(pk__in=exclude_ids).order_by("-created_at", "-post_id")[
+                    :limit
+                ]
+            )
+            if release_newest_qs is not None
+            else []
+        )
+        rel_old = (
+            list(
+                release_oldest_qs.exclude(pk__in=exclude_ids).order_by("created_at", "post_id")[
+                    :limit
+                ]
+            )
+            if release_oldest_qs is not None
+            else []
+        )
+        rel_rows = _interleave_unique(rel_new, rel_old, limit)
+    elif newest_first:
+        rel_rows = _fetch(release_newest_qs, limit)
+    else:
+        rel_rows = _fetch(release_oldest_qs, limit)
+
+    non_release_by_pk: dict[str, PostEnrichmentState] = {}
+    for state in cls_rows + trans_rows:
+        non_release_by_pk.setdefault(str(state.pk), state)
+    non_release = (
+        _sort_newest(list(non_release_by_pk.values()))
+        if newest_first
+        else sorted(non_release_by_pk.values(), key=lambda s: (s.created_at, s.post_id))
+    )
+
+    if balanced_release and rel_rows and non_release and limit >= 2:
+        # Keep both classification retries and targeted release retries draining
+        # in carryover instead of letting one backlog starve the other.
+        rel_share = min(len(rel_rows), limit // 2)
+        non_rel_share = min(len(non_release), limit - rel_share)
+        selected = non_release[:non_rel_share] + rel_rows[:rel_share]
+        if len(selected) < limit:
+            seen = {str(s.pk) for s in selected}
+            for state in non_release[non_rel_share:] + rel_rows[rel_share:]:
+                if len(selected) >= limit:
+                    break
+                if str(state.pk) not in seen:
+                    seen.add(str(state.pk))
+                    selected.append(state)
+        return selected[:limit]
+
+    merged_by_pk: dict[str, PostEnrichmentState] = {}
+    for state in non_release + rel_rows:
+        merged_by_pk.setdefault(str(state.pk), state)
+    if balanced_release and rel_rows and not non_release:
+        return rel_rows[:limit]
+    merged = (
+        _sort_newest(list(merged_by_pk.values()))
+        if newest_first
+        else sorted(merged_by_pk.values(), key=lambda s: (s.created_at, s.post_id))
+    )
+    return merged[:limit]
+
+
+def _first_attempt_share_decomposed(
+    *,
+    cls_first_qs,
+    cls_retry_qs,
+    trans_qs,
+    trans_other_qs,
+    release_newest_qs,
+    release_oldest_qs,
+    limit: int,
+    now: datetime,
+    newest_first: bool = False,
+    balanced_release: bool = False,
+    exclude_ids: set[str] | None = None,
+) -> list[PostEnrichmentState]:
+    """Reserve most slots for first classifications without OR/exclude full scans."""
+    if limit <= 0:
+        return []
+    excluded = set(exclude_ids or ())
+    order_fields = (
+        (F("post__created_at").desc(nulls_last=True), "-post_id")
+        if newest_first
+        else ("created_at", "post_id")
+    )
     other_limit = max(1, limit // 5) if limit > 1 else 0
-    first = list(ordered.filter(first_due)[: limit - other_limit])
-    other_due = ordered.exclude(first_due)
-    other = list(other_due[:other_limit])
-    if other_limit >= 2 and (len(first) == limit - other_limit or len(other) == other_limit) and not any(
-        stage_is_due(state, "translation", now) for state in first + other
+    first_limit = limit - other_limit
+
+    first_base = cls_first_qs.exclude(pk__in=excluded) if excluded else cls_first_qs
+    if newest_first:
+        first_base = first_base.select_related("post")
+    first = list(first_base.order_by(*order_fields)[:first_limit])
+    excluded.update(str(s.pk) for s in first)
+
+    other = _select_other_candidates(
+        cls_retry_qs=cls_retry_qs,
+        trans_other_qs=trans_other_qs,
+        release_newest_qs=release_newest_qs,
+        release_oldest_qs=release_oldest_qs,
+        limit=other_limit,
+        newest_first=newest_first,
+        balanced_release=balanced_release,
+        exclude_ids=excluded,
+    )
+    excluded.update(str(s.pk) for s in other)
+
+    if (
+        trans_qs is not None
+        and other_limit >= 2
+        and (len(first) == first_limit or len(other) == other_limit)
+        and not any(stage_is_due(state, "translation", now) for state in first + other)
     ):
-        requested = ordered.filter(stage_due_q("translation", now)).annotate(first_due=first_due).first()
+        req_qs = trans_qs.exclude(pk__in=excluded) if excluded else trans_qs
+        if newest_first:
+            req_qs = req_qs.select_related("post")
+        requested = req_qs.order_by(*order_fields).first()
         if requested is not None:
-            lane = first if requested.first_due else other
+            is_first_due = (
+                requested.classification_attempts == 0
+                and requested.source_collection_job_id is None
+                and stage_is_due(requested, "classification", now)
+                and PostBrand.objects.filter(post_id=requested.post_id).exists()
+            )
+            lane = first if is_first_due else other
             if lane:
+                excluded.discard(str(lane[-1].pk))
                 lane[-1] = requested
+                excluded.add(str(requested.pk))
+
     selected = first + other
     remaining = limit - len(selected)
-    if remaining:
-        selected += list(ordered.exclude(pk__in=[s.pk for s in selected])[:remaining])
+    if remaining > 0:
+        extra_first_base = cls_first_qs.exclude(pk__in=excluded) if excluded else cls_first_qs
+        if newest_first:
+            extra_first_base = extra_first_base.select_related("post")
+        extra_first = list(extra_first_base.order_by(*order_fields)[:remaining])
+        excluded.update(str(s.pk) for s in extra_first)
+        extra_other = _select_other_candidates(
+            cls_retry_qs=cls_retry_qs,
+            trans_other_qs=trans_other_qs,
+            release_newest_qs=release_newest_qs,
+            release_oldest_qs=release_oldest_qs,
+            limit=remaining,
+            newest_first=newest_first,
+            balanced_release=balanced_release,
+            exclude_ids=excluded,
+        )
+        if balanced_release and not extra_first:
+            extra = extra_other[:remaining]
+        else:
+            extra_by_pk = {str(s.pk): s for s in extra_first + extra_other}
+            extra = (
+                _sort_newest(list(extra_by_pk.values()))
+                if newest_first
+                else sorted(extra_by_pk.values(), key=lambda s: (s.created_at, s.post_id))
+            )[:remaining]
+        selected.extend(extra)
     return selected
 
 
@@ -187,72 +405,88 @@ def claim_enrichment_states(
     if post_ids is not None and not post_ids:
         return EnrichmentClaimBatch()
     now = now or timezone.now()
-    available = (
-        Q(claim_expires_at__isnull=True) | Q(claim_expires_at__lte=now)
-    )
-    if source_collection_job_id is None:
-        # A reader can request a translation even when a historical job owns
-        # classification. Never claim that job's classification here.
-        available &= Q(source_collection_job_id__isnull=True) | stage_due_q("translation", now)
-    else:
-        available &= Q(source_collection_job_id=source_collection_job_id)
+    base_available = Q(claim_expires_at__isnull=True) | Q(claim_expires_at__lte=now)
     if post_ids is not None:
-        available &= Q(post_id__in=post_ids)
-    if source_collection_job_id is not None:
-        # Historical jobs own request/replay timing in their collection budget.
-        # Reusing a saved paid reply must not wait for the scheduled retry lane.
-        due = (Q(translation_requested=True, translation_status="pending")
-               | Q(classification_status="pending"))
-    else:
-        due = scheduled_due_q(now)
-        if include_targeted_release:
-            release_due = TargetedExtractionState.objects.filter(
-                post_id=OuterRef("post_id"), role="model_release_extraction",
-                prompt_version="model-release-extraction-v2", attempts__lt=cfg.max_attempts,
-            ).filter(targeted_release_due_q(now))
-            due |= Q(Exists(release_due), classification_status="succeeded", source_collection_job_id__isnull=True)
+        base_available &= Q(post_id__in=post_ids)
     quarantined = 0
     with transaction.atomic():
-        # Historical batches retain their paid reply after a worker lease
-        # expires. Exclude those posts from the ordinary queue before slicing,
-        # otherwise a full page of pending batches could starve live work.
-        if source_collection_job_id is None and PostEnrichmentState.objects.filter(
-            available, source_collection_job_id__isnull=False,
-        ).exists():
-            outstanding = OriginalContentCall.objects.filter(
-                provider_batch__isnull=False, stage="translation", import_state="pending",
-                state__in=("reserved", "sent", "ambiguous", "completed"),
-                member_post_ids__contains=Func(
-                    OuterRef("post_id"), template="ARRAY[%(expressions)s]",
-                    output_field=ArrayField(CharField(max_length=128)),
-                ),
+        if source_collection_job_id is not None:
+            # Historical jobs own request/replay timing in their collection budget.
+            # Reusing a saved paid reply must not wait for the scheduled retry lane.
+            due = (
+                Q(translation_requested=True, translation_status="pending")
+                | Q(classification_status="pending")
             )
-            blocked = Exists(outstanding.exclude(state="completed")) | (
-                ~Q(translation_error_code=HISTORICAL_SCRIPT_DEMAND) & Q(Exists(outstanding))
-            )
-            available &= ~(Q(source_collection_job_id__isnull=False) & blocked)
-        # A crashed final attempt still terminates on the next claim. Retain
-        # its diagnostic cause; never substitute queue age for that cause.
-        if source_collection_job_id is None:
-            exhausted = (
-                PostEnrichmentState.objects.select_for_update(skip_locked=True)
-                .filter(
-                    available,
-                    Q(
-                        translation_status="pending", translation_requested=True,
-                        translation_attempts__gte=cfg.max_attempts,
-                    )
-                    | Q(
-                        source_collection_job_id__isnull=True, classification_status="pending",
-                        classification_attempts__gte=cfg.max_attempts,
-                    ),
-                )
+            eligible = (
+                PostEnrichmentState.objects.select_for_update(skip_locked=True, of=("self",))
+                .select_related("post")
+                .filter(base_available, source_collection_job_id=source_collection_job_id)
+                .filter(due)
                 .order_by("post_id")
             )
-            exhausted = list(exhausted)
-            blocked = _outstanding_historical_translations(exhausted)
+            current = []
+            carryover = list(
+                eligible[: min(cfg.claim_per_cycle, cfg.carryover_claim_per_cycle)]
+            )
+        else:
+            # Check requested translations once so the common 0-row case skips
+            # every translation scan and avoids scanning 400k+ unrequested rows.
+            has_requested_translation = PostEnrichmentState.objects.filter(
+                base_available,
+                translation_requested=True,
+                translation_status="pending",
+            ).exists()
+            trans_available = base_available
+            if has_requested_translation and PostEnrichmentState.objects.filter(
+                base_available,
+                translation_requested=True,
+                translation_status="pending",
+                source_collection_job_id__isnull=False,
+            ).exists():
+                outstanding = OriginalContentCall.objects.filter(
+                    provider_batch__isnull=False, stage="translation", import_state="pending",
+                    state__in=("reserved", "sent", "ambiguous", "completed"),
+                    member_post_ids__contains=Func(
+                        OuterRef("post_id"), template="ARRAY[%(expressions)s]",
+                        output_field=ArrayField(CharField(max_length=128)),
+                    ),
+                )
+                blocked = Exists(outstanding.exclude(state="completed")) | (
+                    ~Q(translation_error_code=HISTORICAL_SCRIPT_DEMAND) & Q(Exists(outstanding))
+                )
+                trans_available = base_available & ~(Q(source_collection_job_id__isnull=False) & blocked)
+
+            # A crashed final attempt still terminates on the next claim. Split
+            # classification and translation queries so Postgres uses idx_pes_classify_due
+            # without scanning unrequested pending translations.
+            exhausted_by_pk: dict[str, PostEnrichmentState] = {}
+            for state in (
+                PostEnrichmentState.objects.select_for_update(skip_locked=True)
+                .filter(
+                    base_available,
+                    source_collection_job_id__isnull=True,
+                    classification_status="pending",
+                    classification_attempts__gte=cfg.max_attempts,
+                )
+                .order_by("post_id")
+            ):
+                exhausted_by_pk[str(state.pk)] = state
+            if has_requested_translation:
+                for state in (
+                    PostEnrichmentState.objects.select_for_update(skip_locked=True)
+                    .filter(
+                        trans_available,
+                        translation_status="pending",
+                        translation_requested=True,
+                        translation_attempts__gte=cfg.max_attempts,
+                    )
+                    .order_by("post_id")
+                ):
+                    exhausted_by_pk[str(state.pk)] = state
+            exhausted = [exhausted_by_pk[pk] for pk in sorted(exhausted_by_pk)]
+            blocked_hist = _outstanding_historical_translations(exhausted)
             for state in exhausted:
-                if str(state.pk) in blocked and state.source_collection_job_id:
+                if str(state.pk) in blocked_hist and state.source_collection_job_id:
                     continue
                 for stage in STAGES:
                     if (
@@ -269,72 +503,196 @@ def claim_enrichment_states(
                     quarantined += 1
                 state.save()
 
-        # Lease only the queue entry. Locking the joined post also blocks
-        # foreign-key checks when a reader requests commentary for it.
-        eligible = (
-            PostEnrichmentState.objects.select_for_update(skip_locked=True, of=("self",))
-            .select_related("post")
-            .filter(
-                available,
-                due,
+            has_brand = Exists(PostBrand.objects.filter(post_id=OuterRef("post_id")))
+            cls_due = stage_due_q("classification", now)
+            base_locked = PostEnrichmentState.objects.select_for_update(
+                skip_locked=True, of=("self",)
             )
-            .order_by("created_at", "post_id")
-        )
-        current, carryover = [], []
-        if source_collection_job_id is not None:
-            carryover = list(
-                eligible.order_by("post_id")[
-                    : min(cfg.claim_per_cycle, cfg.carryover_claim_per_cycle)
-                ]
-            )
-        elif fair_queue:
-            cutoff = now - timedelta(minutes=cfg.fresh_minutes)
-            fresh = eligible.filter(created_at__gte=cutoff)
-            newest_count = (cfg.fresh_batch_size + 1) // 2
-            newest = _first_attempt_share(
-                fresh.order_by(F("post__created_at").desc(nulls_last=True), "-post_id"),
-                newest_count, now,
-            )
-            oldest = _first_attempt_share(
-                fresh.exclude(pk__in=[state.pk for state in newest]),
-                cfg.fresh_batch_size - len(newest), now,
-            )
-            current = newest + oldest
-            carryover = _first_attempt_share(
-                eligible.filter(created_at__lt=cutoff),
-                cfg.batch_size - cfg.fresh_batch_size, now,
-            )
-            remainder = cfg.batch_size - len(current) - len(carryover)
-            if remainder:
-                selected = [s.pk for s in current + carryover]
-                for state in _first_attempt_share(eligible.exclude(pk__in=selected), remainder, now):
-                    (current if state.created_at >= cutoff else carryover).append(state)
-        elif prefer_created_before is None:
-            carryover = list(
-                eligible[: min(cfg.claim_per_cycle, cfg.carryover_claim_per_cycle)]
-            )
-        else:
-            # Retain collection's current/carryover reporting contract. Only
-            # the independent worker uses the fresh/backlog allocation.
-            carryover = list(
-                eligible.filter(created_at__lt=prefer_created_before)[
-                    : cfg.carryover_claim_per_cycle
-                ]
-            )
-            current = list(
-                eligible.filter(created_at__gte=prefer_created_before)[
-                    : min(
-                        cfg.current_cycle_claim_per_cycle,
-                        cfg.claim_per_cycle - len(carryover),
+            cls_first_qs = base_locked.filter(
+                base_available,
+                source_collection_job_id__isnull=True,
+                classification_attempts=0,
+            ).filter(cls_due, has_brand)
+            cls_retry_qs = base_locked.filter(
+                base_available,
+                source_collection_job_id__isnull=True,
+                classification_attempts__gt=0,
+            ).filter(cls_due, has_brand)
+
+            trans_qs = None
+            trans_other_qs = None
+            if has_requested_translation:
+                trans_qs = base_locked.filter(trans_available).filter(
+                    stage_due_q("translation", now)
+                )
+                first_due_q = (
+                    Q(classification_attempts=0, source_collection_job_id__isnull=True)
+                    & cls_due
+                    & Q(has_brand)
+                )
+                trans_other_qs = trans_qs.exclude(first_due_q)
+
+            release_newest_qs = None
+            release_oldest_qs = None
+            if include_targeted_release:
+                # Start from TargetedExtractionState (idx_target_extract_due) instead
+                # of scanning 1M+ succeeded PostEnrichmentState rows with EXISTS().
+                tes_qs = TargetedExtractionState.objects.filter(
+                    role="model_release_extraction",
+                    prompt_version="model-release-extraction-v2",
+                    attempts__lt=cfg.max_attempts,
+                ).filter(targeted_release_due_q(now))
+                if post_ids is not None:
+                    tes_qs = tes_qs.filter(post_id__in=post_ids)
+                pool_size = max(cfg.batch_size * 2, 200)
+                newest_release_ids = list(
+                    tes_qs.order_by("-created_at", "-post_id").values_list("post_id", flat=True)[
+                        :pool_size
+                    ]
+                )
+                if len(newest_release_ids) < pool_size:
+                    oldest_release_ids = list(reversed(newest_release_ids))
+                else:
+                    oldest_release_ids = list(
+                        tes_qs.order_by("created_at", "post_id").values_list("post_id", flat=True)[
+                            :pool_size
+                        ]
                     )
+                if newest_release_ids:
+                    release_newest_qs = base_locked.filter(
+                        base_available,
+                        post_id__in=newest_release_ids,
+                        classification_status="succeeded",
+                        source_collection_job_id__isnull=True,
+                    )
+                if oldest_release_ids:
+                    release_oldest_qs = base_locked.filter(
+                        base_available,
+                        post_id__in=oldest_release_ids,
+                        classification_status="succeeded",
+                        source_collection_job_id__isnull=True,
+                    )
+
+            def _slice_time(qs, *, gte=None, lt=None):
+                if qs is None:
+                    return None
+                if gte is not None:
+                    qs = qs.filter(created_at__gte=gte)
+                if lt is not None:
+                    qs = qs.filter(created_at__lt=lt)
+                return qs
+
+            current, carryover = [], []
+            if fair_queue:
+                cutoff = now - timedelta(minutes=cfg.fresh_minutes)
+                newest_count = (cfg.fresh_batch_size + 1) // 2
+                newest = _first_attempt_share_decomposed(
+                    cls_first_qs=_slice_time(cls_first_qs, gte=cutoff),
+                    cls_retry_qs=_slice_time(cls_retry_qs, gte=cutoff),
+                    trans_qs=_slice_time(trans_qs, gte=cutoff),
+                    trans_other_qs=_slice_time(trans_other_qs, gte=cutoff),
+                    release_newest_qs=_slice_time(release_newest_qs, gte=cutoff),
+                    release_oldest_qs=_slice_time(release_oldest_qs, gte=cutoff),
+                    limit=newest_count,
+                    now=now,
+                    newest_first=True,
+                )
+                selected_ids = {str(state.pk) for state in newest}
+                oldest = _first_attempt_share_decomposed(
+                    cls_first_qs=_slice_time(cls_first_qs, gte=cutoff),
+                    cls_retry_qs=_slice_time(cls_retry_qs, gte=cutoff),
+                    trans_qs=_slice_time(trans_qs, gte=cutoff),
+                    trans_other_qs=_slice_time(trans_other_qs, gte=cutoff),
+                    release_newest_qs=_slice_time(release_newest_qs, gte=cutoff),
+                    release_oldest_qs=_slice_time(release_oldest_qs, gte=cutoff),
+                    limit=cfg.fresh_batch_size - len(newest),
+                    now=now,
+                    exclude_ids=selected_ids,
+                )
+                current = newest + oldest
+                selected_ids.update(str(state.pk) for state in oldest)
+                carryover = _first_attempt_share_decomposed(
+                    cls_first_qs=_slice_time(cls_first_qs, lt=cutoff),
+                    cls_retry_qs=_slice_time(cls_retry_qs, lt=cutoff),
+                    trans_qs=_slice_time(trans_qs, lt=cutoff),
+                    trans_other_qs=_slice_time(trans_other_qs, lt=cutoff),
+                    release_newest_qs=_slice_time(release_newest_qs, lt=cutoff),
+                    release_oldest_qs=_slice_time(release_oldest_qs, lt=cutoff),
+                    limit=cfg.batch_size - cfg.fresh_batch_size,
+                    now=now,
+                    balanced_release=include_targeted_release,
+                    exclude_ids=selected_ids,
+                )
+                selected_ids.update(str(state.pk) for state in carryover)
+                remainder = cfg.batch_size - len(current) - len(carryover)
+                if remainder > 0:
+                    extra = _first_attempt_share_decomposed(
+                        cls_first_qs=cls_first_qs,
+                        cls_retry_qs=cls_retry_qs,
+                        trans_qs=trans_qs,
+                        trans_other_qs=trans_other_qs,
+                        release_newest_qs=release_newest_qs,
+                        release_oldest_qs=release_oldest_qs,
+                        limit=remainder,
+                        now=now,
+                        balanced_release=include_targeted_release,
+                        exclude_ids=selected_ids,
+                    )
+                    for state in extra:
+                        (current if state.created_at >= cutoff else carryover).append(state)
+            else:
+                def _select_fifo(limit: int, *, gte=None, lt=None, exclude: set[str] | None = None):
+                    if limit <= 0:
+                        return []
+                    excl = exclude or set()
+                    cls_f = _slice_time(cls_first_qs, gte=gte, lt=lt)
+                    if excl:
+                        cls_f = cls_f.exclude(pk__in=excl)
+                    first_rows = list(cls_f.order_by("created_at", "post_id")[:limit])
+                    other_rows = _select_other_candidates(
+                        cls_retry_qs=_slice_time(cls_retry_qs, gte=gte, lt=lt),
+                        trans_other_qs=_slice_time(trans_other_qs, gte=gte, lt=lt),
+                        release_newest_qs=_slice_time(release_newest_qs, gte=gte, lt=lt),
+                        release_oldest_qs=_slice_time(release_oldest_qs, gte=gte, lt=lt),
+                        limit=limit,
+                        newest_first=False,
+                        balanced_release=False,
+                        exclude_ids=excl,
+                    )
+                    merged = {str(s.pk): s for s in first_rows + other_rows}
+                    return sorted(merged.values(), key=lambda s: (s.created_at, s.post_id))[:limit]
+
+                if prefer_created_before is None:
+                    carryover = _select_fifo(
+                        min(cfg.claim_per_cycle, cfg.carryover_claim_per_cycle)
+                    )
+                else:
+                    # Retain collection's current/carryover reporting contract. Only
+                    # the independent worker uses the fresh/backlog allocation.
+                    carryover = _select_fifo(
+                        cfg.carryover_claim_per_cycle,
+                        lt=prefer_created_before,
+                    )
+                    current = _select_fifo(
+                        min(
+                            cfg.current_cycle_claim_per_cycle,
+                            cfg.claim_per_cycle - len(carryover),
+                        ),
+                        gte=prefer_created_before,
+                        exclude={str(s.pk) for s in carryover},
+                    )
+            # Recheck after locking the selected state rows. A reservation that
+            # committed after the initial query must win before we issue a claim.
+            blocked_hist = _outstanding_historical_translations(current + carryover)
+            if blocked_hist:
+                current = [
+                    s for s in current if not (s.source_collection_job_id and str(s.pk) in blocked_hist)
                 ]
-            )
-        # Recheck after locking the selected state rows. A reservation that
-        # committed after the initial query must win before we issue a claim.
-        if source_collection_job_id is None:
-            blocked = _outstanding_historical_translations(current + carryover)
-            current = [s for s in current if not (s.source_collection_job_id and str(s.pk) in blocked)]
-            carryover = [s for s in carryover if not (s.source_collection_job_id and str(s.pk) in blocked)]
+                carryover = [
+                    s for s in carryover if not (s.source_collection_job_id and str(s.pk) in blocked_hist)
+                ]
+            _hydrate_posts(current + carryover)
+
         for state in current + carryover:
             state.claim_owner = f"enrichment:{run_id}"[:128]
             state.claim_run_id = str(run_id)[:128]

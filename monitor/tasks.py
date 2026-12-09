@@ -112,6 +112,39 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
 
 
 @shared_task(
+    name="monitor.tasks.drain_product_release_detections",
+    bind=False,
+    autoretry_for=(),
+    max_retries=0,
+    ignore_result=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    soft_time_limit=50,
+    time_limit=60,
+)
+def drain_product_release_detections(*, identity_retry: int = 0) -> dict[str, object]:
+    """Drain due saved Pulse release detections without waiting on HF/metrics."""
+    from django.conf import settings
+
+    if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
+        return {"status": "disabled"}
+    from core.product_release_acquisition import dispatch_detection_drain
+    from monitor.pulse_processing import process_saved_findings
+
+    detection = process_saved_findings(limit=50, max_seconds=25)
+    delays = (5, 15, 30)
+    if detection.get("status") == "busy" and 0 <= identity_retry < len(delays):
+        dispatch_detection_drain(
+            countdown=delays[identity_retry], identity_retry=identity_retry + 1
+        )
+    elif detection.get("due_remaining") and (
+        detection.get("processed") or detection.get("failed")
+    ):
+        dispatch_detection_drain()
+    return {"status": "processed", "detection": detection}
+
+
+@shared_task(
     name="monitor.tasks.recover_due_product_releases",
     bind=False,
     autoretry_for=(),
@@ -152,9 +185,16 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         recover_release_projection_followups,
     )
 
-    # Leave the existing task's soft limit room to report results and release locks.
-    metric_deadline = monotonic() + 100
+    # Cap acquisition/reconciliation steps at 85s and chart metrics at 100s so
+    # the task finishes cleanly with headroom before soft_time_limit=110 / SIGKILL=120.
+    started_at = monotonic()
+    work_deadline = started_at + 85
+    metric_deadline = started_at + 100
+    budget_deferred = False
     scope = {"dossier_ids": dossier_ids} if dossier_ids is not None else {}
+
+    def _work_remaining() -> float:
+        return work_deadline - monotonic()
 
     try:
         from monitor.pulse_processing import process_saved_findings
@@ -164,46 +204,78 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         logger.exception("Release detection recovery failed; later wake-up can retry")
         detection = {"status": "error"}
 
-    try:
-        mapping_reconciliation = drain_mapping_reconciliations(limit=10, page_size=25, max_seconds=15)
-    except Exception:
-        logger.exception("Release mapping reconciliation failed; later wake-up can retry")
-        mapping_reconciliation = {"status": "error"}
+    mapping_budget = min(15, int(_work_remaining()))
+    if mapping_budget >= 2:
+        try:
+            mapping_reconciliation = drain_mapping_reconciliations(
+                limit=10, page_size=25, max_seconds=mapping_budget,
+            )
+        except Exception:
+            logger.exception("Release mapping reconciliation failed; later wake-up can retry")
+            mapping_reconciliation = {"status": "error"}
+    else:
+        budget_deferred = True
+        mapping_reconciliation = {"status": "deferred"}
 
-    try:
-        source_detection = drain_observations(limit=25, max_seconds=15)
-    except Exception:
-        logger.exception("Source release detection recovery failed; later wake-up can retry")
-        source_detection = {"status": "error"}
+    source_budget = min(15, int(_work_remaining()))
+    if source_budget >= 2:
+        try:
+            source_detection = drain_observations(limit=25, max_seconds=source_budget)
+        except Exception:
+            logger.exception("Source release detection recovery failed; later wake-up can retry")
+            source_detection = {"status": "error"}
+    else:
+        budget_deferred = True
+        source_detection = {"status": "deferred"}
 
-    try:
-        registrations = recover_release_registrations(limit=25)
-    except Exception:
-        logger.exception("Release registration recovery failed; later wake-up can retry")
-        registrations = {"status": "error"}
+    if _work_remaining() >= 5:
+        try:
+            registrations = recover_release_registrations(limit=25)
+        except Exception:
+            logger.exception("Release registration recovery failed; later wake-up can retry")
+            registrations = {"status": "error"}
+    else:
+        budget_deferred = True
+        registrations = {"status": "deferred"}
 
-    try:
-        projections = recover_release_projection_followups(limit=25)
-    except Exception:
-        logger.exception("Release measurement follow-up failed; later wake-up can retry")
-        projections = {"status": "error"}
+    if _work_remaining() >= 5:
+        try:
+            projections = recover_release_projection_followups(limit=25)
+        except Exception:
+            logger.exception("Release measurement follow-up failed; later wake-up can retry")
+            projections = {"status": "error"}
+    else:
+        budget_deferred = True
+        projections = {"status": "deferred"}
 
-    try:
-        projection_drain = drain_pending_release_projections(limit=10)
-    except Exception:
-        logger.exception("Release numeric projection drain failed; later wake-up can retry")
-        projection_drain = {"status": "error"}
+    if _work_remaining() >= 5:
+        try:
+            projection_drain = drain_pending_release_projections(limit=10)
+        except Exception:
+            logger.exception("Release numeric projection drain failed; later wake-up can retry")
+            projection_drain = {"status": "error"}
+    else:
+        budget_deferred = True
+        projection_drain = {"status": "deferred"}
 
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
-        try:
-            result = drain_due_hf_acquisitions(client=client, limit=3, execute=True)
-        except SoftTimeLimitExceeded:
-            raise
-        except Exception:
-            # Like every sibling step: one failed acquisition drain must not stop the
-            # chart metrics, the retry wake-up or the recovery dispatch below.
-            logger.exception("HF acquisition drain failed; next harvest can retry")
-            result = {"status": "error", "jobs": []}
+        hf_remaining = _work_remaining()
+        if hf_remaining >= 5:
+            hf_budget = min(25.0, hf_remaining)
+            try:
+                result = drain_due_hf_acquisitions(
+                    client=client, limit=3, execute=True, max_seconds=hf_budget,
+                )
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception:
+                # Like every sibling step: one failed acquisition drain must not stop the
+                # chart metrics, the retry wake-up or the recovery dispatch below.
+                logger.exception("HF acquisition drain failed; next harvest can retry")
+                result = {"status": "error", "jobs": []}
+        else:
+            budget_deferred = True
+            result = {"status": "deferred", "jobs": [], "provider_calls": 0}
         remaining = min(10, int(metric_deadline - monotonic()))
         can_collect = detection.get("status") in {"running", "uncontrolled"}
         chart_metrics = {"status": "deferred", "requests": 0}
@@ -244,7 +316,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         and chart_metrics.get("status") == "deferred" and not retry_at
     )
     if not delayed and (detection_progress or source_progress or projection_progress
-                        or mapping_progress or chart_metrics.get("fresh_due_remaining")
+                        or mapping_progress or budget_deferred
+                        or chart_metrics.get("fresh_due_remaining")
                         or chart_metrics.get("fresh_publisher_progress")
                         or (chart_deferred and _fresh_exact_release_capture(result))):
         # Keep a fresh, productive source on its own turn. Unrelated backlog

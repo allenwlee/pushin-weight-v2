@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import threading
@@ -10,11 +11,42 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections
+from django.db.models import F, Q
 
 from monitor.cycle import CycleRunner
 from monitor.enrichment_budget import config_fingerprint
 from scripts.database_lock import DatabaseLockError
 from x_monitor.config import load_config
+
+logger = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_SECONDS = 600
+
+
+def emit_enrichment_queue_heartbeat() -> dict[str, int]:
+    """Emit one lightweight index-backed depth snapshot for the 3 enrichment queues."""
+    from core.models import (
+        PostEnrichmentState,
+        ProductReleaseDetectionState,
+        TargetedExtractionState,
+    )
+    from core.product_release_detection_queue import MAX_ATTEMPTS as DETECTION_MAX_ATTEMPTS
+
+    counts = {
+        "stage1_pending": PostEnrichmentState.objects.filter(
+            classification_status="pending", source_collection_job_id__isnull=True
+        ).count(),
+        "mre_pending": TargetedExtractionState.objects.filter(
+            role="model_release_extraction",
+            prompt_version="model-release-extraction-v2",
+            status__in=["pending", "failed"],
+        ).count(),
+        "pulse_detection_pending": ProductReleaseDetectionState.objects.filter(
+            Q(completed_at__isnull=True) | Q(completed_at__lt=F("requested_at")),
+            attempts__lt=DETECTION_MAX_ATTEMPTS,
+        ).count(),
+    }
+    logger.info("enrichment_queue_heartbeat %s", json.dumps(counts, sort_keys=True))
+    return counts
 
 
 class Command(BaseCommand):
@@ -64,6 +96,18 @@ class Command(BaseCommand):
             for signum in (signal.SIGTERM, signal.SIGINT):
                 previous[signum] = signal.signal(signum, lambda *_: stopped.set())
         batches = 0
+        next_heartbeat_at = 0.0
+
+        def maybe_emit_heartbeat() -> None:
+            nonlocal next_heartbeat_at
+            now_mono = time.monotonic()
+            if now_mono < next_heartbeat_at:
+                return
+            next_heartbeat_at = now_mono + HEARTBEAT_INTERVAL_SECONDS
+            try:
+                emit_enrichment_queue_heartbeat()
+            except Exception:
+                logger.warning("enrichment_queue_heartbeat failed", exc_info=True)
         try:
             self.stdout.write(
                 json.dumps(
@@ -84,6 +128,7 @@ class Command(BaseCommand):
             )
             while not stopped.is_set():
                 if not control.provider_calls_active:
+                    maybe_emit_heartbeat()
                     stopped.wait(control.poll_seconds)
                     continue
                 from x_monitor.reattribute import (
@@ -119,6 +164,7 @@ class Command(BaseCommand):
                 )
                 batches += 1
                 self.stdout.write(json.dumps(result, sort_keys=True, default=str))
+                maybe_emit_heartbeat()
                 close_old_connections()
                 reason = result.get("enrichment_stop_reason")
                 if reason and reason not in {

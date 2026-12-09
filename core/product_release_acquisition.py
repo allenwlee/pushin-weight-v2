@@ -17,7 +17,8 @@ def _dispatch_if_enabled(job):
         transaction.on_commit(lambda: _dispatch_if_enabled(job))
         return
     if job.last_success_id and not job.runs.filter(
-        scopes__scope_kind="numeric_projection", scopes__outcome="pending"
+        scopes__scope_kind__in=("numeric_projection", "release_integration"),
+        scopes__outcome="pending",
     ).exists():
         return
     try:
@@ -49,9 +50,9 @@ def queue_after_commit(claim_id, *, provider="hf", exact_only=False):
                 claim = EventDossierClaim.objects.select_related("event_dossier_source__post", "source_archive").get(pk=claim_id)
                 if not _source_bound_hf_repo(claim):
                     return
-            job = (queue_github_repository(claim_id) if provider == "github"
-                   else queue_hf_name_search(claim_id, exact_only=True) if exact_only
-                   else queue_hf_name_search(claim_id))
+            job = (queue_github_repository(claim_id, defer_integration=True) if provider == "github"
+                   else queue_hf_name_search(claim_id, exact_only=True, defer_integration=True) if exact_only
+                   else queue_hf_name_search(claim_id, defer_integration=True))
         except Exception:  # Preserve committed collection evidence; recovery can retry.
             logging.getLogger(__name__).exception(
                 "Release acquisition registration failed for claim %s; recovery sweep can retry",
@@ -86,6 +87,34 @@ def dispatch_due_recovery(*, countdown=None, identity_retry=0, dossier_ids=None)
         except Exception:
             logging.getLogger(__name__).exception(
                 "Release acquisition recovery dispatch failed; a later harvest can retry"
+            )
+
+    transaction.on_commit(dispatch)
+    return {"status": "scheduled"}
+
+
+def dispatch_detection_drain(*, countdown=None, identity_retry=0):
+    """Wake the lightweight DB-only Pulse detection drain task after commit."""
+    import logging
+
+    from django.conf import settings
+    from django.db import transaction
+
+    if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
+        return {"status": "disabled"}
+
+    def dispatch():
+        try:
+            from monitor.tasks import drain_product_release_detections
+
+            arguments = {"identity_retry": identity_retry} if identity_retry else {}
+            options = {"kwargs": arguments} if arguments else {}
+            drain_product_release_detections.apply_async(
+                queue="trend-narratives", retry=False, countdown=countdown, **options,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Release detection drain dispatch failed; a later batch can retry"
             )
 
     transaction.on_commit(dispatch)
@@ -792,7 +821,8 @@ def _integrate_acquisition_run(run_id):
                                 import logging
 
                                 try:
-                                    parent_job = queue_hf_lineage_parent(parent_claim.pk, observation.pk)
+                                    with transaction.atomic():
+                                        parent_job = queue_hf_lineage_parent(parent_claim.pk, observation.pk)
                                     if parent_job is not None:
                                         _dispatch_if_enabled(parent_job)
                                 except Exception:
@@ -825,7 +855,8 @@ def _integrate_acquisition_run(run_id):
                     import logging
 
                     try:
-                        followup = queue_hf_expanded_capture(captured_claim.pk, observation.pk)
+                        with transaction.atomic():
+                            followup = queue_hf_expanded_capture(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(followup)
                     except Exception:
                         totals["registration_failures"] += 1
@@ -835,7 +866,8 @@ def _integrate_acquisition_run(run_id):
                     try:
                         from core.product_release_hf_collection import queue_collection
 
-                        collection_job = queue_collection(captured_claim.pk, observation.pk)
+                        with transaction.atomic():
+                            collection_job = queue_collection(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(collection_job)
                     except Exception:
                         totals["registration_failures"] += 1
@@ -845,7 +877,8 @@ def _integrate_acquisition_run(run_id):
                     try:
                         from core.product_release_hf_card import queue_card
 
-                        card_job = queue_card(captured_claim.pk, observation.pk)
+                        with transaction.atomic():
+                            card_job = queue_card(captured_claim.pk, observation.pk)
                         if card_job is not None:
                             _dispatch_if_enabled(card_job)
                     except Exception:
@@ -857,7 +890,8 @@ def _integrate_acquisition_run(run_id):
                     import logging
 
                     try:
-                        followup = queue_hf_search_hit(captured_claim.pk, observation.pk)
+                        with transaction.atomic():
+                            followup = queue_hf_search_hit(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(followup)
                     except Exception:
                         totals["registration_failures"] += 1
@@ -883,7 +917,8 @@ def _integrate_acquisition_run(run_id):
                 import logging
 
                 try:
-                    publisher_job = queue_hf_publisher_socials(link.claim_id, observation.pk)
+                    with transaction.atomic():
+                        publisher_job = queue_hf_publisher_socials(link.claim_id, observation.pk)
                     _dispatch_if_enabled(publisher_job)
                 except Exception:
                     totals["registration_failures"] += 1
@@ -945,6 +980,13 @@ def _integrate_acquisition_run(run_id):
     return totals
 
 
+from contextvars import ContextVar
+
+_active_acquisition_integration: ContextVar[bool] = ContextVar(
+    "active_acquisition_integration", default=False
+)
+
+
 def integrate_acquisition_run(run_id):
     """Apply saved evidence under the selected route's shared identity control."""
     from django.db import connection, transaction
@@ -955,6 +997,16 @@ def integrate_acquisition_run(run_id):
         identity_control_selected,
     )
 
+    from django.conf import settings
+
+    if _active_acquisition_integration.get() and settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
+        # Never recurse into another run's integration while an outer
+        # integration atomic block is active in background mode; defer to
+        # background recovery so high-fanout jobs cannot explode O(N^3) or
+        # break the outer transaction.
+        result = _defer_acquisition_integration(run_id, "nested_deferred")
+        dispatch_due_recovery()
+        return result
     if not identity_control_selected():
         return _apply_acquisition_integration(run_id)
     if connection.in_atomic_block and not identity_application_active():
@@ -1010,8 +1062,12 @@ def _apply_acquisition_integration(run_id):
         from core.product_release_pipeline import ReleaseIdentityBusy
 
         try:
-            with transaction.atomic():
-                result = _integrate_acquisition_run(run_id)
+            token = _active_acquisition_integration.set(True)
+            try:
+                with transaction.atomic():
+                    result = _integrate_acquisition_run(run_id)
+            finally:
+                _active_acquisition_integration.reset(token)
         except (ReleaseIdentityBusy, ProductNameBusy, MappingBusy):
             scope.outcome = "pending"
             scope.execution_state = "pending"
@@ -1321,10 +1377,11 @@ def execute_hf_name_search(job_id, *, client):
     return result
 
 
-def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
+def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, max_seconds=None):
     """Select a finite page of due HF or GitHub jobs; preview makes no calls."""
     from datetime import timedelta
     from itertools import chain
+    from time import monotonic
     from uuid import UUID
 
     from django.db.models import Exists, OuterRef, Q
@@ -1336,6 +1393,7 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
 
     if type(limit) is not int or not 1 <= limit <= 100 or type(execute) is not bool:
         raise ValueError("Drain limit must be 1..100 and execute must be boolean")
+    deadline = monotonic() + max_seconds if max_seconds is not None else None
     if job_ids is not None:
         if not isinstance(job_ids, (list, tuple)) or not 1 <= len(job_ids) <= 100:
             raise ValueError("Select 1..100 job identities")
@@ -1459,6 +1517,8 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
     rows = []
     skipped_excluded = 0
     for job in ordered_jobs:
+        if deadline is not None and monotonic() >= deadline:
+            break
         if not _has_eligible_claim(job):
             skipped_excluded += 1
             continue
@@ -2126,7 +2186,7 @@ def _source_bound_github_repo(claim):
     return matches.pop() if len(matches) == 1 else None
 
 
-def queue_github_repository(claim_id):
+def queue_github_repository(claim_id, *, defer_integration=False):
     """Register an exact GitHub lookup only for a retained source-backed lead.
 
     Registration makes no provider request and does not assert that the linked
@@ -2171,7 +2231,10 @@ def queue_github_repository(claim_id):
         if job.state == "paused" and not job.runs.exists():
             job = set_job_state(job.pk, "ready")
     if job.last_success_id:
-        integrate_acquisition_run(job.last_success_id)
+        if defer_integration:
+            _defer_acquisition_integration(job.last_success_id, "deferred")
+        else:
+            integrate_acquisition_run(job.last_success_id)
     return job
 
 
@@ -2214,7 +2277,7 @@ def _retain_pulse_hf_lead(claim, repo):
                      source_archive_id=archive.pk)
 
 
-def queue_hf_name_search(claim_id, *, exact_only=False):
+def queue_hf_name_search(claim_id, *, exact_only=False, defer_integration=False):
     """Queue a bounded source-linked exact lookup, or search the reported name."""
     from django.db import transaction
 
@@ -2287,7 +2350,10 @@ def queue_hf_name_search(claim_id, *, exact_only=False):
         if job.state == "paused" and not job.runs.exists():
             job = set_job_state(job.pk, "ready")
     if job.last_success_id:
-        integrate_acquisition_run(job.last_success_id)
+        if defer_integration:
+            _defer_acquisition_integration(job.last_success_id, "deferred")
+        else:
+            integrate_acquisition_run(job.last_success_id)
     return job
 
 

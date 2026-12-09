@@ -200,6 +200,8 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
     if classified_only:
         result.update(waiting_for_classification=0, unresolved=0, merged=0,
                       association_pending=0, association_limited=0)
+    drain_cfg = None
+    two_role_revisions = None
     for post_id in ids:
         if monotonic() >= deadline:
             break
@@ -259,24 +261,24 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                         continue
                     findings = read_publication_findings(post_id)
                     if findings is None:
-                        from pathlib import Path
-                        from x_monitor.config import load_config
+                        if drain_cfg is None:
+                            from pathlib import Path
+                            from x_monitor.attribution import _TWO_ROLE_ALLOWED_REVISION_TRIPLETS
+                            from x_monitor.config import load_config
 
-                        targeted_enabled = load_config(Path("config.yaml")).targeted_extraction.enabled
-                        from x_monitor.attribution import _TWO_ROLE_ALLOWED_REVISION_TRIPLETS
-
-                        two_role_revisions = {row[2] for row in _TWO_ROLE_ALLOWED_REVISION_TRIPLETS
-                                              if row[2].startswith("stage1-two-role-merge-0731-v")}
+                            drain_cfg = load_config(Path("config.yaml"))
+                            two_role_revisions = {
+                                row[2] for row in _TWO_ROLE_ALLOWED_REVISION_TRIPLETS
+                                if row[2].startswith("stage1-two-role-merge-0731-v")
+                            }
+                        targeted_enabled = drain_cfg.targeted_extraction.enabled
 
                         outstanding = models.TargetedExtractionState.objects.filter(
                             post_id=post_id, role="model_release_extraction",
                             prompt_version="model-release-extraction-v2", status__in=["pending", "failed"],
                         ).first()
                         if outstanding is not None:
-                            from pathlib import Path
-                            from x_monitor.config import load_config
-
-                            if outstanding.attempts >= load_config(Path("config.yaml")).harvest.enrichment.max_attempts:
+                            if outstanding.attempts >= drain_cfg.harvest.enrichment.max_attempts:
                                 models.ProductReleaseDetectionState.objects.filter(
                                     post_id=post_id, requested_at=requested,
                                 ).update(attempts=MAX_ATTEMPTS, retry_at=None, error_code="release_extraction_exhausted")
