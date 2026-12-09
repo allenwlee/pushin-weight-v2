@@ -701,3 +701,45 @@ def test_monotonic_promotion_canonical_precedence_conflicts_and_rejected_dossier
     record_manual_alias(p2, "SharedAlias 9", reviewed_by="allen", review_reason="test conflict 2")
     conflict_hits = lookup_product_identifiers("SharedAlias 9")
     assert {h.product_id for h in conflict_hits} == {p1.pk, p2.pk}
+
+
+def test_merge_dossiers_skips_historical_pulse_release_alias_v1_claims():
+    from core.models import EventDossierClaim
+
+    brand = Brand.objects.create(nickname="skip_merge", display_name="SkipMerge")
+    product = Product.objects.create(brand=brand, display_name="SkipModel 1")
+    author = Account.x.create(author_id="skip-merge-author")
+    post, src_dossier, anchor, _ = _create_release_post_and_dossier(
+        tweet_id="skip-merge-p1",
+        author=author,
+        brand=brand,
+        product=product,
+        text="SkipModel 1 aka SM1 is live.",
+        observed_name="SM1",
+        alternate_name="SkipModel 1",
+    )
+    add_claim(
+        anchor.event_dossier_source_id,
+        claim_kind="release_context",
+        scope_key="pulse-release-alias-v1:" + anchor.scope_key.removeprefix("pulse-finding-v1:"),
+        assertion_text="SkipModel 1",
+        source_excerpt=post.text,
+        source_locator=post.tweet_url,
+        extraction_version="pulse-release-alias-v1",
+        source_archive_id=anchor.source_archive_id,
+        reported_product_id=product.pk,
+        reported_brand_id=brand.pk,
+    )
+    target = EventDossier.objects.create(
+        event_kind_reference=EventKind.objects.get(code="product_release"),
+        identity_key="8" * 64,
+    )
+    merge_dossiers(src_dossier.pk, target.pk, actor="tester", reason="skip retired alias")
+    assert not EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier=target,
+        extraction_version="pulse-release-alias-v1",
+    ).exists()
+    assert EventDossierClaim.objects.filter(
+        event_dossier_source__event_dossier=target,
+        scope_key=anchor.scope_key,
+    ).exists()

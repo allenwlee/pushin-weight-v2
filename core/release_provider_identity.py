@@ -395,12 +395,27 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
         from core.smart_connector import schedule_identified_entity
 
         schedule_identified_entity(product)
-    aliases = [cited_repo] if cited_repo and cited_repo.casefold() != repo.casefold() else []
-    if existing and (not aliases or cited_repo in existing.identifier_metadata.get("aliases", [])):
+    from core.product_aliases import (
+        normalize_native_slug,
+        product_aliases_for_product,
+        record_mapping_alias,
+    )
+
+    redirect_alias = cited_repo if cited_repo and cited_repo.casefold() != repo.casefold() else None
+    has_redirect_alias = redirect_alias is None or any(
+        row.normalized_alias == normalize_native_slug(redirect_alias)
+        for row in product_aliases_for_product(
+            product.pk,
+            min_trust="confirmed",
+            alias_kinds=(models.ProductAlias.AliasKind.PROVIDER_SLUG,),
+            source_id="hf",
+        )
+    )
+    if existing and has_redirect_alias:
         return True
     subject = product_measurement_subject(product)
     archive = archive_document(raw, encoding="decoded-body-v1")
-    review_catalog_mapping(
+    mapping = review_catalog_mapping(
         source=models.DataSource.objects.get(pk="hf"),
         subject=subject,
         external_identifier=metadata["id"],
@@ -413,7 +428,6 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
         reviewed_by="pulse-publisher-source-v1",
         identity_snapshot={},
         identifier_metadata={
-            **({"aliases": aliases} if aliases else {}),
             "release_endpoint": {
                 "url": endpoint,
                 "archive_sha256": archive.content_sha256,
@@ -421,6 +435,13 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
             }
         },
     )
+    if redirect_alias:
+        record_mapping_alias(
+            product,
+            mapping,
+            redirect_alias,
+            policy_version="hf-redirect-v1",
+        )
     return True
 
 

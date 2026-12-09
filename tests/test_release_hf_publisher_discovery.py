@@ -377,7 +377,15 @@ def test_official_hub_model_move_keeps_the_old_citation_and_one_canonical_produc
     if valid:
         mapping = mappings.get()
         assert product.repo_id == mapping.external_identifier == current
-        assert mapping.identifier_metadata["aliases"] == [old]
+        assert "aliases" not in mapping.identifier_metadata
+        assert list(
+            models.ProductAlias.objects.filter(
+                product=product,
+                source_subject_mapping=mapping,
+                alias_kind=models.ProductAlias.AliasKind.PROVIDER_SLUG,
+                trust_status=models.ProductAlias.TrustStatus.CONFIRMED,
+            ).values_list("alias", flat=True)
+        ) == [old]
         assert models.Product.objects.filter(brand=brand).count() == 1
     else:
         assert product.repo_id is None and not mappings.exists()

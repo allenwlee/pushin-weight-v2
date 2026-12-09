@@ -712,6 +712,8 @@ def merge_dossiers(source_id, target_id, *, actor, reason, guard_unreviewed_post
         for claim in linked.claims.select_related(
             "claim_kind_reference", "release_access_channel_reference"
         ).order_by("pk"):
+            if claim.extraction_version == "pulse-release-alias-v1":
+                continue
             first_claim = first_claim or claim
             _copy_claim(claim, destination.pk)
     if first_claim is None:

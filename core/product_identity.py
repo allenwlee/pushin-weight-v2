@@ -490,22 +490,20 @@ def _alternate_release_conflicts(product, *, post, alternate, finding):
 
 def _save_source_alias(linked, claim, finding, product):
     from core.classified_product_releases import source_release_names
-    from core.event_dossiers import add_claim
+    from core.product_aliases import normalize_name_alias, record_release_claim_alias
 
-    if len(source_release_names(linked.post, finding)) != 2:
+    names = source_release_names(linked.post, finding)
+    if len(names) != 2:
         return
-    alias = finding["alias_evidence"]
-    add_claim(
-        linked.pk, claim_kind="release_context",
-        scope_key=f"{_RELEASE_ALIAS_POLICY}:{finding['finding_key']}",
-        assertion_text=alias["observed_name"],
-        source_excerpt=alias["source_excerpt"],
-        source_locator=alias["source_locator"],
-        extraction_version=_RELEASE_ALIAS_POLICY,
-        source_archive_id=claim.source_archive_id,
-        reported_product_id=product.pk,
-        reported_brand_id=product.brand_id,
-    )
+    canonical_key = normalize_name_alias(product.display_name)
+    for spelling in names:
+        if normalize_name_alias(spelling) != canonical_key:
+            record_release_claim_alias(
+                product,
+                spelling,
+                post=linked.post,
+                anchor_claim=claim,
+            )
 
 
 _NAME_STOPWORDS = frozenset({
@@ -706,6 +704,8 @@ def resolve_saved_release_finding(*, claim_id):
     identity_claim = None
     disclosed_product = None
     identity_conflict = False
+    resolved_by_cited_url_only = False
+    resolved_by_preview = False
     # A previously verified Post/Product edge identifies this exact spelling;
     # it does not establish a release by itself. Never override a saved review.
     finding = packet["finding"]
@@ -795,6 +795,7 @@ def resolve_saved_release_finding(*, claim_id):
                     identity_conflict = True
                 elif chosen.pk not in ids:
                     chosen = Product.objects.get(pk=next(iter(ids)))
+                    resolved_by_preview = True
             identity_conflict = identity_conflict or not release_category_supports_product(
                 chosen, finding.get("category"), post_id=claim.event_dossier_source.post_id, name=name,
             )
@@ -812,6 +813,7 @@ def resolve_saved_release_finding(*, claim_id):
             if prior_ids == {edge.product_id} and chosen.pk != edge.product_id:
                 disclosed_product = chosen
                 chosen = edge.product
+                resolved_by_preview = True
             if not prior_ids or prior_ids == {chosen.pk}:
                 product = chosen
                 # The verified edge names the exact Product even when a source
@@ -943,7 +945,12 @@ def resolve_saved_release_finding(*, claim_id):
         from core.release_provider_identity import bind_corroborated_hf_capture
 
         if identity_is_specific:
-            product = _verified_cited_model(post, finding, claim) or bind_corroborated_hf_capture(claim, finding, dossier)
+            cited_only = _verified_cited_model(post, finding, claim)
+            if cited_only is not None:
+                product = cited_only
+                resolved_by_cited_url_only = True
+            else:
+                product = bind_corroborated_hf_capture(claim, finding, dossier)
             if product is None and not _cited_model_repos(post, finding):
                 product = _product_from_repository_followup(post, finding)
         elif (finding["novelty"] == "availability_update" and finding.get("candidate_repo_id")
@@ -1152,9 +1159,12 @@ def resolve_saved_release_finding(*, claim_id):
             from core.product_preview_names import resolve_preview_candidates
 
             # A preview disclosure for one spelling cannot hide conflicting evidence for the other.
+            raw_candidate_ids = set(candidate_ids)
             candidate_ids = set().union(*(
                 resolve_preview_candidates(owner, value, candidate_ids) for value in names
             ))
+            if candidate_ids != raw_candidate_ids:
+                resolved_by_preview = True
             if native_ids is None:
                 identity_conflict = True
             elif len(candidate_ids) == 1 and (trusted_publisher or (edge_ids | alias_ids) == candidate_ids):
@@ -1384,6 +1394,21 @@ def resolve_saved_release_finding(*, claim_id):
         ensure_post_product_edge(
             post=post, product=product, finding=packet["finding"], anchor=claim,
         )
+        if (
+            not resolved_by_cited_url_only
+            and not resolved_by_preview
+            and not finding.get("alias_evidence")
+            and not smart_or_corroborated
+        ):
+            from core.product_aliases import record_runtime_observed_alias
+
+            record_runtime_observed_alias(
+                product,
+                finding.get("observed_name"),
+                post=post,
+                anchor_claim=claim,
+                finding=finding,
+            )
     if product is not None:
         _materialize_reported_relationships(claim, product, packet["finding"])
     record_intake_conclusion(

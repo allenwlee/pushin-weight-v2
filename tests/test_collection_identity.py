@@ -87,15 +87,58 @@ def test_family_repository_maps_to_two_models_without_duplicate_native_identity(
 
 
 def test_rename_is_alias_and_preserves_mapping_hash():
+    from core.models import ProductAlias
+
     _, _, subject, repo = identities()
     first = admit(subject, repo)
     renamed = {**repo, "full_name": "publisher/renamed"}
     second = admit(subject, renamed)
     assert first.pk == second.pk and first.mapping_hash == second.mapping_hash
-    assert set(second.identifier_metadata["aliases"]) == {
-        "publisher/family",
-        "publisher/renamed",
-    }
+    assert "aliases" not in second.identifier_metadata
+    assert second.identifier_metadata["current_full_name"] == "publisher/renamed"
+    aliases = set(
+        ProductAlias.objects.filter(
+            product=subject.product,
+            source_subject_mapping=second,
+            alias_kind=ProductAlias.AliasKind.PROVIDER_SLUG,
+            trust_status=ProductAlias.TrustStatus.CONFIRMED,
+        ).values_list("alias", flat=True)
+    )
+    assert aliases == {"publisher/family", "publisher/renamed"}
+
+
+def test_review_catalog_mapping_rejects_retired_aliases_metadata_and_skips_non_product():
+    from core.collection_identity import review_catalog_mapping
+    from core.models import DataSource, MeasurementSubject, ProductAlias
+
+    _brand, account, subject, repo = identities()
+    with pytest.raises(ValueError, match="product_aliases"):
+        review_catalog_mapping(
+            source=DataSource.objects.get(pk="github"),
+            subject=subject,
+            external_identifier="999",
+            source_subject_kind="repository",
+            identifier_scope="repository_id",
+            publisher_account=account,
+            role="dedicated_product",
+            version_selector=None,
+            evidence_url="https://github.com/publisher/family",
+            reviewed_by="test",
+            identity_snapshot={},
+            identifier_metadata={"aliases": ["publisher/family"]},
+        )
+
+    account_subject = MeasurementSubject.objects.create(subject_kind="account", account=account)
+    acct_mapping = register_github_mapping(
+        subject=account_subject,
+        repo=repo,
+        role="dedicated_product",
+        evidence_url="https://github.com/publisher/family",
+        reviewed_by="test",
+    )
+    assert "aliases" not in acct_mapping.identifier_metadata
+    assert acct_mapping.identifier_metadata["current_full_name"] == "publisher/family"
+    assert not ProductAlias.objects.filter(source_subject_mapping=acct_mapping).exists()
 
 
 def test_registration_only_preserves_validation_and_never_queues_reconciliation(monkeypatch):

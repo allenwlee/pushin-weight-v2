@@ -371,6 +371,10 @@ def review_catalog_mapping(
         )
     safe_payload(identity_snapshot)
     safe_payload(identifier_metadata or {})
+    if identifier_metadata and "aliases" in identifier_metadata:
+        raise ValueError(
+            "identifier_metadata['aliases'] is retired; record provider slugs in product_aliases"
+        )
     native = (
         external_identifier.casefold() if source.pk == "hf" else external_identifier
     )
@@ -477,13 +481,9 @@ def review_catalog_mapping(
             mapping.evidence_url = evidence_url
             mapping.reviewed_by, mapping.reviewed_at = reviewed_by, timezone.now()
         additions = identifier_metadata or {}
-        aliases = set(mapping.identifier_metadata.get("aliases", [])) | set(
-            additions.get("aliases", [])
-        )
         mapping.identifier_metadata = {
             **mapping.identifier_metadata,
             **additions,
-            "aliases": sorted(aliases),
         }
     mapping.save()
     if (source.pk == "hf" and subject.subject_kind == "product" and dedicated_product_mapping(mapping)
@@ -537,6 +537,11 @@ def register_github_mapping(
         account is not None and qualified_catalog_ownership(account, subject),
         "reviewed GitHub publisher ownership required",
     )
+    product = None
+    if subject.subject_kind == "product":
+        from core.models import Product
+
+        product = Product.objects.select_for_update().get(product_key=subject.product_id)
     mapping = review_catalog_mapping(
         source=DataSource.objects.get(pk="github"),
         subject=subject,
@@ -557,10 +562,18 @@ def register_github_mapping(
         },
         identifier_metadata={
             **(identifier_metadata or {}),
-            "aliases": [full_name],
             "current_full_name": full_name,
         },
     )
+    if product is not None:
+        from core.product_aliases import record_mapping_alias
+
+        record_mapping_alias(
+            product,
+            mapping,
+            full_name,
+            policy_version="github-mapping-v1",
+        )
     return mapping
 
 
