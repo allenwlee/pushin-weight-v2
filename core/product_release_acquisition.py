@@ -1413,6 +1413,20 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
                     fallback = chain((first_pending,), pending_captures) if first_pending is not None else ()
                     selected.add(fresh.pk)
                     yield fresh
+            # Keep a turn for already-queued zero-HTTP numeric projections so
+            # recovered captures never starve behind uncaptured backlog jobs.
+            proj_candidate = next(
+                (
+                    job
+                    for job in jobs.filter(projection_pending=True, integration_pending=False)
+                    .exclude(pk__in=selected)[:25]
+                    if _has_eligible_claim(job)
+                ),
+                None,
+            )
+            if proj_candidate is not None:
+                selected.add(proj_candidate.pk)
+                yield proj_candidate
             # Keep a turn for older saved integration alongside new captures.
             if recent is None or limit > 2:
                 older_jobs = pending_jobs.exclude(Exists(recent_links)) if recent is not None else pending_jobs
@@ -1420,7 +1434,11 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
                 if older is not None:
                     selected.add(older.pk)
                     yield older
-            yield from fallback if fallback is not None else captures.iterator(chunk_size=100)
+            yield from (
+                job
+                for job in (fallback if fallback is not None else captures.iterator(chunk_size=100))
+                if job.pk not in selected
+            )
             yield from eligible_integrations(pending_jobs.exclude(pk__in=selected))
 
         ordered_jobs = fair_jobs()
@@ -1446,8 +1464,10 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None):
                     if pending_scope is not None:
                         result["run_id"] = str(pending_scope.run_id)
                         result["integration"] = integrate_acquisition_run(pending_scope.run_id)
-                elif (job.projection_pending and job.last_success_id is None
-                        and job.last_attempt_id and job.last_attempt.status == "failed"):
+                elif job.projection_pending and not job.integration_pending and (
+                    job.last_success_id is not None
+                    or (job.last_attempt_id and job.last_attempt.status == "failed")
+                ):
                     result = {"outcome": "projection_only", "physical_requests": 0}
                 else:
                     if job.source_id == "github":

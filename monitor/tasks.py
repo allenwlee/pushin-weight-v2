@@ -147,7 +147,10 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         drain_observations,
     )
     from core.release_chart_collection import collect_due_release_metrics
-    from core.source_metric_projection import recover_release_projection_followups
+    from core.source_metric_projection import (
+        drain_pending_release_projections,
+        recover_release_projection_followups,
+    )
 
     # Leave the existing task's soft limit room to report results and release locks.
     metric_deadline = monotonic() + 100
@@ -185,6 +188,12 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         logger.exception("Release measurement follow-up failed; later wake-up can retry")
         projections = {"status": "error"}
 
+    try:
+        projection_drain = drain_pending_release_projections(limit=10)
+    except Exception:
+        logger.exception("Release numeric projection drain failed; later wake-up can retry")
+        projection_drain = {"status": "error"}
+
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
         try:
             result = drain_due_hf_acquisitions(client=client, limit=3, execute=True)
@@ -210,9 +219,13 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
 
     _wake_release_acquisition_retry(result)
     detection_progress = detection.get("due_remaining") and (detection.get("processed") or detection.get("failed"))
-    projection_progress = projections.get("due_remaining") and (
-        projections.get("queued") or projections.get("waiting") or projections.get("excluded")
-        or projections.get("failed")
+    projection_progress = (
+        projections.get("due_remaining") and (
+            projections.get("queued") or projections.get("waiting") or projections.get("excluded")
+            or projections.get("failed")
+        )
+    ) or (
+        projection_drain.get("pending_remaining") and projection_drain.get("drained")
     )
     source_progress = source_detection.get("due_remaining") and (
         source_detection.get("processed") or source_detection.get("failed")
@@ -246,7 +259,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     return {"status": "processed", "detection": detection, "source_detection": source_detection,
             "mapping_reconciliation": mapping_reconciliation,
             "registration_recovery": registrations,
-            "measurement_followups": projections, "chart_metrics": chart_metrics, **result, "provider_calls": total_calls}
+            "measurement_followups": projections, "projection_drain": projection_drain,
+            "chart_metrics": chart_metrics, **result, "provider_calls": total_calls}
 
 
 @shared_task(

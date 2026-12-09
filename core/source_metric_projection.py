@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 from contextlib import contextmanager
 from time import monotonic
 
@@ -248,6 +249,52 @@ def _ownership_pin(account):
     }
 
 
+def _normalized_company_key(company_id):
+    return re.sub(r"[^a-z0-9]", "", str(company_id or "").lower())
+
+
+def _ownership_pin_compatible(pin, account):
+    """Allow additive official brand links owned by the same pinned confirmed company."""
+    current = _ownership_pin(account)
+    if pin == current:
+        return True
+    if not isinstance(pin, dict) or pin.get("companies") != current["companies"]:
+        return False
+    pinned_companies = {
+        row["company_id"]
+        for row in current["companies"]
+        if row.get("confirmed") is True
+    }
+    if not pinned_companies:
+        return False
+    pinned_brands = set(pin.get("brands") or ())
+    current_brands = set(current["brands"])
+    if not pinned_brands <= current_brands:
+        return False
+    added_brands = current_brands - pinned_brands
+    if not added_brands:
+        return False
+    from core.models import BrandCompany
+
+    pinned_norms = {_normalized_company_key(cid) for cid in pinned_companies}
+    edges = list(
+        BrandCompany.objects.filter(brand_id__in=added_brands).values_list(
+            "brand_id", "company_id"
+        )
+    )
+    by_brand = {}
+    for brand_id, company_id in edges:
+        by_brand.setdefault(brand_id, set()).add(company_id)
+    return all(
+        bool(by_brand.get(brand_id, set()) & pinned_companies)
+        and all(
+            cid in pinned_companies or _normalized_company_key(cid) in pinned_norms
+            for cid in by_brand[brand_id]
+        )
+        for brand_id in added_brands
+    )
+
+
 def validate_statistics_mapping(subject, row, source, taxonomy):
     """Separate reviewed resource ownership from canonical product eligibility."""
     from core.collection_identity import qualified_ownership
@@ -278,7 +325,7 @@ def validate_statistics_mapping(subject, row, source, taxonomy):
         )
         pin = metadata.get("publisher_ownership")
         require(
-            pin == _ownership_pin(reviewed.publisher_account),
+            _ownership_pin_compatible(pin, reviewed.publisher_account),
             "publisher ownership pin changed",
         )
         account = reviewed.publisher_account
@@ -317,7 +364,7 @@ def validate_statistics_mapping(subject, row, source, taxonomy):
     account = Account.objects.get(pk=publisher, data_source_id=source)
     pin = row.get("identifier_metadata", {}).get("publisher_ownership")
     if pin is not None:
-        require(pin == _ownership_pin(account), "publisher ownership pin changed")
+        require(_ownership_pin_compatible(pin, account), "publisher ownership pin changed")
     official = CompanyAccount.objects.filter(account=account, role_id="official")
     if source == "hf":
         official = official.filter(ownership_confirmed=True)
@@ -514,7 +561,7 @@ def _hf_release_product_allows_measurement(evidence):
     from core.release_chart_collection import MODEL_CATEGORIES
 
     return not Product.objects.filter(repo_id__iexact=evidence.source_identifier).exclude(
-        product_type__code__in=MODEL_CATEGORIES,
+        Q(product_type__isnull=True) | Q(product_type__code__in=MODEL_CATEGORIES),
         private=False,
         disabled=False,
     ).exists()
@@ -1024,7 +1071,8 @@ def wake_release_projection_followups(contract, source_id):
 
     if source_id not in {"hf", "github"}:
         return
-    if contract.source_configuration[source_id].get("eligibility_policy") != SOURCE_STATISTICS_POLICY:
+    settings = contract.source_configuration.get(source_id, {})
+    if settings.get("eligibility_policy") != SOURCE_STATISTICS_POLICY:
         return
     native = OuterRef("resource_observation__source_identifier")
     mappings = contract.mappings.filter(
@@ -1039,10 +1087,25 @@ def wake_release_projection_followups(contract, source_id):
     if source_id == "hf":
         mappings = mappings.filter(subject__product__repo_id__iexact=native)
     now = timezone.now()
-    followups = CollectionScopeRun.objects.filter(
+    base = CollectionScopeRun.objects.filter(
         scope_kind="release_metric_followup", outcome="pending", retry_at__gt=now,
         run__job__source_id=source_id,
-    ).filter(Exists(mappings))
+    )
+    match_q = Q(Exists(mappings))
+    if source_id == "hf" and settings.get("native_resources", True):
+        namespaces = list(
+            contract.mappings.filter(
+                purpose="metric",
+                source_id="hf",
+                source_subject_kind="account",
+            ).values_list("normalized_identifier", flat=True)
+        )
+        if namespaces:
+            ns_q = Q()
+            for ns in namespaces:
+                ns_q |= Q(resource_observation__source_identifier__istartswith=ns + "/")
+            match_q |= Q(error_code="awaiting_reviewed_contract") & ns_q
+    followups = base.filter(match_q)
     CollectionScopeRun.objects.filter(
         pk__in=followups.order_by("retry_at", "pk").values("pk")[:100],
         outcome="pending", retry_at__gt=now,
@@ -1171,6 +1234,69 @@ def recover_release_projection_followups(*, limit=25, observation_ids=None):
     if observation_ids is not None:
         remaining = remaining.filter(resource_observation_id__in=observation_ids)
     result["due_remaining"] = remaining.exists()
+    return result
+
+
+def drain_pending_release_projections(*, limit=10):
+    """Drain queued exact-release numeric_projection scopes without provider HTTP."""
+    from django.db.models import Exists, OuterRef
+    from django.utils import timezone
+
+    from core.collection_state import BusyJob, StaleClaim
+    from core.product_release_acquisition import _has_eligible_claim
+
+    require(type(limit) is int and 1 <= limit <= 100, "invalid projection drain budget")
+    now = timezone.now()
+    pending_scopes = CollectionScopeRun.objects.filter(
+        run__job_id=OuterRef("pk"),
+        scope_kind="numeric_projection",
+        outcome="pending",
+    )
+    candidates = CollectionJob.objects.filter(
+        Q(active_run__isnull=True) | Q(active_run__lease_expires_at__lte=now),
+        source_id__in=["hf", "github"],
+        operation="release_acquisition",
+        mode="manual",
+        state="ready",
+    ).filter(Exists(pending_scopes)).order_by("created_at", "pk")
+    jobs = list(candidates[:limit])
+    result = {
+        "selected": len(jobs),
+        "drained": 0,
+        "written_values": 0,
+        "acknowledged": 0,
+        "busy": 0,
+        "excluded": 0,
+        "pending_remaining": False,
+    }
+    for job in jobs:
+        if not _has_eligible_claim(job):
+            result["excluded"] += 1
+            continue
+        try:
+            drained = drain_pending_projections(job.pk)
+        except (BusyJob, StaleClaim):
+            result["busy"] += 1
+            continue
+        except ValueError as error:
+            if str(error) != "metric collection is already running":
+                raise
+            result["busy"] += 1
+            continue
+        result["drained"] += 1
+        result["written_values"] += int(drained.get("written_values") or 0)
+        result["acknowledged"] += int(drained.get("acknowledged") or 0)
+    remaining_candidates = CollectionJob.objects.filter(
+        Q(active_run__isnull=True) | Q(active_run__lease_expires_at__lte=timezone.now()),
+        source_id__in=["hf", "github"],
+        operation="release_acquisition",
+        mode="manual",
+        state="ready",
+    ).filter(Exists(pending_scopes))
+    if result["excluded"] or result["busy"]:
+        attempted = [job.pk for job in jobs]
+        remaining_candidates = remaining_candidates.exclude(pk__in=attempted)
+    result["pending_remaining"] = remaining_candidates.exists()
     return result
 
 
