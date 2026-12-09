@@ -390,29 +390,6 @@ def _ensure_model_family(product, finding, claim):
     return ProductGroup.objects.get(group_key=group_key).pk
 
 
-def source_alias_products(name, *, owner=None, finding=None):
-    """Deploy 1 compatibility shim delegating release/manual alias lookups to core.product_aliases."""
-    from core.product_aliases import lookup_product_identifiers
-
-    hits = lookup_product_identifiers(
-        name,
-        min_trust="confirmed",
-        alias_kinds=("release_claim", "manual_alias"),
-        match_mode="name",
-        brand_id=owner,
-        finding=finding,
-        strict_owner_brand_id=owner,
-        strict_finding=finding,
-        entry_sources=("product_alias",),
-        include_legacy_fallback=True,
-    )
-    return {
-        hit.product_id: hit.product_alias_id or hit.evidence
-        for hit in hits
-        if owner is None or (hit.brand_id and hit.brand_id.casefold() == owner.casefold())
-    }
-
-
 def _alternate_release_conflicts(product, *, post, alternate, finding):
     """Keep known prior versions and variants distinct when matching a new alias."""
     from django.db.models import F
@@ -457,24 +434,6 @@ def _alternate_release_conflicts(product, *, post, alternate, finding):
             if _resolved_anchor_product(anchor, anchor.event_dossier_source.event_dossier, packet=row) == product.pk:
                 return True
     return False
-
-
-def _save_source_alias(linked, claim, finding, product):
-    from core.classified_product_releases import source_release_names
-    from core.product_aliases import normalize_name_alias, record_release_claim_alias
-
-    names = source_release_names(linked.post, finding)
-    if len(names) != 2:
-        return
-    canonical_key = normalize_name_alias(product.display_name)
-    for spelling in names:
-        if normalize_name_alias(spelling) != canonical_key:
-            record_release_claim_alias(
-                product,
-                spelling,
-                post=linked.post,
-                anchor_claim=claim,
-            )
 
 
 _NAME_STOPWORDS = frozenset({
@@ -1125,7 +1084,24 @@ def resolve_saved_release_finding(*, claim_id):
                     native_ids.update(native_candidates)
                 if native_ids is not None and cited_model and known_product.repo_id:
                     native_ids.add(known_product.pk)
-            alias_ids = set().union(*(source_alias_products(value, owner=owner, finding=finding) for value in names))
+            from core.product_aliases import lookup_product_identifiers
+
+            alias_ids = {
+                hit.product_id
+                for value in names
+                for hit in lookup_product_identifiers(
+                    value,
+                    min_trust="confirmed",
+                    alias_kinds=("release_claim", "manual_alias"),
+                    match_mode="name",
+                    brand_id=owner,
+                    finding=finding,
+                    strict_owner_brand_id=owner,
+                    strict_finding=finding,
+                    entry_sources=("product_alias",),
+                )
+                if hit.brand_id and hit.brand_id.casefold() == owner.casefold()
+            }
             candidate_ids = edge_ids | named_ids | reviewed_ids | attributed_ids | alias_ids | (native_ids or set())
             from core.product_preview_names import resolve_preview_candidates
 
@@ -1276,7 +1252,19 @@ def resolve_saved_release_finding(*, claim_id):
             reported_product_id=product.pk,
         )
         if trusted_finding and post and product.brand_id and finding.get("alias_evidence"):
-            _save_source_alias(linked, claim, finding, product)
+            from core.product_aliases import normalize_name_alias, record_release_claim_alias
+
+            release_names = source_release_names(linked.post, finding)
+            if len(release_names) == 2:
+                canonical_key = normalize_name_alias(product.display_name)
+                for spelling in release_names:
+                    if normalize_name_alias(spelling) != canonical_key:
+                        record_release_claim_alias(
+                            product,
+                            spelling,
+                            post=linked.post,
+                            anchor_claim=claim,
+                        )
         if (trusted_finding and post and issuer and issuer["relation"] == "source_author"
                 and model_finding and product.repo_id and finding["novelty"] == "availability_update"
                 and unbound):

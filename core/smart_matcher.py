@@ -143,7 +143,6 @@ def graded_names(name, *, finding=None, product=None):
         min_trust="corroborated",
         brand_id=brand_id,
         finding=finding,
-        include_legacy_fallback=True,
     )
     confirmed_hit = next((h for h in hits if h.trust_status == "confirmed"), None)
     if confirmed_hit is not None:

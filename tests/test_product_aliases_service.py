@@ -324,7 +324,7 @@ def test_normalizers_and_unified_lookup_happy_path_and_read_only():
     assert arena_mapping.pk is not None
 
 
-def test_record_mapping_alias_rejects_metric_purpose_and_deploy1_legacy_fallback():
+def test_record_mapping_alias_rejects_metric_purpose():
     brand = Brand.objects.create(nickname="leg_brand", display_name="LegacyBrand")
     product = Product.objects.create(brand=brand, display_name="Legacy Model")
     metric_mapping = _make_catalog_mapping(
@@ -338,21 +338,6 @@ def test_record_mapping_alias_rejects_metric_purpose_and_deploy1_legacy_fallback
     )
     with pytest.raises(ValueError, match="purpose='catalog'"):
         record_mapping_alias(product, metric_mapping, "org/metric-alias")
-
-    # Unbackfilled legacy mapping alias resolves when include_legacy_fallback=True
-    legacy_mapping = _make_catalog_mapping(
-        product,
-        source_id="github",
-        subject_kind="repository",
-        scope_code="repository_id",
-        external_identifier="555777",
-        normalized_identifier="555777",
-        identifier_metadata={"aliases": ["org/unbackfilled-slug"]},
-    )
-    hits_on = lookup_product_identifiers("org/unbackfilled-slug", include_legacy_fallback=True)
-    assert len(hits_on) == 1 and hits_on[0].product_id == product.pk and str(legacy_mapping.pk) in hits_on[0].evidence
-    hits_off = lookup_product_identifiers("org/unbackfilled-slug", include_legacy_fallback=False)
-    assert hits_off == []
 
 
 def test_runtime_observed_admission_gate_corroboration_observe_only_and_scoping():
@@ -452,22 +437,22 @@ def test_runtime_observed_admission_gate_corroboration_observe_only_and_scoping(
     promoted = record_runtime_observed_alias(claude_haiku, "Haiku 5.5", post=p5)
     assert promoted.trust_status == ProductAlias.TrustStatus.CORROBORATED
 
-    # Deploy 1 observe-only default (include_runtime_corroborated=False) hides corroborated runtime_observed
-    assert lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk) == []
-    # Activating corroborated runtime lookup honors brand scoping (same brand & sibling company match; none/other fail)
+    # Deploy 2 default activates corroborated runtime_observed lookups while preserving explicit opt-out
     assert [
-        h.product_id for h in lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk, include_runtime_corroborated=True)
+        h.product_id for h in lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk)
     ] == [claude_haiku.pk]
+    assert lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk, include_runtime_corroborated=False) == []
+    # Brand scoping honors same brand & sibling company; none/other brand fail
     assert [
-        h.product_id for h in lookup_product_identifiers("Haiku 5.5", brand_id=sibling_brand.pk, include_runtime_corroborated=True)
+        h.product_id for h in lookup_product_identifiers("Haiku 5.5", brand_id=sibling_brand.pk)
     ] == [claude_haiku.pk]
-    assert lookup_product_identifiers("Haiku 5.5", brand_id=None, include_runtime_corroborated=True) == []
-    assert lookup_product_identifiers("Haiku 5.5", brand_id=other_brand.pk, include_runtime_corroborated=True) == []
+    assert lookup_product_identifiers("Haiku 5.5", brand_id=None) == []
+    assert lookup_product_identifiers("Haiku 5.5", brand_id=other_brand.pk) == []
 
     # Editing witness post text to "Source corrected." immediately drops corroborated lookup!
     p5.text = "Source corrected."
     p5.save(update_fields=["text"])
-    assert lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk, include_runtime_corroborated=True) == []
+    assert lookup_product_identifiers("Haiku 5.5", brand_id=brand.pk) == []
 
     # Restore p5 text, then reject via operator review -> terminal rejected cannot be revived
     p5.text = "We benchmarked Haiku 5.5"
@@ -722,9 +707,19 @@ def test_monotonic_promotion_canonical_precedence_conflicts_and_rejected_dossier
     assert {h.product_id for h in conflict_hits} == {p1.pk, p2.pk}
 
 
-def test_merge_dossiers_skips_historical_pulse_release_alias_v1_claims():
-    from core.models import EventDossierClaim
+@pytest.mark.parametrize(
+    "migration_rehearsal_schema",
+    [("core", "0253_backfill_product_aliases")],
+    indirect=True,
+)
+def test_merge_dossiers_skips_historical_pulse_release_alias_v1_claims(migration_rehearsal_schema):
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
 
+    from core.models import EventDossierClaim
+    from core.shared_vocabulary import seed_shared_vocabulary
+
+    seed_shared_vocabulary(catalogues=("event_kinds", "event_claim_kinds", "release_maturities"))
     brand = Brand.objects.create(nickname="skip_merge", display_name="SkipMerge")
     product = Product.objects.create(brand=brand, display_name="SkipModel 1")
     author = Account.x.create(author_id="skip-merge-author")
@@ -749,6 +744,9 @@ def test_merge_dossiers_skips_historical_pulse_release_alias_v1_claims():
         reported_product_id=product.pk,
         reported_brand_id=brand.pk,
     )
+    # Apply 0254 clamp-down so pw_retire_pulse_release_alias_v1 is LIVE during merge_dossiers()
+    MigrationExecutor(connection).migrate([("core", "0254_clamp_legacy_product_alias_pockets")])
+
     target = EventDossier.objects.create(
         event_kind_reference=EventKind.objects.get(code="product_release"),
         identity_key="8" * 64,
@@ -764,9 +762,7 @@ def test_merge_dossiers_skips_historical_pulse_release_alias_v1_claims():
     ).exists()
 
 
-def test_review_fixes_terminal_rejection_legacy_fallback_preview_and_slash_names():
-    from core.product_identity import source_alias_products
-
+def test_review_fixes_terminal_rejection_preview_and_slash_names():
     # 1. Terminal rejected rows cannot be revived by review_product_alias(confirm), record_manual_alias, or CLI
     brand = Brand.objects.create(nickname="revfix_b", display_name="RevFix")
     prod = Product.objects.create(brand=brand, display_name="RevFix 1")
@@ -832,7 +828,7 @@ def test_review_fixes_terminal_rejection_legacy_fallback_preview_and_slash_names
             stdout=io.StringIO(),
         )
 
-    # 2. Deploy 1 legacy fallback never resurrects terminally rejected provider_slug or release_claim aliases
+    # 2. Rejected provider_slug stays suppressed even when mapping remains active
     mapping = _make_catalog_mapping(
         prod,
         source_id="github",
@@ -841,68 +837,18 @@ def test_review_fixes_terminal_rejection_legacy_fallback_preview_and_slash_names
         external_identifier="909090",
         normalized_identifier="909090",
         role="dedicated_model",
-        identifier_metadata={"role": "dedicated_model", "aliases": ["revorg/rev-legacy"]},
     )
     backfilled_slug = record_mapping_alias(prod, mapping, "revorg/rev-legacy")
     assert [h.product_id for h in lookup_product_identifiers("revorg/rev-legacy")] == [prod.pk]
     review_product_alias(backfilled_slug.pk, decision="reject", reviewed_by="allen", review_reason="revoke slug")
-    assert lookup_product_identifiers("revorg/rev-legacy", include_legacy_fallback=True) == []
+    assert lookup_product_identifiers("revorg/rev-legacy") == []
 
-    # 3. Unbackfilled legacy pulse-release-alias-v1 fallback works, enforces variant/withdrawal, and respects rejection
-    author = Account.x.create(author_id="leg-rel-author")
-    post_leg, _dossier_leg, anchor_leg, finding_leg = _create_release_post_and_dossier(
-        tweet_id="leg-rel-p1",
-        author=author,
-        brand=brand,
-        product=prod,
-        text="RevFix 1 aka LegacyReleaseName is live.",
-        observed_name="RevFix 1",
-        alternate_name="LegacyReleaseName",
-    )
-    add_claim(
-        anchor_leg.event_dossier_source_id,
-        claim_kind="release_context",
-        scope_key="pulse-release-alias-v1:" + anchor_leg.scope_key.removeprefix("pulse-finding-v1:"),
-        assertion_text="LegacyReleaseName",
-        source_excerpt=post_leg.text,
-        source_locator=post_leg.tweet_url,
-        extraction_version="pulse-release-alias-v1",
-        source_archive_id=anchor_leg.source_archive_id,
-        reported_product_id=prod.pk,
-        reported_brand_id=brand.pk,
-    )
-    assert lookup_product_identifiers("LegacyReleaseName", include_legacy_fallback=False) == []
-    leg_hits = lookup_product_identifiers("LegacyReleaseName", include_legacy_fallback=True)
-    assert [h.product_id for h in leg_hits] == [prod.pk] and leg_hits[0].entry_source == "legacy_release_alias"
-    # Variant mismatch blocks legacy fallback when strict_finding is supplied
-    assert (
-        lookup_product_identifiers(
-            "LegacyReleaseName",
-            strict_owner_brand_id=brand.pk,
-            strict_finding={**finding_leg, "variant": "Pro"},
-            include_legacy_fallback=True,
-        )
-        == []
-    )
-    # Terminal rejection blocks legacy_release_alias resurrection
-    rej_rel = ProductAlias.objects.create(
-        product=prod,
-        alias="LegacyReleaseName",
-        normalized_alias="legacyreleasename",
-        alias_kind=ProductAlias.AliasKind.RELEASE_CLAIM,
-        trust_status=ProductAlias.TrustStatus.REJECTED,
-        policy_version="test-v1",
-        reviewed_by="allen",
-        review_reason="revoked",
-    )
-    assert rej_rel.pk is not None
-    assert lookup_product_identifiers("LegacyReleaseName", include_legacy_fallback=True) == []
-
-    # 4. Slash-containing display_name resolves under match_mode='auto' without breaking slug exactness
+    # 3. Slash-containing display_name resolves under match_mode='auto' without breaking slug exactness
     slash_prod = Product.objects.create(brand=brand, display_name="Llama 3/3.1")
     assert [h.product_id for h in lookup_product_identifiers("Llama 3/3.1")] == [slash_prod.pk]
 
-    # 5. Sibling-brand suffix runtime alias scopes to product.brand_id
+    # 4. Sibling-brand suffix runtime alias scopes to product.brand_id
+    author = Account.x.create(author_id="leg-rel-author")
     comp = Company.objects.create(nickname="sib_co")
     b_parent = Brand.objects.create(nickname="sib_parent", display_name_en="SibParent")
     b_line = Brand.objects.create(nickname="sib_line", display_name_en="SibLine")
@@ -913,14 +859,23 @@ def test_review_fixes_terminal_rejection_legacy_fallback_preview_and_slash_names
     sib_alias = record_runtime_observed_alias(sib_prod, "Nova 9", post=sib_post)
     assert sib_alias is not None and sib_alias.scoped_brand_id == b_parent.pk
 
-    # 6. Real DB-persisted pulse-publisher-preview-v1 codename is rejected by is_admissible_runtime_alias
+    # 5. Real DB-persisted pulse-publisher-preview-v1 codename is rejected by is_admissible_runtime_alias
+    post_prev, _dossier_prev, anchor_prev, _ = _create_release_post_and_dossier(
+        tweet_id="prev-rel-p1",
+        author=author,
+        brand=brand,
+        product=prod,
+        text="RevFix 1 previously previewed as StealthFox.",
+        observed_name="RevFix 1",
+        alternate_name="StealthFox",
+    )
     add_claim(
-        anchor_leg.event_dossier_source_id,
+        anchor_prev.event_dossier_source_id,
         claim_kind="release_context",
         scope_key="pulse-publisher-preview-v1:stealthfox",
         assertion_text="StealthFox",
         source_excerpt="Previously previewed as StealthFox.",
-        source_locator=post_leg.tweet_url,
+        source_locator=post_prev.tweet_url,
         extraction_version="pulse-publisher-preview-v1",
         reported_product_id=prod.pk,
         reported_brand_id=brand.pk,
@@ -928,8 +883,26 @@ def test_review_fixes_terminal_rejection_legacy_fallback_preview_and_slash_names
     ok_prev, reason_prev = is_admissible_runtime_alias("StealthFox", prod)
     assert ok_prev is False and reason_prev == "preview codename"
 
-    # 7. Promoted manual_alias stays visible to source_alias_products() for same owner, not other brands
+    # 6. Promoted manual_alias stays visible to release/manual alias lookup for same owner, not other brands
     promoted_m = record_manual_alias(prod, "PinnedAlias 7", reviewed_by="allen", review_reason="pin")
     assert promoted_m.pk is not None
-    assert prod.pk in source_alias_products("PinnedAlias 7", owner=brand.pk)
-    assert prod.pk not in source_alias_products("PinnedAlias 7", owner=b_parent.pk)
+    same_owner_hits = lookup_product_identifiers(
+        "PinnedAlias 7",
+        min_trust="confirmed",
+        alias_kinds=("release_claim", "manual_alias"),
+        match_mode="name",
+        brand_id=brand.pk,
+        strict_owner_brand_id=brand.pk,
+        entry_sources=("product_alias",),
+    )
+    other_owner_hits = lookup_product_identifiers(
+        "PinnedAlias 7",
+        min_trust="confirmed",
+        alias_kinds=("release_claim", "manual_alias"),
+        match_mode="name",
+        brand_id=b_parent.pk,
+        strict_owner_brand_id=b_parent.pk,
+        entry_sources=("product_alias",),
+    )
+    assert {h.product_id for h in same_owner_hits if h.brand_id == brand.pk} == {prod.pk}
+    assert {h.product_id for h in other_owner_hits if h.brand_id == b_parent.pk} == set()

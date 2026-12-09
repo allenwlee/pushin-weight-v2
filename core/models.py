@@ -9318,6 +9318,10 @@ class SourceSubjectMapping(models.Model):
                 condition=models.Q(mapping_hash__regex=r"^[0-9a-f]{64}$"),
                 name="ck_mapping_hash",
             ),
+            models.CheckConstraint(
+                condition=~models.Q(identifier_metadata__has_key="aliases"),
+                name="ck_mapping_no_legacy_aliases",
+            ),
         ]
 
 

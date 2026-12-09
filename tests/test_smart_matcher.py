@@ -312,8 +312,7 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
     )
     ProductAliasEvidence.objects.create(product_alias=nova_alias, source_post=cb_p1, author_account=cb_a1, root_post_id=cb_p1.tweet_id)
     ProductAliasEvidence.objects.create(product_alias=nova_alias, source_post=cb_p2, author_account=cb_a2, root_post_id=cb_p2.tweet_id)
-    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
-    # Positive check: witness-backed corroborated alias DOES resolve for Brand A
+    # Positive check: witness-backed corroborated alias resolves by default in Deploy 2 for Brand A
     matched_a = identify_product(
         "Nova 2",
         finding={"observed_name": "Nova 2", "brand_id": brand_a.pk, "category": "model-llm"},
@@ -349,32 +348,11 @@ def test_repo_only_conflict_preserved_and_cross_brand_runtime_alias_does_not_pre
     assert conflict_guard.status == "conflict"
     assert set(conflict_guard.candidate_ids) == {prod_a.pk, prod_b.pk}
 
-    # graded_names() grades unbackfilled Deploy 1 legacy pulse-release-alias-v1 claim as 'confirmed'
-    from core.event_dossiers import add_claim
+    # graded_names() grades confirmed release_claim alias as 'confirmed' and corroborated runtime_observed as 'corroborated'
     from core.smart_matcher import graded_names
 
-    p_leg, _, anc_leg, _ = _create_release_post_and_dossier(
-        tweet_id="cb-leg-grade",
-        author=cb_a1,
-        brand=brand_b,
-        product=prod_b,
-        text="Beta Nova 2 aka LegacyGradeName is live.",
-        observed_name="Beta Nova 2",
-        alternate_name="LegacyGradeName",
-    )
-    add_claim(
-        anc_leg.event_dossier_source_id,
-        claim_kind="release_context",
-        scope_key="pulse-release-alias-v1:" + anc_leg.scope_key.removeprefix("pulse-finding-v1:"),
-        assertion_text="LegacyGradeName",
-        source_excerpt=p_leg.text,
-        source_locator=p_leg.tweet_url,
-        extraction_version="pulse-release-alias-v1",
-        source_archive_id=anc_leg.source_archive_id,
-        reported_product_id=prod_b.pk,
-        reported_brand_id=brand_b.pk,
-    )
-    assert graded_names("LegacyGradeName", finding={"brand_id": brand_b.pk})[0].grade == "confirmed"
+    assert graded_names("NovaCoreX", finding={"brand_id": brand_a.pk})[0].grade == "confirmed"
+    assert graded_names("Nova 2", finding={"brand_id": brand_a.pk})[0].grade == "corroborated"
 
 
 def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier(monkeypatch):
@@ -414,7 +392,6 @@ def test_resolve_to_link_call_chain_promotes_alias_and_attaches_existing_dossier
         queries.append(sql_text.lstrip().upper())
         return execute(sql_text, params, many, context)
 
-    monkeypatch.setattr("core.product_aliases.DEPLOY1_INCLUDE_RUNTIME_CORROBORATED", True)
     p3 = Post.objects.create(tweet_id="chain-p3", text="Benchmarking Haiku 5.5 speed")
     with connection.execute_wrapper(_spy):
         found_dossier = find_existing_release_dossier(

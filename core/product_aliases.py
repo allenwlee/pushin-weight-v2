@@ -31,10 +31,10 @@ from core.models import (
     SourceSubjectMapping,
 )
 
-# Deploy 1 observe-only soak default: runtime_observed rows and witnesses are collected,
-# while corroborated runtime_observed rows stay excluded from default canonical lookups until
-# Deploy 2 activates audited corroboration (or a caller passes include_runtime_corroborated=True).
-DEPLOY1_INCLUDE_RUNTIME_CORROBORATED = False
+# Corroborated runtime_observed aliases (verified against >=2 independent authors and
+# root posts on live text) are active in default lookups starting in Deploy 2; callers
+# may still opt out explicitly via ``include_runtime_corroborated=False``.
+DEPLOY1_INCLUDE_RUNTIME_CORROBORATED = True
 
 MAX_NORMALIZED_LENGTH = 256
 MAX_RUNTIME_OBSERVED_LENGTH = 64
@@ -94,7 +94,6 @@ _VARIANT_QUANT_RE = re.compile(
     r")(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
-_LEGACY_RELEASE_ALIAS_POLICY = "pulse-release-alias-v1"
 
 
 @dataclass(frozen=True)
@@ -322,8 +321,6 @@ def _verify_release_claim_alias(
         expected_key = (
             claim.scope_key.removeprefix("pulse-finding-v1:")
             if claim.scope_key.startswith("pulse-finding-v1:")
-            else claim.scope_key.removeprefix(f"{_LEGACY_RELEASE_ALIAS_POLICY}:")
-            if claim.scope_key.startswith(f"{_LEGACY_RELEASE_ALIAS_POLICY}:")
             else None
         )
         for row in selected_by_post[post.pk]:
@@ -428,197 +425,6 @@ def lookup_provider_qualified_identifier(
     return hits
 
 
-def _legacy_fallback_hits(
-    value: str,
-    *,
-    match_mode: str,
-    alias_kinds: set[str] | None,
-    brand_id: str | None,
-    finding: Mapping[str, Any] | None,
-    include_inactive: bool,
-    seen_mapping_pairs: set[tuple[int, uuid.UUID | None]],
-    seen_release_products: set[int],
-) -> list[ProductLookupHit]:
-    """Deploy 1 temporary Python-only fallback for rolling-overlap workers still writing legacy pockets."""
-    from core.collection_identity import dedicated_product_mapping
-
-    hits: list[ProductLookupHit] = []
-    want_provider = alias_kinds is None or "provider_slug" in alias_kinds
-    want_release = alias_kinds is None or "release_claim" in alias_kinds
-
-    if want_provider and ("/" in value or match_mode == "native_slug"):
-        norm_slug = normalize_native_slug(value)
-        if norm_slug:
-            rejected_mapping_pairs = set(
-                ProductAlias.objects.filter(
-                    trust_status=ProductAlias.TrustStatus.REJECTED,
-                    alias_kind=ProductAlias.AliasKind.PROVIDER_SLUG,
-                    normalized_alias=norm_slug,
-                    source_subject_mapping__isnull=False,
-                ).values_list("product_id", "source_subject_mapping_id")
-            )
-            seen_mapping_pairs = seen_mapping_pairs | rejected_mapping_pairs
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT ssm.id
-                    FROM source_subject_mappings ssm
-                    JOIN measurement_subjects ms ON ms.id = ssm.subject_id
-                    WHERE ssm.purpose = 'catalog'
-                      AND ms.subject_kind = 'product'
-                      AND ssm.identifier_metadata ? 'aliases'
-                      AND jsonb_typeof(ssm.identifier_metadata->'aliases') = 'array'
-                      AND EXISTS (
-                          SELECT 1
-                          FROM jsonb_array_elements(ssm.identifier_metadata->'aliases') AS elem
-                          WHERE jsonb_typeof(elem) = 'string'
-                            AND lower(
-                                btrim((elem #>> '{}')::text COLLATE "default", E' \t\r\n\f\v\u00a0\u3000')
-                            ) COLLATE "C" = %s
-                      )
-                    """,
-                    [norm_slug],
-                )
-                mapping_ids = [row[0] for row in cursor.fetchall()]
-            if mapping_ids:
-                for mapping in SourceSubjectMapping.objects.filter(pk__in=mapping_ids).select_related(
-                    "subject__product", "identifier_scope"
-                ):
-                    if not dedicated_product_mapping(mapping):
-                        continue
-                    product = mapping.subject.product
-                    is_active = product.private is not True and product.disabled is not True
-                    if not include_inactive and not is_active:
-                        continue
-                    pair = (product.pk, mapping.pk)
-                    if pair in seen_mapping_pairs:
-                        continue
-                    seen_mapping_pairs.add(pair)
-                    hits.append(
-                        ProductLookupHit(
-                            product_id=product.pk,
-                            product_key=product.product_key,
-                            brand_id=product.brand_id,
-                            scoped_brand_id=None,
-                            is_active=is_active,
-                            match_kind="native_slug",
-                            raw_value=value.strip(_WS_STRIP),
-                            normalized_value=norm_slug,
-                            entry_source="legacy_mapping_alias",
-                            alias_kind="provider_slug",
-                            trust_status="confirmed",
-                            source_id=mapping.source_id,
-                            identifier_scope_code=mapping.identifier_scope.code,
-                            source_subject_mapping_id=mapping.pk,
-                            product_alias_id=None,
-                            evidence=f"catalog mapping {mapping.pk}",
-                        )
-                    )
-
-    if (
-        want_release
-        and match_mode != "native_slug"
-    ):
-        from django.db.models import F
-
-        from core.classified_product_releases import (
-            read_publication_findings,
-            source_release_names,
-        )
-        from core.product_identity import _resolved_anchor_product
-        from core.product_identity_locks import hf_offering_name_pattern
-
-        norm_name = normalize_name_alias(value)
-        if norm_name:
-            rejected_release_products = set(
-                ProductAlias.objects.filter(
-                    trust_status=ProductAlias.TrustStatus.REJECTED,
-                    source_subject_mapping__isnull=True,
-                    normalized_alias=norm_name,
-                ).values_list("product_id", flat=True)
-            )
-            seen_release_products = seen_release_products | rejected_release_products
-
-        aliases = EventDossierClaim.objects.filter(
-            extraction_version=_LEGACY_RELEASE_ALIAS_POLICY,
-            reported_brand_id=F("reported_product__brand_id"),
-            event_dossier_source__post__isnull=False,
-            event_dossier_source__event_dossier__merged_into__isnull=True,
-        ).select_related(
-            "event_dossier_source__post",
-            "event_dossier_source__event_dossier",
-            "reported_product",
-        )
-        if brand_id is not None:
-            aliases = aliases.filter(reported_brand_id=brand_id, assertion_text__iexact=value)
-        else:
-            aliases = aliases.filter(assertion_text__iregex=hf_offering_name_pattern(value))
-        selected_by_post: dict[str, tuple] = {}
-        rejected_dossiers: dict[uuid.UUID, bool] = {}
-        for alias_claim in aliases:
-            product = alias_claim.reported_product
-            if product is None or product.pk in seen_release_products:
-                continue
-            is_active = product.private is not True and product.disabled is not True
-            if not include_inactive and not is_active:
-                continue
-            source = alias_claim.event_dossier_source
-            dossier_rejected = rejected_dossiers.get(source.event_dossier_id)
-            if dossier_rejected is None:
-                dossier_rejected = _dossier_is_rejected(source.event_dossier_id)
-                rejected_dossiers[source.event_dossier_id] = dossier_rejected
-            if dossier_rejected:
-                continue
-            if source.post_id not in selected_by_post:
-                selected_by_post[source.post_id] = read_publication_findings(source.post_id) or ()
-            for row in selected_by_post[source.post_id]:
-                if (
-                    row["archive_id"] != str(alias_claim.source_archive_id)
-                    or row["dossier_id"] != str(source.event_dossier_id)
-                ):
-                    continue
-                previous = row["finding"]
-                if finding is not None and any(
-                    (previous.get(field) or "").casefold() != (finding.get(field) or "").casefold()
-                    for field in ("version", "variant")
-                ):
-                    continue
-                if len(source_release_names(source.post, previous)) != 2:
-                    continue
-                proof = previous["alias_evidence"]
-                if proof != {
-                    "observed_name": alias_claim.assertion_text,
-                    "source_excerpt": alias_claim.source_excerpt,
-                    "source_locator": alias_claim.source_locator,
-                }:
-                    continue
-                anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
-                if _resolved_anchor_product(anchor, source.event_dossier, packet=row) == product.pk:
-                    seen_release_products.add(product.pk)
-                    hits.append(
-                        ProductLookupHit(
-                            product_id=product.pk,
-                            product_key=product.product_key,
-                            brand_id=product.brand_id,
-                            scoped_brand_id=None,
-                            is_active=is_active,
-                            match_kind="name",
-                            raw_value=alias_claim.assertion_text,
-                            normalized_value=normalize_name_alias(alias_claim.assertion_text),
-                            entry_source="legacy_release_alias",
-                            alias_kind="release_claim",
-                            trust_status="confirmed",
-                            source_id=None,
-                            identifier_scope_code=None,
-                            source_subject_mapping_id=None,
-                            product_alias_id=None,
-                            evidence=f"selected release alias claim {alias_claim.pk}",
-                        )
-                    )
-                    break
-    return hits
-
-
 def _format_hit_evidence(
     *,
     entry_source: str,
@@ -657,7 +463,6 @@ def lookup_product_identifiers(
     strict_finding: Mapping[str, Any] | None = None,
     include_inactive: bool = False,
     include_runtime_corroborated: bool | None = None,
-    include_legacy_fallback: bool = True,
     entry_sources: Sequence[str] | None = None,
 ) -> list[ProductLookupHit]:
     """Read-only unified lookup over canonical products, mappings, and ``product_aliases``."""
@@ -725,8 +530,6 @@ def lookup_product_identifiers(
 
     authoritative_hits: list[ProductLookupHit] = []
     runtime_hits: list[ProductLookupHit] = []
-    seen_mapping_pairs: set[tuple[int, uuid.UUID | None]] = set()
-    seen_release_products: set[int] = set()
 
     for (
         product_id,
@@ -778,7 +581,6 @@ def lookup_product_identifiers(
             )
             if verified_anchor_id is None:
                 continue
-            seen_release_products.add(product_id)
         elif (
             entry_source == "product_alias"
             and alias_kind == "runtime_observed"
@@ -791,9 +593,6 @@ def lookup_product_identifiers(
             )
             if distinct_authors < 2 or distinct_roots < 2:
                 continue
-
-        if source_subject_mapping_id is not None:
-            seen_mapping_pairs.add((product_id, source_subject_mapping_id))
 
         hit = ProductLookupHit(
             product_id=product_id,
@@ -824,19 +623,6 @@ def lookup_product_identifiers(
             runtime_hits.append(hit)
         else:
             authoritative_hits.append(hit)
-
-    if include_legacy_fallback and (allowed_entry_sources is None or "product_alias" in allowed_entry_sources):
-        fallback = _legacy_fallback_hits(
-            value,
-            match_mode=match_mode,
-            alias_kinds=allowed_alias_kinds,
-            brand_id=strict_owner_brand_id,
-            finding=strict_finding,
-            include_inactive=include_inactive,
-            seen_mapping_pairs=seen_mapping_pairs,
-            seen_release_products=seen_release_products,
-        )
-        authoritative_hits.extend(fallback)
 
     # Canonical & confirmed matches take precedence over non-confirmed runtime_observed hits (KTD7).
     if authoritative_hits and min_trust != "observed":

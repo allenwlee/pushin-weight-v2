@@ -78,7 +78,15 @@ def _make_mapping(
     )
 
 
-def test_backfill_0253_copies_provider_and_release_aliases_idempotently():
+@pytest.mark.parametrize(
+    "migration_rehearsal_schema",
+    [("core", "0252_product_aliases_schema")],
+    indirect=True,
+)
+def test_backfill_0253_copies_provider_and_release_aliases_idempotently(migration_rehearsal_schema):
+    from core.shared_vocabulary import seed_shared_vocabulary
+
+    seed_shared_vocabulary(catalogues=("event_kinds", "event_claim_kinds", "release_maturities"))
     brand = Brand.objects.create(nickname="deepseek_bf", display_name="DeepSeek")
     p_gh_ded = Product.objects.create(brand=brand, display_name="DS Dedicated")
     p_gh_fam = Product.objects.create(brand=brand, display_name="DS Family")
