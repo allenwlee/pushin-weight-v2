@@ -81,7 +81,7 @@ def account_has_observed_handle(account, handle):
     if account.handle and account.handle.casefold() == handle.casefold():
         return True
     return (
-        not Account.x.filter(handle__iexact=handle).exclude(pk=account.pk).exists()
+        not Account.x.filter(normalized_handle=handle.lstrip("@").lower()).exclude(pk=account.pk).exists()
         and (
             Post.objects.filter(author=account, author_handle__iexact=handle).exists()
             or AccountProfileSnapshot.objects.filter(account=account, handle__iexact=handle).exists()
@@ -155,7 +155,7 @@ def subject_person(*, handle, display_name, source_key, account=None, observed_a
     _write_lock()
     handle = normalized_handle(handle)
     if account is None and handle:
-        accounts = list(Account.x.filter(handle__iexact=handle)[:2])
+        accounts = list(Account.x.filter(normalized_handle=handle.lstrip("@").lower())[:2])
         if len(accounts) > 1:
             raise IdentityConflict("Handle matches multiple stored accounts")
         account = accounts[0] if accounts else None

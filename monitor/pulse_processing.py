@@ -112,7 +112,7 @@ def _drain_one_lineage_wakeup(*, max_seconds):
     return drain_lineage_wakeup(job_id, max_seconds=max_seconds)
 
 
-def process_saved_findings(*, limit=50, max_seconds=20):
+def process_saved_findings(*, limit=20, max_seconds=12):
     """Process saved evidence without provider or datasource collection calls.
 
     One database lock serializes identity processors so an acknowledgement
@@ -152,7 +152,11 @@ def process_saved_findings(*, limit=50, max_seconds=20):
                             report_error(code="lineage_wakeup_invalid_evidence", stage="identity")
                         if wakeup.get("non_x_pending"):
                             report_error(code="lineage_nonx_pending", stage="identity")
-                    except Exception:
+                    except Exception as exc:
+                        from celery.exceptions import SoftTimeLimitExceeded
+
+                        if isinstance(exc, SoftTimeLimitExceeded):
+                            raise
                         logger.exception("Lineage wakeup recovery failed")
                         report_error(code="lineage_wakeup_error", stage="identity")
                         result["lineage_wakeup"] = {"status": "error"}

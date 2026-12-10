@@ -344,12 +344,26 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
             ))
     # Search terms, Products and families locate plausible existing identities.
     # They cannot certify the publisher of a new Brand.
-    if not known and name and (
-        BrandKeyword.objects.filter(pattern__iexact=name, is_regex=False).exists()
-        or Product.objects.filter(display_name__iexact=name).exists()
-        or ProductGroup.objects.filter(group_kind="family", name__iexact=name).exists()
-    ):
-        return None
+    if not known and name:
+        from core.product_aliases import lookup_product_identifiers
+
+        name_cf = name.casefold()
+        has_named_product = any(
+            hit.raw_value.casefold() == name_cf
+            for hit in lookup_product_identifiers(
+                name,
+                min_trust="confirmed",
+                match_mode="name",
+                include_inactive=True,
+                entry_sources=("product_display_name",),
+            )
+        )
+        if (
+            BrandKeyword.objects.filter(pattern__iexact=name, is_regex=False).exists()
+            or has_named_product
+            or ProductGroup.objects.filter(group_kind="family", name__iexact=name).exists()
+        ):
+            return None
     if not (account and attested and name and str(account.author_id or "").isdecimal()):
         if name and (finding.get("observed_name") or "").casefold() == name.casefold():
             return None

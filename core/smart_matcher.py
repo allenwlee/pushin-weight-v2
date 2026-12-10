@@ -129,9 +129,10 @@ def brand_label(brand_id):
     return (brand.display_name_en or brand.display_name or brand.nickname or "").strip() or None
 
 
-def graded_names(name, *, finding=None, product=None):
+def graded_names(name, *, finding=None, product=None, lookup_hits=None):
     """Grade a name by evidence (R4). Independent posts are counted by distinct non-null author & root."""
-    from django.db.models import Q
+    from django.db.models import Q, Value
+    from django.db.models.functions import MD5, Upper
 
     from core.models import EventDossierClaim
     from core.product_aliases import lookup_product_identifiers
@@ -139,11 +140,15 @@ def graded_names(name, *, finding=None, product=None):
     if product is not None and (product.display_name or "").casefold() == name.casefold():
         return (GradedName(name, "confirmed", f"Product {product.pk} display name"),)
     brand_id = finding.get("brand_id") if isinstance(finding, dict) else None
-    hits = lookup_product_identifiers(
-        name,
-        min_trust="corroborated",
-        brand_id=brand_id,
-        finding=finding,
+    hits = (
+        lookup_hits
+        if lookup_hits is not None
+        else lookup_product_identifiers(
+            name,
+            min_trust="corroborated",
+            brand_id=brand_id,
+            finding=finding,
+        )
     )
     confirmed_hit = next((h for h in hits if h.trust_status == "confirmed"), None)
     if confirmed_hit is not None:
@@ -152,31 +157,38 @@ def graded_names(name, *, finding=None, product=None):
     if corroborated_hit is not None:
         return (GradedName(name, "corroborated", corroborated_hit.evidence),)
 
-    rows = EventDossierClaim.objects.filter(
-        Q(scope_key__startswith="pulse-finding-v1:")
-        | Q(scope_key__startswith="pulse-name-v1:"),
-        assertion_text__iexact=name,
-        event_dossier_source__post__isnull=False,
-        event_dossier_source__post__author_id__isnull=False,
-    ).exclude(
-        event_dossier_source__post__is_retweet=True,
-    ).exclude(
-        event_dossier_source__post__is_quote=True,
-        event_dossier_source__post__quoted_status_id__isnull=True,
-    ).values_list(
-        "event_dossier_source__post__author_id",
-        "event_dossier_source__post__quoted_status_id_id",
-        "event_dossier_source__post__conversation_id",
-        "event_dossier_source__post__in_reply_to_id",
-        "event_dossier_source__post__tweet_id",
+    rows = (
+        EventDossierClaim.objects.annotate(_name_hash=MD5(Upper("assertion_text")))
+        .filter(
+            Q(scope_key__startswith="pulse-finding-v1:")
+            | Q(scope_key__startswith="pulse-name-v1:"),
+            _name_hash=MD5(Upper(Value(name))),
+            assertion_text__iexact=name,
+            event_dossier_source__post__isnull=False,
+            event_dossier_source__post__author_id__isnull=False,
+        )
+        .exclude(event_dossier_source__post__is_retweet=True)
+        .exclude(
+            event_dossier_source__post__is_quote=True,
+            event_dossier_source__post__quoted_status_id__isnull=True,
+        )
+        .values_list(
+            "event_dossier_source__post__author_id",
+            "event_dossier_source__post__quoted_status_id_id",
+            "event_dossier_source__post__conversation_id",
+            "event_dossier_source__post__in_reply_to_id",
+            "event_dossier_source__post__tweet_id",
+        )
     )
     authors = set()
     roots = set()
-    for author_id, quoted_id, conv_id, reply_id, tweet_id in rows:
+    for author_id, quoted_id, conv_id, reply_id, tweet_id in rows.iterator(chunk_size=50):
         root_id = quoted_id or conv_id or reply_id or tweet_id
         if author_id and root_id:
             authors.add(author_id)
             roots.add(root_id)
+            if len(authors) >= 2 and len(roots) >= 2:
+                break
     independent = min(len(authors), len(roots))
     grade = "corroborated" if independent >= 2 else "observed"
     return (GradedName(name, grade, f"{independent} independent post author(s)"),)
@@ -332,12 +344,20 @@ def _resolve_canonical_product(candidate_ids, *, brand_id=None, name="", categor
         valid = curated
         if len(valid) == 1:
             return valid[0], f"canonical curated brand over provisional publisher stub ({valid[0].brand_id})"
+    # Cache active-dossier checks across candidates so sorting never repeats SQL per comparator call.
+    active_cache: dict[int, bool] = {}
+
+    def _is_active(prod):
+        if prod.pk not in active_cache:
+            active_cache[prod.pk] = _has_active_release_dossier(prod)
+        return active_cache[prod.pk]
+
     # If all remaining branded candidates share one owning company, prefer official repo / active dossier.
     first = valid[0]
     if first.brand_id and all(p.brand_id and same_company_brands(p.brand_id, first.brand_id) for p in valid[1:]):
         valid.sort(key=lambda p: (
             not bool(p.repo_id),
-            not _has_active_release_dossier(p),
+            not _is_active(p),
             p.pk,
         ))
         return valid[0], f"canonical same-company product ({valid[0].brand_id})"
@@ -357,11 +377,11 @@ def _resolve_canonical_product(candidate_ids, *, brand_id=None, name="", categor
             if len(valid) == 1:
                 return valid[0], f"canonical company-owned product over unlinked model-name brand ({valid[0].brand_id})"
             if all(same_company_brands(p.brand_id, valid[0].brand_id) for p in valid[1:]):
-                valid.sort(key=lambda p: (not bool(p.repo_id), not _has_active_release_dossier(p), p.pk))
+                valid.sort(key=lambda p: (not bool(p.repo_id), not _is_active(p), p.pk))
                 return valid[0], f"canonical same-company product ({valid[0].brand_id})"
     # Finally, if exactly one candidate already anchors an active release EventDossier while
     # duplicate rows are undossied orphans, prefer the sole active-dossier Product.
-    dossied = [p for p in valid if _has_active_release_dossier(p)]
+    dossied = [p for p in valid if _is_active(p)]
     if len(dossied) == 1:
         return dossied[0], f"sole active-dossier product ({dossied[0].brand_id})"
     return None
@@ -883,9 +903,95 @@ def _sibling_anchors(brand_id, category, around, *, exclude_dossier=None, exclud
             yield claim, packet
 
 
+def _batch_resolved_anchor_products(claim_packets):
+    """Resolve anchor -> product_id in bulk (<=3 SQL queries) matching ``_resolved_anchor_product``."""
+    from core.event_dossiers import binding_review
+    from core.models import EventDossierClaim, EventDossierReviewClaim, ProductReleaseDetail
+
+    if not claim_packets:
+        return {}
+    review_ids = set()
+    claim_pks = []
+    review_by_claim = {}
+    for claim, _packet in claim_packets:
+        dossier = claim.event_dossier_source.event_dossier
+        review = binding_review(dossier)
+        review_by_claim[claim.pk] = review
+        if review is not None and review.review_state == "confirmed":
+            review_ids.add(review.pk)
+            claim_pks.append(claim.pk)
+
+    details_by_review = {}
+    dispositions = {}
+    if review_ids:
+        for row in ProductReleaseDetail.objects.filter(review_id__in=review_ids).values(
+            "review_id", "product__id", "version_label", "variant"
+        ):
+            details_by_review[row["review_id"]] = row
+        for review_id, claim_id, disposition in EventDossierReviewClaim.objects.filter(
+            review_id__in=review_ids, claim_id__in=claim_pks
+        ).values_list("review_id", "claim_id", "disposition"):
+            dispositions[(review_id, claim_id)] = disposition
+
+    need_self_identity = []
+    resolved = {}
+    expected_reviewed = {}
+    for claim, packet in claim_packets:
+        review = review_by_claim[claim.pk]
+        if review is not None:
+            if review.review_state != "confirmed":
+                resolved[claim.pk] = None
+                continue
+            detail = details_by_review.get(review.pk)
+            if detail is None:
+                resolved[claim.pk] = None
+                continue
+            finding = packet["finding"]
+            if any(
+                detail[field] and finding.get(source)
+                and detail[field].casefold() != finding[source].casefold()
+                for field, source in (("version_label", "version"), ("variant", "variant"))
+            ):
+                resolved[claim.pk] = None
+                continue
+            reviewed_product = detail["product__id"]
+            disp = dispositions.get((review.pk, claim.pk))
+            if disp == "accepted":
+                resolved[claim.pk] = reviewed_product
+                continue
+            if disp is not None:
+                resolved[claim.pk] = None
+                continue
+            expected_reviewed[claim.pk] = reviewed_product
+        need_self_identity.append(claim)
+
+    if need_self_identity:
+        source_ids = {c.event_dossier_source_id for c in need_self_identity}
+        scope_keys = {
+            "pulse-self-identity-v1:" + c.scope_key.removeprefix("pulse-finding-v1:")
+            for c in need_self_identity
+        }
+        ids_by_tuple: dict[tuple, set[int]] = {}
+        for src_id, arch_id, scope_key, pid in EventDossierClaim.objects.filter(
+            event_dossier_source_id__in=source_ids,
+            scope_key__in=scope_keys,
+            extraction_version="pulse-product-identity-v1",
+            reported_product__isnull=False,
+        ).values_list("event_dossier_source_id", "source_archive_id", "scope_key", "reported_product_id"):
+            ids_by_tuple.setdefault((src_id, arch_id, scope_key), set()).add(pid)
+        for claim in need_self_identity:
+            key = "pulse-self-identity-v1:" + claim.scope_key.removeprefix("pulse-finding-v1:")
+            ids = ids_by_tuple.get((claim.event_dossier_source_id, claim.source_archive_id, key), set())
+            pid = next(iter(ids)) if len(ids) == 1 else None
+            if claim.pk in expected_reviewed and pid != expected_reviewed[claim.pk]:
+                pid = None
+            resolved[claim.pk] = pid
+    return resolved
+
+
 def identify_description(dossier, anchor, finding):
     """AE5: a description on brand B is an observed alias of B's one named sibling release."""
-    from core.product_identity import _resolved_anchor_product, looks_like_product_name
+    from core.product_identity import looks_like_product_name
     from core.models import Product
 
     name = finding.get("observed_name") or ""
@@ -899,7 +1005,7 @@ def identify_description(dossier, anchor, finding):
         or not _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=finding)
     ):
         return None
-    products = {}
+    named_siblings = []
     for claim, packet in _sibling_anchors(
         brand_id,
         finding.get("category"),
@@ -909,9 +1015,12 @@ def identify_description(dossier, anchor, finding):
     ):
         sibling = packet["finding"]
         sib_brand = sibling.get("brand_id") or claim.reported_brand_id or brand_id
-        if not looks_like_product_name(sibling.get("observed_name") or "", {**sibling, "brand_id": sib_brand}):
-            continue
-        product_id = _resolved_anchor_product(claim, claim.event_dossier_source.event_dossier, packet=packet)
+        if looks_like_product_name(sibling.get("observed_name") or "", {**sibling, "brand_id": sib_brand}):
+            named_siblings.append((claim, packet))
+    resolved_map = _batch_resolved_anchor_products(named_siblings)
+    products = {}
+    for claim, _packet in named_siblings:
+        product_id = resolved_map.get(claim.pk)
         if product_id:
             products.setdefault(product_id, []).append(str(claim.pk))
     if len(products) != 1:
@@ -984,7 +1093,9 @@ def link_sibling_descriptions(product, anchor, finding):
     A description that arrived first resolved to nothing; the named sibling now explains
     it. Each linked dossier gets its identity claim and a superseding intake conclusion.
     """
-    from core.product_identity import _resolved_anchor_product, looks_like_product_name
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    from core.product_identity import looks_like_product_name
     from core.product_release_pipeline import canonical_dossier
     from core.product_release_reviews import ensure_post_product_edge, record_intake_conclusion
 
@@ -998,33 +1109,75 @@ def link_sibling_descriptions(product, anchor, finding):
         or not same_company_brands(product.brand_id, brand_id)
     ):
         return []
+    own = (
+        anchor.event_dossier_source.event_dossier
+        if anchor.event_dossier_source.event_dossier.merged_into_id is None
+        else canonical_dossier(anchor.event_dossier_source.event_dossier_id)
+    )
+    siblings = list(
+        _sibling_anchors(
+            brand_id,
+            finding.get("category"),
+            post.created_at,
+            exclude_dossier=own.pk,
+            exclude_post_id=post.pk,
+        )
+    )
+    if not siblings:
+        return []
+    resolved_map = _batch_resolved_anchor_products(siblings)
+    # Build O(S) view of resolved named siblings in the window around this anchor.
+    named_products: dict[int, list[tuple[datetime, str, str]]] = {}
+    if looks_like_product_name(finding.get("observed_name") or "", {**finding, "brand_id": brand_id}):
+        named_products.setdefault(product.pk, []).append((post.created_at, str(anchor.pk), post.pk))
+    for claim, packet in siblings:
+        pid = resolved_map.get(claim.pk)
+        if not pid:
+            continue
+        sib = packet["finding"]
+        sib_brand = sib.get("brand_id") or claim.reported_brand_id or brand_id
+        sib_post = claim.event_dossier_source.post
+        if sib_post is not None and sib_post.created_at is not None and looks_like_product_name(
+            sib.get("observed_name") or "", {**sib, "brand_id": sib_brand}
+        ):
+            named_products.setdefault(pid, []).append((sib_post.created_at, str(claim.pk), sib_post.pk))
+
     linked = []
-    own = canonical_dossier(anchor.event_dossier_source.event_dossier_id)
-    for claim, packet in _sibling_anchors(
-        brand_id,
-        finding.get("category"),
-        post.created_at,
-        exclude_dossier=own.pk,
-        exclude_post_id=post.pk,
-    ):
+    for claim, packet in siblings:
         sibling = packet["finding"]
         name = (sibling.get("observed_name") or "").strip()
-        if not name:
+        if not name or resolved_map.get(claim.pk) is not None:
             continue
         dossier = (
             claim.event_dossier_source.event_dossier
             if claim.event_dossier_source.event_dossier.merged_into_id is None
             else canonical_dossier(claim.event_dossier_source.event_dossier_id)
         )
-        if _resolved_anchor_product(claim, dossier, packet=packet) is not None:
-            continue
+        sib_post = claim.event_dossier_source.post
         reason = None
         is_description_link = False
         if _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=sibling):
-            described = identify_description(dossier, claim, sibling)
-            if described is not None and described[0].pk == product.pk:
-                reason = described[1]
-                is_description_link = True
+            if sib_post is not None and sib_post.created_at is not None:
+                # Check whether exactly one named product sits within ±SIBLING_WINDOW of this sibling.
+                in_window: dict[int, list[str]] = {}
+                for pid, entries in named_products.items():
+                    for ts, cid, p_id in entries:
+                        if p_id != sib_post.pk and abs(ts - sib_post.created_at) <= SIBLING_WINDOW:
+                            in_window.setdefault(pid, []).append(cid)
+                if len(in_window) == 1 and product.pk in in_window:
+                    # Verify against full window only if sibling's own ±6h window extends beyond ours;
+                    # if unambiguous here, confirm via single-pass check when timestamps differ significantly.
+                    if abs(sib_post.created_at - post.created_at) <= timedelta(seconds=1):
+                        reason = (
+                            f"observed alias of the one named {brand_id} sibling finding "
+                            f"({', '.join(in_window[product.pk])}) inside {SIBLING_WINDOW}"
+                        )
+                        is_description_link = True
+                    else:
+                        described = identify_description(dossier, claim, sibling)
+                        if described is not None and described[0].pk == product.pk:
+                            reason = described[1]
+                            is_description_link = True
         elif (product.display_name or "").strip().casefold() == name.casefold():
             reason = f"exact name match to sibling Product {product.pk} ({product.display_name}) on brand {brand_id}"
         if reason is None:
@@ -1041,6 +1194,8 @@ def link_sibling_descriptions(product, anchor, finding):
                                      identity_claim=identity)
         try:
             triage_and_schedule(dossier, claim, sibling, product)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:  # noqa: BLE001 - scheduling failure must not undo the sibling link
             logger.warning("Smart-Matcher sibling re-check failed for claim %s", claim.pk, exc_info=True)
         linked.append(str(dossier.pk))
@@ -1331,10 +1486,14 @@ def follow_up(dossier, anchor, finding, product, *, unbound=True):
     latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
     if latest and latest.outcome in {"non_release", "scam", "superseded"}:
         return None
+    from celery.exceptions import SoftTimeLimitExceeded
+
     try:
         if product is not None:
             link_sibling_descriptions(product, anchor, finding)
         return triage_and_schedule(dossier, anchor, finding, product)
+    except SoftTimeLimitExceeded:
+        raise
     except Exception:  # noqa: BLE001 - identity must not fail because a follow-up did
         logger.exception("Smart-Matcher follow-up failed for dossier %s", dossier.pk)
         return None

@@ -64,6 +64,77 @@ def queue_after_commit(claim_id, *, provider="hf", exact_only=False):
     transaction.on_commit(enqueue)
 
 
+PULSE_DETECTION_DRAIN_KEY = "pushinweight:pulse:wakeup:detection-drain:v1"
+PULSE_DETECTION_DRAIN_DELAYED_KEY = "pushinweight:pulse:wakeup:detection-drain:delayed:v1"
+PULSE_RECOVERY_KEY = "pushinweight:pulse:wakeup:due-recovery:v1"
+PULSE_RECOVERY_SCOPED_KEY = "pushinweight:pulse:wakeup:due-recovery:scoped:v1"
+PULSE_RECOVERY_DOSSIERS_KEY = "pushinweight:pulse:wakeup:due-recovery:dossiers:v1"
+PULSE_RECOVERY_DELAYED_KEY = "pushinweight:pulse:wakeup:due-recovery:delayed:v1"
+MAX_INTEGRATION_LINKS_PER_CHUNK = 25
+
+
+def _pulse_wakeup_redis():
+    """Return a short-timeout Redis client for broker-side wakeup coalescing, or None."""
+    from django.conf import settings
+
+    broker_url = getattr(settings, "CELERY_BROKER_URL", "") or ""
+    if not broker_url.startswith(("redis://", "rediss://")):
+        return None
+    try:
+        import redis
+
+        return redis.Redis.from_url(
+            broker_url,
+            decode_responses=True,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+        )
+    except Exception:  # noqa: BLE001 - fail open to Celery enqueue
+        return None
+
+
+def clear_detection_drain_wakeup() -> None:
+    """Clear queued-drain coalescing tokens at task start so new arrivals can schedule one follow-up."""
+    client = _pulse_wakeup_redis()
+    if client is None:
+        return
+    try:
+        client.delete(PULSE_DETECTION_DRAIN_KEY, PULSE_DETECTION_DRAIN_DELAYED_KEY)
+    except Exception:  # noqa: BLE001 - fail open
+        pass
+
+
+def pop_recovery_wakeup_dossiers(
+    *,
+    dossier_ids=None,
+    max_dossiers: int = 25,
+) -> tuple[list[str] | None, bool]:
+    """Clear recovery coalescing tokens and pop any coalesced scoped dossier IDs."""
+    explicit = [str(d) for d in dossier_ids] if dossier_ids else []
+    client = _pulse_wakeup_redis()
+    if client is None:
+        return (explicit if dossier_ids is not None else None), False
+    try:
+        if dossier_ids is not None:
+            client.delete(PULSE_RECOVERY_SCOPED_KEY, PULSE_RECOVERY_DELAYED_KEY)
+        else:
+            client.delete(PULSE_RECOVERY_KEY, PULSE_RECOVERY_DELAYED_KEY)
+        popped_raw = client.spop(PULSE_RECOVERY_DOSSIERS_KEY, max_dossiers)
+        if isinstance(popped_raw, str):
+            popped = [popped_raw]
+        elif popped_raw:
+            popped = [str(v) for v in popped_raw]
+        else:
+            popped = []
+        remaining = bool(client.scard(PULSE_RECOVERY_DOSSIERS_KEY)) if popped else False
+    except Exception:  # noqa: BLE001 - fail open
+        return (explicit if dossier_ids is not None else None), False
+    merged = list(dict.fromkeys([*explicit, *popped]))
+    if merged:
+        return merged, remaining
+    return (explicit if dossier_ids is not None else None), False
+
+
 def dispatch_due_recovery(*, countdown=None, identity_retry=0, dossier_ids=None):
     """Wake the shared collector after commit, optionally for one new source’s dossiers."""
     import logging
@@ -73,9 +144,31 @@ def dispatch_due_recovery(*, countdown=None, identity_retry=0, dossier_ids=None)
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return {"status": "disabled"}
+
     def dispatch():
         try:
             from monitor.tasks import recover_due_product_releases
+
+            client = _pulse_wakeup_redis()
+            if client is not None and identity_retry == 0:
+                try:
+                    if countdown is not None:
+                        ttl = max(min(int(countdown), 300), 1)
+                        if dossier_ids:
+                            client.sadd(PULSE_RECOVERY_DOSSIERS_KEY, *[str(d) for d in dossier_ids])
+                            client.expire(PULSE_RECOVERY_DOSSIERS_KEY, 300)
+                        if not client.set(PULSE_RECOVERY_DELAYED_KEY, "1", nx=True, ex=ttl):
+                            return
+                    elif dossier_ids:
+                        client.sadd(PULSE_RECOVERY_DOSSIERS_KEY, *[str(d) for d in dossier_ids])
+                        client.expire(PULSE_RECOVERY_DOSSIERS_KEY, 300)
+                        if not client.set(PULSE_RECOVERY_SCOPED_KEY, "1", nx=True, ex=120):
+                            return
+                    else:
+                        if not client.set(PULSE_RECOVERY_KEY, "1", nx=True, ex=120):
+                            return
+                except Exception:  # noqa: BLE001 - fail open to Celery enqueue
+                    pass
 
             arguments = {"identity_retry": identity_retry} if identity_retry else {}
             if dossier_ids:
@@ -106,6 +199,19 @@ def dispatch_detection_drain(*, countdown=None, identity_retry=0):
     def dispatch():
         try:
             from monitor.tasks import drain_product_release_detections
+
+            client = _pulse_wakeup_redis()
+            if client is not None and identity_retry == 0:
+                try:
+                    if countdown is not None:
+                        ttl = max(int(countdown), 1)
+                        if not client.set(PULSE_DETECTION_DRAIN_DELAYED_KEY, "1", nx=True, ex=ttl):
+                            return
+                    else:
+                        if not client.set(PULSE_DETECTION_DRAIN_KEY, "1", nx=True, ex=60):
+                            return
+                except Exception:  # noqa: BLE001 - fail open to Celery enqueue
+                    pass
 
             arguments = {"identity_retry": identity_retry} if identity_retry else {}
             options = {"kwargs": arguments} if arguments else {}
@@ -671,7 +777,12 @@ def _revisit_acquired_pulse_finding(claim, product):
     return int(matched)
 
 
-def _integrate_acquisition_run(run_id):
+def _integrate_acquisition_run(
+    run_id,
+    *,
+    after_link_id: int | None = None,
+    max_links: int | None = MAX_INTEGRATION_LINKS_PER_CHUNK,
+):
     """Attach captured leads and reuse exact evidence for known-publisher identity.
 
     This does not confirm an announcement or infer that a search hit is the
@@ -680,6 +791,7 @@ def _integrate_acquisition_run(run_id):
     import uuid
     from datetime import timedelta
 
+    from celery.exceptions import SoftTimeLimitExceeded
     from django.db import transaction
     from django.utils import timezone
 
@@ -703,18 +815,55 @@ def _integrate_acquisition_run(run_id):
         projection = "github-release-owner-v1" if owner_profile else "github-release-exact-v1"
         observations = run.observations.filter(projection_kind=projection)
         count = 0
+        more_links = False
+        next_cursor = None
         for observation in observations:
             if owner_profile:
                 from core.product_release_github_owner import integrate_owner
 
                 integrate_owner(observation)
             else:
-                integrate_github_capture(observation)
+                chunk = integrate_github_capture(
+                    observation, after_link_id=after_link_id, max_links=max_links
+                )
+                if chunk and chunk.get("more_links"):
+                    more_links = True
+                    next_cursor = chunk["next_cursor"]
             count += 1
-        return {"observations": count, "dossiers": 0, "products_resolved": 0, "registration_failures": 0}
-    links = list(_acquisition_claim_links(run.job))
-    totals = {"observations": 0, "dossiers": 0, "products_resolved": 0,
-              "registration_failures": 0}
+        return {
+            "observations": count,
+            "dossiers": 0,
+            "products_resolved": 0,
+            "registration_failures": 0,
+            "more_links": more_links,
+            "next_cursor": next_cursor,
+        }
+    link_qs = _acquisition_claim_links(run.job).order_by("pk")
+    if after_link_id is not None:
+        link_qs = link_qs.filter(pk__gt=after_link_id)
+    if max_links is not None:
+        fetched_links = list(link_qs[: max_links + 1])
+        more_links = len(fetched_links) > max_links
+        links = fetched_links[:max_links]
+        next_cursor = str(links[-1].pk) if more_links and links else None
+    else:
+        links = list(link_qs)
+        more_links = False
+        next_cursor = None
+    totals = {
+        "observations": 0,
+        "dossiers": 0,
+        "products_resolved": 0,
+        "registration_failures": 0,
+        "more_links": more_links,
+        "next_cursor": next_cursor,
+    }
+    canon_cache: dict = {}
+
+    def _canonical(dossier_id):
+        if dossier_id not in canon_cache:
+            canon_cache[dossier_id] = canonical_dossier(dossier_id)
+        return canon_cache[dossier_id]
     if run.job.targets.filter(target_role="model_collection").exists():
         from core.product_release_hf_collection import integrate_collection
 
@@ -746,7 +895,7 @@ def _integrate_acquisition_run(run_id):
             link.claim.event_dossier_source.event_dossier_id for link in links
         } if exact else set()
         dossier_ids = original_dossiers | {
-            canonical_dossier(pk).pk for pk in original_dossiers
+            _canonical(pk).pk for pk in original_dossiers
         }
         if dossier_ids:
             list(models.EventDossier.objects.select_for_update().filter(
@@ -756,6 +905,16 @@ def _integrate_acquisition_run(run_id):
             source_dossier_id__in=dossier_ids, review_status="approved",
             resolved_product__isnull=False, resolved_product__repo_id__isnull=True,
         ).exists()
+        if exact and not prior_x_only and (more_links or after_link_id is not None):
+            job_dossiers = models.EventDossierClaimCollectionJob.objects.filter(
+                job=run.job
+            ).values("claim__event_dossier_source__event_dossier_id")
+            prior_x_only = models.ProductVerificationProposal.objects.filter(
+                source_dossier_id__in=job_dossiers,
+                review_status="approved",
+                resolved_product__isnull=False,
+                resolved_product__repo_id__isnull=True,
+            ).exists()
         search_followup = False
         if not exact and not socials and not expanded and not parent:
             normalized = repo.casefold()
@@ -767,7 +926,7 @@ def _integrate_acquisition_run(run_id):
         totals["observations"] += 1
         for link in links:
             source = link.claim.event_dossier_source
-            dossier = canonical_dossier(source.event_dossier_id)
+            dossier = _canonical(source.event_dossier_id)
             latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
             eligible = not latest or latest.outcome not in {"non_release", "scam"}
             if eligible:
@@ -825,6 +984,8 @@ def _integrate_acquisition_run(run_id):
                                         parent_job = queue_hf_lineage_parent(parent_claim.pk, observation.pk)
                                     if parent_job is not None:
                                         _dispatch_if_enabled(parent_job)
+                                except SoftTimeLimitExceeded:
+                                    raise
                                 except Exception:
                                     totals["registration_failures"] += 1
                                     logging.getLogger(__name__).exception(
@@ -844,8 +1005,11 @@ def _integrate_acquisition_run(run_id):
                         original = prior_capture.collection_observation
                         for original_link in _acquisition_claim_links(original.run.job).filter(
                             claim__scope_key__startswith="pulse-finding-v1:",
+                        ).filter(
+                            models.Q(claim__event_dossier_source__event_dossier_id=dossier.pk)
+                            | models.Q(claim__event_dossier_source__event_dossier__merged_into_id=dossier.pk)
                         ):
-                            if canonical_dossier(original_link.claim.event_dossier_source.event_dossier_id).pk == dossier.pk:
+                            if _canonical(original_link.claim.event_dossier_source.event_dossier_id).pk == dossier.pk:
                                 totals["products_resolved"] += _revisit_acquired_pulse_finding(
                                     original_link.claim, original.product,
                                 )
@@ -858,6 +1022,8 @@ def _integrate_acquisition_run(run_id):
                         with transaction.atomic():
                             followup = queue_hf_expanded_capture(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(followup)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         totals["registration_failures"] += 1
                         logging.getLogger(__name__).exception(
@@ -869,6 +1035,8 @@ def _integrate_acquisition_run(run_id):
                         with transaction.atomic():
                             collection_job = queue_collection(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(collection_job)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         totals["registration_failures"] += 1
                         logging.getLogger(__name__).exception(
@@ -881,6 +1049,8 @@ def _integrate_acquisition_run(run_id):
                             card_job = queue_card(captured_claim.pk, observation.pk)
                         if card_job is not None:
                             _dispatch_if_enabled(card_job)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         totals["registration_failures"] += 1
                         logging.getLogger(__name__).exception(
@@ -893,6 +1063,8 @@ def _integrate_acquisition_run(run_id):
                         with transaction.atomic():
                             followup = queue_hf_search_hit(captured_claim.pk, observation.pk)
                         _dispatch_if_enabled(followup)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         totals["registration_failures"] += 1
                         logging.getLogger(__name__).exception(
@@ -920,6 +1092,8 @@ def _integrate_acquisition_run(run_id):
                     with transaction.atomic():
                         publisher_job = queue_hf_publisher_socials(link.claim_id, observation.pk)
                     _dispatch_if_enabled(publisher_job)
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     totals["registration_failures"] += 1
                     logging.getLogger(__name__).exception(
@@ -1042,6 +1216,7 @@ def _apply_acquisition_integration(run_id):
     """Reconcile a saved run with durable, finite follow-up retries."""
     from datetime import timedelta
 
+    from celery.exceptions import SoftTimeLimitExceeded
     from django.db import transaction
     from django.utils import timezone
 
@@ -1061,13 +1236,18 @@ def _apply_acquisition_integration(run_id):
         from core.product_identity_locks import ProductNameBusy
         from core.product_release_pipeline import ReleaseIdentityBusy
 
+        after_link_id = int(scope.cursor) if scope.cursor and scope.cursor.isdigit() else None
         try:
             token = _active_acquisition_integration.set(True)
             try:
                 with transaction.atomic():
-                    result = _integrate_acquisition_run(run_id)
+                    result = _integrate_acquisition_run(run_id, after_link_id=after_link_id)
             finally:
                 _active_acquisition_integration.reset(token)
+        except SoftTimeLimitExceeded:
+            # Propagate cleanly so the outer atomic block rolls back without burning retry strikes
+            # or attempting scope.save() inside an aborted transaction.
+            raise
         except (ReleaseIdentityBusy, ProductNameBusy, MappingBusy):
             scope.outcome = "pending"
             scope.execution_state = "pending"
@@ -1089,6 +1269,16 @@ def _apply_acquisition_integration(run_id):
             scope.retry_at = timezone.now() + timedelta(hours=6)
             scope.error_code = "awaiting_product_identity"
             scope.enumeration_complete = False
+        elif result.get("more_links") and not result["registration_failures"]:
+            # Fanout cap hit cleanly: persist cursor progress without burning retry strikes.
+            scope.cursor = result.get("next_cursor")
+            scope.outcome = "pending"
+            scope.execution_state = "pending"
+            scope.coverage_state = "partial"
+            scope.retry_at = None
+            scope.error_code = "claim_fanout_chunk"
+            scope.enumeration_complete = False
+            dispatch_due_recovery()
         elif result["registration_failures"]:
             scope.raw_count += 1
             scope.outcome = "failed" if scope.raw_count >= 3 else "pending"
@@ -1098,13 +1288,14 @@ def _apply_acquisition_integration(run_id):
             scope.error_code = "followup_registration_failed"
             scope.enumeration_complete = False
         else:
+            scope.cursor = None
             scope.outcome = "complete"
             scope.execution_state = "completed"
             scope.coverage_state = "complete"
             scope.retry_at = None
             scope.error_code = None
             scope.enumeration_complete = True
-        scope.save(update_fields=["raw_count", "outcome", "execution_state", "coverage_state",
+        scope.save(update_fields=["cursor", "raw_count", "outcome", "execution_state", "coverage_state",
                                   "retry_at", "error_code", "enumeration_complete"])
         return {**result, "status": scope.outcome}
 
@@ -1343,6 +1534,7 @@ def execute_hf_name_search(job_id, *, client):
             )
             if new_observations and not marker_created:
                 marker = models.CollectionScopeRun.objects.select_for_update().get(pk=marker.pk)
+                marker.cursor = None
                 marker.outcome = "pending"
                 marker.execution_state = "pending"
                 marker.coverage_state = "pending"
@@ -1350,7 +1542,7 @@ def execute_hf_name_search(job_id, *, client):
                 marker.raw_count = 0
                 marker.enumeration_complete = False
                 marker.error_code = None
-                marker.save(update_fields=["outcome", "execution_state", "coverage_state", "retry_at",
+                marker.save(update_fields=["cursor", "outcome", "execution_state", "coverage_state", "retry_at",
                                            "raw_count", "enumeration_complete", "error_code"])
     success = outcome == "found"
     exhausted = prior_attempts + 1 >= 3 or cursor_cycle
@@ -1379,12 +1571,13 @@ def execute_hf_name_search(job_id, *, client):
 
 def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, max_seconds=None):
     """Select a finite page of due HF or GitHub jobs; preview makes no calls."""
+    from contextlib import contextmanager
     from datetime import timedelta
-    from itertools import chain
     from time import monotonic
     from uuid import UUID
 
-    from django.db.models import Exists, OuterRef, Q
+    from django.db import OperationalError, connection, transaction
+    from django.db.models import BooleanField, Case, Exists, OuterRef, Q, Value, When
     from django.utils import timezone
 
     from core import models
@@ -1401,35 +1594,117 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, 
             job_ids = [UUID(str(value)) for value in job_ids]
         except (ValueError, TypeError, AttributeError) as error:
             raise ValueError("Invalid job identity") from error
+
+    @contextmanager
+    def _bounded_read(cap_ms: int = 5000):
+        """Run a short selection read under a restored statement_timeout; never held across HTTP."""
+        if connection.vendor != "postgresql":
+            yield
+            return
+        timeout_ms = cap_ms
+        if deadline is not None:
+            rem_ms = int((deadline - monotonic()) * 1000)
+            timeout_ms = max(250, min(cap_ms, rem_ms))
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SHOW statement_timeout")
+                previous_timeout = cursor.fetchone()[0]
+                cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{timeout_ms}ms"])
+            try:
+                yield
+            finally:
+                if not connection.needs_rollback:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT set_config('statement_timeout', %s, true)", [previous_timeout])
+
+    def _safe_select(fn, default):
+        if deadline is not None and monotonic() >= deadline:
+            return default
+        try:
+            with _bounded_read():
+                return fn()
+        except OperationalError:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "HF acquisition candidate selection timed out; skipping lane this turn", exc_info=True
+            )
+            return default
+
     now = timezone.now()
-    pending = models.CollectionScopeRun.objects.filter(
-        run__job_id=OuterRef("pk"), scope_kind="numeric_projection", outcome="pending",
-    )
-    pending_integration = models.CollectionScopeRun.objects.filter(
+    # Invert priority sets to drive from indexed CollectionScopeRun partials instead of
+    # correlated EXISTS scans across 13k+ CollectionJob rows.
+    int_scope_qs = models.CollectionScopeRun.objects.filter(
         Q(retry_at__isnull=True) | Q(retry_at__lte=now),
-        run__job_id=OuterRef("pk"), scope_kind="release_integration", outcome="pending",
+        scope_kind="release_integration",
+        outcome="pending",
     )
-    qs = models.CollectionJob.objects.filter(
-            source_id__in=["hf", "github"], operation="release_acquisition", mode="manual", state="ready",
-        ).annotate(projection_pending=Exists(pending), integration_pending=Exists(pending_integration)).filter(
-            Q(last_success__isnull=True) | Q(projection_pending=True) | Q(integration_pending=True),
-        ).filter(Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now) | Q(integration_pending=True))
-    qs = qs.filter(Q(active_run__isnull=True) | Q(active_run__lease_expires_at__lte=now))
+    proj_scope_qs = models.CollectionScopeRun.objects.filter(
+        scope_kind="numeric_projection",
+        outcome="pending",
+    )
+    if job_ids is not None:
+        int_scope_qs = int_scope_qs.filter(run__job_id__in=job_ids)
+        proj_scope_qs = proj_scope_qs.filter(run__job_id__in=job_ids)
+    pending_integration_job_ids = _safe_select(
+        lambda: set(int_scope_qs.values_list("run__job_id", flat=True).distinct()[:200]),
+        set(),
+    )
+    pending_projection_job_ids = _safe_select(
+        lambda: set(proj_scope_qs.values_list("run__job_id", flat=True).distinct()[:200]),
+        set(),
+    )
+
+    qs = (
+        models.CollectionJob.objects.filter(
+            source_id__in=["hf", "github"],
+            operation="release_acquisition",
+            mode="manual",
+            state="ready",
+        )
+        .annotate(
+            projection_pending=Case(
+                When(pk__in=pending_projection_job_ids, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
+            integration_pending=Case(
+                When(pk__in=pending_integration_job_ids, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
+        )
+        .filter(
+            Q(last_success__isnull=True)
+            | Q(pk__in=pending_projection_job_ids)
+            | Q(pk__in=pending_integration_job_ids),
+        )
+        .filter(
+            Q(next_retry_at__isnull=True)
+            | Q(next_retry_at__lte=now)
+            | Q(pk__in=pending_integration_job_ids)
+        )
+        .filter(Q(active_run__isnull=True) | Q(active_run__lease_expires_at__lte=now))
+    )
     claim_links = models.EventDossierClaimCollectionJob.objects.filter(job_id=OuterRef("pk"))
     if job_ids is not None:
         qs = qs.filter(pk__in=job_ids)
     else:
-        # Omit retired assertion-only searches before paging new captures.
-        # Keep pending integrations available for their existing deferral.
         independent_links = claim_links.exclude(claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE)
         qs = qs.filter(
             ~Q(job_key__startswith="release-hf-search:")
             | Exists(independent_links)
-            | Q(integration_pending=True)
+            | Q(pk__in=pending_integration_job_ids)
         )
-    jobs = qs.exclude(targets__target_role="registration_sweep").filter(
-        ~Q(last_attempt__status="failed") | Q(projection_pending=True) | Q(integration_pending=True)
-    ).order_by("created_at", "pk")
+    jobs = (
+        qs.exclude(targets__target_role="registration_sweep")
+        .filter(
+            ~Q(last_attempt__status="failed")
+            | Q(pk__in=pending_projection_job_ids)
+            | Q(pk__in=pending_integration_job_ids)
+        )
+        .order_by("created_at", "pk")
+    )
     from monitor.pulse_processing import identity_control_selected
 
     stopped = False
@@ -1437,21 +1712,65 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, 
         from monitor.pulse_control import read_status
 
         stopped = read_status()["status"] in {"stopped", "stop_requested", "unavailable"}
+    capture_page_size = max(limit * 10, 50)
     if stopped and job_ids is None:
-        # Identity is deliberately paused, but new source captures may continue.
-        ordered_jobs = jobs.filter(integration_pending=False).iterator(chunk_size=100)
+        ordered_jobs = _safe_select(
+            lambda: list(jobs.exclude(pk__in=pending_integration_job_ids)[:capture_page_size]),
+            [],
+        )
     elif limit > 1:
         from core.release_chart_collection import FRESH_READING_WINDOW
 
-        pending_jobs = jobs.filter(integration_pending=True)
-        recent_links = claim_links.filter(
-            claim__event_dossier_source__post__fetched_at__range=(now - FRESH_READING_WINDOW, now),
+        pending_jobs = (
+            jobs.filter(pk__in=pending_integration_job_ids)
+            if pending_integration_job_ids
+            else jobs.none()
         )
-        recent_jobs = pending_jobs.filter(Exists(recent_links))
+        # Invert recent_links: start from FRESH_READING_WINDOW posts (idx_posts_fetched_id_c)
+        # instead of scanning 13k+ CollectionJob rows with correlated EXISTS.
+        recent_post_ids = _safe_select(
+            lambda: list(
+                models.Post.objects.filter(fetched_at__range=(now - FRESH_READING_WINDOW, now))
+                .order_by("-fetched_at", "-pk")
+                .values_list("pk", flat=True)[:500]
+            ),
+            [],
+        )
+        recent_link_job_ids: set = set()
+        recent_capture_job_ids: set = set()
+        if recent_post_ids:
+            recent_link_job_ids = _safe_select(
+                lambda: set(
+                    models.EventDossierClaimCollectionJob.objects.filter(
+                        claim__event_dossier_source__post_id__in=recent_post_ids
+                    )
+                    .values_list("job_id", flat=True)
+                    .distinct()[:200]
+                ),
+                set(),
+            )
+            if job_ids is None and recent_link_job_ids:
+                recent_capture_job_ids = _safe_select(
+                    lambda: set(
+                        models.EventDossierClaimCollectionJob.objects.filter(
+                            claim__event_dossier_source__post_id__in=recent_post_ids
+                        )
+                        .exclude(
+                            job__job_key__startswith="release-hf-search:",
+                            claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE,
+                        )
+                        .values_list("job_id", flat=True)
+                        .distinct()[:200]
+                    ),
+                    set(),
+                )
 
-        def eligible_integrations(candidates):
-            # A bounded page advances past rejected history without retry costs.
-            for candidate in candidates[:25]:
+        recent_int_ids = pending_integration_job_ids & recent_link_job_ids
+        recent_jobs = jobs.filter(pk__in=recent_int_ids) if recent_int_ids else jobs.none()
+
+        def eligible_integrations(candidates_qs):
+            candidates = _safe_select(lambda: list(candidates_qs[:25]), [])
+            for candidate in candidates:
                 if _has_eligible_claim(candidate):
                     yield candidate
                 elif execute:
@@ -1462,58 +1781,65 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, 
 
         def fair_jobs():
             selected = set()
-            recent = next(eligible_integrations(recent_jobs), None)
+            recent = next(eligible_integrations(recent_jobs), None) if recent_int_ids else None
             if recent is not None:
                 selected.add(recent.pk)
                 yield recent
-            captures = jobs.filter(integration_pending=False)
+            captures = jobs.filter(last_success__isnull=True).exclude(pk__in=pending_integration_job_ids)
             fallback = None
-            if job_ids is None:
-                recent_capture_links = recent_links.exclude(
-                    job__job_key__startswith="release-hf-search:",
-                    claim__scope_key__startswith=_PULSE_ASSERTION_SCOPE,
+            if job_ids is None and recent_capture_job_ids:
+                recent_cap_candidates = _safe_select(
+                    lambda: list(captures.filter(pk__in=recent_capture_job_ids)[:25]),
+                    [],
                 )
-                recent_captures = captures.filter(last_success__isnull=True).filter(Exists(recent_capture_links))
-                fresh = next((job for job in recent_captures[:25] if _has_eligible_claim(job)), None)
+                fresh = next((job for job in recent_cap_candidates if _has_eligible_claim(job)), None)
                 if fresh is not None:
-                    # Start the fall-through query before a fresh capture can
-                    # register new work for a separate dispatch.
-                    pending_captures = captures.exclude(pk=fresh.pk).iterator(chunk_size=100)
-                    first_pending = next(pending_captures, None)
-                    fallback = chain((first_pending,), pending_captures) if first_pending is not None else ()
+                    # Snapshot fallback candidates inside a bounded read BEFORE yielding fresh
+                    # so no server-side DB cursor stays open across HTTP capture calls.
+                    fallback = _safe_select(
+                        lambda: list(captures.exclude(pk=fresh.pk)[:capture_page_size]),
+                        [],
+                    )
                     selected.add(fresh.pk)
                     yield fresh
-            # Keep a turn for already-queued zero-HTTP numeric projections so
-            # recovered captures never starve behind uncaptured backlog jobs.
-            proj_candidate = next(
-                (
-                    job
-                    for job in jobs.filter(projection_pending=True, integration_pending=False)
-                    .exclude(pk__in=selected)[:25]
-                    if _has_eligible_claim(job)
-                ),
-                None,
-            )
-            if proj_candidate is not None:
-                selected.add(proj_candidate.pk)
-                yield proj_candidate
+            # Keep a turn for already-queued zero-HTTP numeric projections.
+            proj_only_ids = pending_projection_job_ids - pending_integration_job_ids - selected
+            if proj_only_ids:
+                proj_candidates = _safe_select(
+                    lambda: list(jobs.filter(pk__in=proj_only_ids)[:25]),
+                    [],
+                )
+                proj_candidate = next((job for job in proj_candidates if _has_eligible_claim(job)), None)
+                if proj_candidate is not None:
+                    selected.add(proj_candidate.pk)
+                    yield proj_candidate
             # Keep a turn for older saved integration alongside new captures.
-            if recent is None or limit > 2:
-                older_jobs = pending_jobs.exclude(Exists(recent_links)) if recent is not None else pending_jobs
-                older = next(eligible_integrations(older_jobs), None)
-                if older is not None:
-                    selected.add(older.pk)
-                    yield older
-            yield from (
-                job
-                for job in (fallback if fallback is not None else captures.iterator(chunk_size=100))
-                if job.pk not in selected
+            if pending_integration_job_ids and (recent is None or limit > 2):
+                older_ids = (
+                    (pending_integration_job_ids - recent_int_ids - selected)
+                    if recent is not None
+                    else (pending_integration_job_ids - selected)
+                )
+                if older_ids:
+                    older = next(eligible_integrations(jobs.filter(pk__in=older_ids)), None)
+                    if older is not None:
+                        selected.add(older.pk)
+                        yield older
+            fallback_rows = (
+                fallback
+                if fallback is not None
+                else _safe_select(lambda: list(captures[:capture_page_size]), [])
             )
-            yield from eligible_integrations(pending_jobs.exclude(pk__in=selected))
+            for job in fallback_rows:
+                if job.pk not in selected:
+                    yield job
+            remaining_int_ids = pending_integration_job_ids - selected
+            if remaining_int_ids:
+                yield from eligible_integrations(jobs.filter(pk__in=remaining_int_ids))
 
         ordered_jobs = fair_jobs()
     else:
-        ordered_jobs = jobs.iterator(chunk_size=100)
+        ordered_jobs = _safe_select(lambda: list(jobs[:capture_page_size]), [])
     rows = []
     skipped_excluded = 0
     for job in ordered_jobs:
@@ -1703,7 +2029,7 @@ def link_source_reported_parent(claim, parent_observation):
                 and locked_parent.source_identifier.casefold() == repo.casefold()
                 and locked_parent.projection_kind == parent_observation.projection_kind,
                 "parent observation changed during lineage resolution")
-        child_id = models.Product.objects.filter(repo_id__iexact=expanded.source_identifier).values_list("pk", flat=True).first()
+        child_id = models.Product.objects.filter(repo_id=expanded.source_identifier).values_list("pk", flat=True).first()
         product_ids = {parent_product.pk}
         if child_id is not None:
             product_ids.add(child_id)
@@ -1768,7 +2094,7 @@ def queue_hf_lineage_parent(claim_id, expanded_observation_id):
     dossier = canonical_dossier(claim.event_dossier_source.event_dossier_id)
     latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
     require(not latest or latest.outcome not in {"non_release", "scam"}, "excluded release")
-    product = models.Product.objects.filter(repo_id__iexact=repo).first()
+    product = models.Product.objects.filter(repo_id=repo).first()
     if product is not None:
         saved = models.CollectionObservation.objects.filter(
             product=product, run__job__source_id="hf", run__job__operation="release_acquisition",
@@ -2021,7 +2347,12 @@ def link_reviewed_github_product(observation, row):
     return mapping
 
 
-def integrate_github_capture(observation):
+def integrate_github_capture(
+    observation,
+    *,
+    after_link_id: int | None = None,
+    max_links: int | None = MAX_INTEGRATION_LINKS_PER_CHUNK,
+):
     """Attach a verified saved capture to every currently linked dossier."""
     from django.db import transaction
 
@@ -2036,7 +2367,21 @@ def integrate_github_capture(observation):
         snapshot_resource(observation)
         link_reviewed_github_product(observation, row)
         request = observation.inputs.select_related("input_request").get().input_request
-        for link in observation.run.job.dossier_claim_links.select_related("claim__event_dossier_source"):
+        link_qs = observation.run.job.dossier_claim_links.select_related(
+            "claim__event_dossier_source"
+        ).order_by("pk")
+        if after_link_id is not None:
+            link_qs = link_qs.filter(pk__gt=after_link_id)
+        if max_links is not None:
+            fetched_links = list(link_qs[: max_links + 1])
+            more_links = len(fetched_links) > max_links
+            links = fetched_links[:max_links]
+            next_cursor = str(links[-1].pk) if more_links and links else None
+        else:
+            links = list(link_qs)
+            more_links = False
+            next_cursor = None
+        for link in links:
             dossier = canonical_dossier(link.claim.event_dossier_source.event_dossier_id)
             event_source = attach_source(dossier.pk, observation_id=observation.pk)
             capture_claim = add_claim(event_source.pk, claim_kind="release_context",
@@ -2051,10 +2396,11 @@ def integrate_github_capture(observation):
                 owner_job = queue_owner(capture_claim.pk, observation.pk)
                 if owner_job is not None:
                     _dispatch_if_enabled(owner_job)
-        if _has_eligible_claim(observation.run.job):
+        if not more_links and _has_eligible_claim(observation.run.job):
             from core.source_metric_projection import retain_release_projection_followup
 
             retain_release_projection_followup(observation)
+    return {"more_links": more_links, "next_cursor": next_cursor}
 
 
 def github_repository_outcome(status, row, target_identifier):

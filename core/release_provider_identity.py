@@ -134,7 +134,7 @@ def hf_model_metadata(repo, budget, *, publisher_cited=False, allow_case_redirec
         identifier_scope__code="model",
         source_subject_kind="repository",
         external_identifier__iexact=repo,
-        subject__product__repo_id__iexact=repo,
+        subject__product__repo_id=repo,
         publisher_account__data_source_id="hf",
         publisher_account__normalized_identifier=repo.split("/")[0].casefold(),
     ).first()
@@ -346,7 +346,7 @@ def bind_hf_model(product, payload, evidence_url, *, cited_repo=None, require_ex
             or product.publisher_account.normalized_identifier != namespace.casefold()
         )
         or _model_mappings(product).exclude(external_identifier__iexact=repo).exists()
-        or models.Product.objects.filter(repo_id__iexact=repo)
+        or models.Product.objects.filter(repo_id=repo)
         .exclude(pk=product.pk)
         .exists()
     ):

@@ -560,7 +560,7 @@ def _evidence_documents(evidence):
 def _hf_release_product_allows_measurement(evidence):
     from core.release_chart_collection import MODEL_CATEGORIES
 
-    return not Product.objects.filter(repo_id__iexact=evidence.source_identifier).exclude(
+    return not Product.objects.filter(repo_id=evidence.source_identifier).exclude(
         Q(product_type__isnull=True) | Q(product_type__code__in=MODEL_CATEGORIES),
         private=False,
         disabled=False,
@@ -1059,7 +1059,7 @@ def _release_contract_is_dedicated(contract, evidence):
         "subject__subject_kind": "product",
     }
     if source == "hf":
-        filters["subject__product__repo_id__iexact"] = evidence.source_identifier
+        filters["subject__product__repo_id"] = evidence.source_identifier
     return contract.mappings.filter(**filters).exists()
 
 

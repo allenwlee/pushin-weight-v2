@@ -128,10 +128,14 @@ def drain_product_release_detections(*, identity_retry: int = 0) -> dict[str, ob
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return {"status": "disabled"}
-    from core.product_release_acquisition import dispatch_detection_drain
+    from core.product_release_acquisition import (
+        clear_detection_drain_wakeup,
+        dispatch_detection_drain,
+    )
     from monitor.pulse_processing import process_saved_findings
 
-    detection = process_saved_findings(limit=50, max_seconds=25)
+    clear_detection_drain_wakeup()
+    detection = process_saved_findings(limit=25, max_seconds=15)
     delays = (5, 15, 30)
     if detection.get("status") == "busy" and 0 <= identity_retry < len(delays):
         dispatch_detection_drain(
@@ -173,6 +177,7 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     from core.product_release_acquisition import (
         dispatch_due_recovery,
         drain_due_hf_acquisitions,
+        pop_recovery_wakeup_dossiers,
         recover_release_registrations,
     )
     from core.product_release_source_queue import (
@@ -185,13 +190,17 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         recover_release_projection_followups,
     )
 
+    # Clear wakeup coalescing token at task start and merge any coalesced scoped dossier IDs.
+    effective_dossier_ids, more_coalesced_dossiers = pop_recovery_wakeup_dossiers(
+        dossier_ids=dossier_ids
+    )
     # Cap acquisition/reconciliation steps at 85s and chart metrics at 100s so
     # the task finishes cleanly with headroom before soft_time_limit=110 / SIGKILL=120.
     started_at = monotonic()
     work_deadline = started_at + 85
     metric_deadline = started_at + 100
     budget_deferred = False
-    scope = {"dossier_ids": dossier_ids} if dossier_ids is not None else {}
+    scope = {"dossier_ids": effective_dossier_ids} if effective_dossier_ids is not None else {}
 
     def _work_remaining() -> float:
         return work_deadline - monotonic()
@@ -200,6 +209,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         from monitor.pulse_processing import process_saved_findings
 
         detection = process_saved_findings()
+    except SoftTimeLimitExceeded:
+        raise
     except Exception:
         logger.exception("Release detection recovery failed; later wake-up can retry")
         detection = {"status": "error"}
@@ -210,6 +221,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
             mapping_reconciliation = drain_mapping_reconciliations(
                 limit=10, page_size=25, max_seconds=mapping_budget,
             )
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.exception("Release mapping reconciliation failed; later wake-up can retry")
             mapping_reconciliation = {"status": "error"}
@@ -221,6 +234,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     if source_budget >= 2:
         try:
             source_detection = drain_observations(limit=25, max_seconds=source_budget)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.exception("Source release detection recovery failed; later wake-up can retry")
             source_detection = {"status": "error"}
@@ -231,6 +246,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     if _work_remaining() >= 5:
         try:
             registrations = recover_release_registrations(limit=25)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.exception("Release registration recovery failed; later wake-up can retry")
             registrations = {"status": "error"}
@@ -241,6 +258,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     if _work_remaining() >= 5:
         try:
             projections = recover_release_projection_followups(limit=25)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.exception("Release measurement follow-up failed; later wake-up can retry")
             projections = {"status": "error"}
@@ -251,6 +270,8 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
     if _work_remaining() >= 5:
         try:
             projection_drain = drain_pending_release_projections(limit=10)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             logger.exception("Release numeric projection drain failed; later wake-up can retry")
             projection_drain = {"status": "error"}
@@ -316,7 +337,7 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
         and chart_metrics.get("status") == "deferred" and not retry_at
     )
     if not delayed and (detection_progress or source_progress or projection_progress
-                        or mapping_progress or budget_deferred
+                        or mapping_progress or budget_deferred or more_coalesced_dossiers
                         or chart_metrics.get("fresh_due_remaining")
                         or chart_metrics.get("fresh_publisher_progress")
                         or (chart_deferred and _fresh_exact_release_capture(result))):

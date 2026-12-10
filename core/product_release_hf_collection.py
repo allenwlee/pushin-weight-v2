@@ -96,7 +96,7 @@ def integrate_collection(observation):
     family = family_from_collection(document, repo)
     if family is None:
         return 0
-    product = models.Product.objects.filter(repo_id__iexact=repo).select_related("product_type").first()
+    product = models.Product.objects.filter(repo_id=repo).select_related("product_type").first()
     if product is None or not product.brand_id:
         return None  # Retain saved integration until identity becomes available.
     request = observation.inputs.select_related("input_request").get().input_request

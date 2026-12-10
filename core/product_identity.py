@@ -291,19 +291,48 @@ def _publisher_native_candidates(owner, name):
     from django.db.models.functions import Collate
 
     from core.collection_identity import qualified_catalog_ownership
-    from core.models import Account
+    from core.models import Account, BrandAccount, BrandCompany, CompanyAccount
     from core.product_identity_locks import hf_offering_name_pattern
 
-    accounts = Account.objects.filter(data_source_id="hf").filter(
-        Q(brands__brand_id=owner, brands__role_id="official")
-        | Q(companies__company__brands__brand_id=owner, companies__role_id="official")
-    ).distinct()
+    brand_account_ids = set(
+        BrandAccount.objects.filter(
+            brand_id=owner, role_id="official", account__data_source_id="hf"
+        ).values_list("account_id", flat=True)
+    )
+    company_ids = list(
+        BrandCompany.objects.filter(brand_id=owner).values_list("company_id", flat=True)
+    )
+    if company_ids:
+        brand_account_ids.update(
+            CompanyAccount.objects.filter(
+                company_id__in=company_ids, role_id="official", account__data_source_id="hf"
+            ).values_list("account_id", flat=True)
+        )
+    if not brand_account_ids:
+        return set()
+    accounts = Account.objects.filter(pk__in=brand_account_ids, data_source_id="hf")
     by_namespace = {account.normalized_identifier: account for account in accounts if account.normalized_identifier}
     if not by_namespace:
         return set()
+    # Prefilter via idx_products_norm_repo_id ("C" collation supports native prefix LIKE)
+    # before taking FOR UPDATE row locks and applying the exact regex.
+    ns_predicates = []
+    ns_params = []
+    for ns in sorted(by_namespace):
+        escaped = ns.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        ns_predicates.append(
+            r"""(lower(btrim(products.repo_id::text COLLATE "default", E' \t\r\n\f\v\u00a0\u3000')) COLLATE "C") LIKE %s ESCAPE '\'"""
+        )
+        ns_params.append(f"{escaped}/%")
     namespaces = "|".join(re.escape(value) for value in by_namespace)
     pattern = "^(" + namespaces + ")/" + hf_offering_name_pattern(name).removeprefix("^")
-    matches = _locked_catalog_products().annotate(native=Collate("repo_id", "C")).filter(native__iregex=pattern)
+    matches = (
+        _locked_catalog_products()
+        .filter(repo_id__isnull=False)
+        .extra(where=[f"({' OR '.join(ns_predicates)})"], params=ns_params)
+        .annotate(native=Collate("repo_id", "C"))
+        .filter(native__iregex=pattern)
+    )
     candidates = set()
     for product in matches.order_by("pk")[:2]:
         account = by_namespace[product.repo_id.split("/")[0].casefold()]
@@ -502,7 +531,21 @@ def _resolve_hosted_publisher_product(anchor, finding):
         extraction_version="pulse-product-identity-v1",
         reported_product__display_name__iexact=name,
     ).values_list("reported_product_id", flat=True).distinct()[:2])
-    named = Product.objects.filter(display_name__iexact=name)
+    from core.product_aliases import lookup_product_identifiers
+
+    name_cf = name.casefold()
+    exact_named_ids = [
+        hit.product_id
+        for hit in lookup_product_identifiers(
+            name,
+            min_trust="confirmed",
+            match_mode="name",
+            include_inactive=True,
+            entry_sources=("product_display_name",),
+        )
+        if hit.raw_value.casefold() == name_cf
+    ]
+    named = Product.objects.filter(pk__in=exact_named_ids) if exact_named_ids else Product.objects.none()
     if len(proven_ids) == 1:
         product = named.select_for_update().filter(pk=next(iter(proven_ids))).first()
         if not product or not release_category_supports_product(
@@ -1308,10 +1351,13 @@ def resolve_saved_release_finding(*, claim_id):
         # Smart-Matcher stage 5a: the ordinary paths left a Product-link gap; fill it from
         # our own records (confirmed or corroborated alias, or the one named sibling on the
         # same brand) without creating anything or calling a provider.
+        from celery.exceptions import SoftTimeLimitExceeded
         from core.smart_matcher import resolve_product_link
 
         try:
             matched = resolve_product_link(dossier, claim, finding)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:  # noqa: BLE001 - identity must not fail because a lookup did
             logging.getLogger(__name__).exception("Smart-Matcher identify failed for claim %s", claim.pk)
             matched = None
@@ -1477,15 +1523,23 @@ def _materialize_reported_relationships(claim, product, finding):
         )
     )
     if reverse_names:
+        from django.db.models import Value
+        from django.db.models.functions import MD5, Upper
+
         name_filter = Q()
+        hash_values = []
         for label in reverse_names:
             name_filter |= Q(related_offering_name__iexact=label)
+            hash_values.append(MD5(Upper(Value(label))))
         incoming = list(
-            EventDossierClaim.objects.filter(
+            EventDossierClaim.objects.annotate(_rel_hash=MD5(Upper("related_offering_name")))
+            .filter(
                 name_filter,
+                _rel_hash__in=hash_values,
                 scope_key__startswith="pulse-relationship-v1:",
                 reported_relationship_type_id__isnull=False,
-            ).exclude(event_dossier_source_id=claim.event_dossier_source_id)
+            )
+            .exclude(event_dossier_source_id=claim.event_dossier_source_id)
             .select_related("reported_relationship_type")[:10]
         )
         for rel_claim in incoming:
@@ -2077,24 +2131,36 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
     ).filter(valid_review, bad_anchors=False).filter(Q(has_anchor=True) | binding_review_q()).filter(
         Q(latest_outcome__isnull=True) | ~Q(latest_outcome__in=("non_release", "scam", "superseded"))
     ).order_by("first_seen_at", "pk").distinct()
-    if not candidates.filter(pk=current.pk).exists():
+    # Evaluate the 5-subquery candidate set ONCE instead of 6-7 separate SQL round-trips.
+    from django.db.models import BooleanField, ExpressionWrapper
+
+    candidate_rows = list(
+        candidates.annotate(
+            _has_binding_review=ExpressionWrapper(binding_review_q(), output_field=BooleanField())
+        ).values_list("pk", "source_count", "claim_count", "_has_binding_review")
+    )
+    by_pk = {pk: (src_cnt, clm_cnt, has_rev) for pk, src_cnt, clm_cnt, has_rev in candidate_rows}
+    if current.pk not in by_pk:
         return {"status": "conflict", "merged_ids": [], "more_remaining": False}
-    oversized = candidates.filter(unbound_review_q(), source_count__lte=1, claim_count__gt=claim_limit)
-    if oversized.filter(pk=current.pk).exists():
+    cur_src, cur_clm, cur_rev = by_pk[current.pk]
+    if not cur_rev and cur_src <= 1 and cur_clm > claim_limit:
         return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
-    oversized_exists = oversized.exists()
-    candidates = candidates.filter(Q(source_count__gt=1) | binding_review_q() | Q(claim_count__lte=claim_limit))
-    reviewed_ids = list(candidates.filter(binding_review_q()).values_list("pk", flat=True)[:2])
+    oversized_exists = any(
+        (not has_rev) and src_cnt <= 1 and clm_cnt > claim_limit
+        for _pk, src_cnt, clm_cnt, has_rev in candidate_rows
+    )
+    filtered_rows = [
+        row for row in candidate_rows
+        if row[1] > 1 or row[3] or row[2] <= claim_limit
+    ]
+    reviewed_ids = [pk for pk, _s, _c, has_rev in filtered_rows if has_rev][:2]
     if len(reviewed_ids) > 1:
         return {"status": "review_conflict", "merged_ids": [], "more_remaining": False}
-    consolidated_ids = list(candidates.filter(
-        unbound_review_q(), source_count__gt=1,
-    ).values_list("pk", flat=True)[:2])
+    consolidated_ids = [pk for pk, src_cnt, _c, has_rev in filtered_rows if (not has_rev) and src_cnt > 1][:2]
     if len(consolidated_ids) > 1:
         return {"status": "conflict", "merged_ids": [], "more_remaining": False}
-    ids = list(candidates.values_list("pk", flat=True)[:candidate_limit + 1])
-    more_candidates = len(ids) > candidate_limit
-    ids = ids[:candidate_limit]
+    more_candidates = len(filtered_rows) > candidate_limit
+    ids = [pk for pk, _s, _c, _r in filtered_rows[:candidate_limit]]
     required_ids = {current.pk, *reviewed_ids, *consolidated_ids}
     if len(required_ids) > candidate_limit:
         return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
@@ -2105,10 +2171,7 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
                 return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
             ids[replace] = required
     dossiers = list(EventDossier.objects.select_for_update(of=("self",)).filter(pk__in=ids).select_related("current_review").order_by("pk"))
-    counts = {
-        pk: (post_count, claim_count)
-        for pk, post_count, claim_count in candidates.filter(pk__in=ids).values_list("pk", "source_count", "claim_count")
-    }
+    counts = {pk: (by_pk[pk][0], by_pk[pk][1]) for pk in ids}
     eligible = []
     for dossier in dossiers:
         remaining = deadline - monotonic()
@@ -2660,19 +2723,32 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
         )
         if not anchors:
             return None
-        # Reject dossiers carrying conflicting pulse-event-member-v1: markers for the same finding.
-        for anc in anchors:
-            if anc.scope_key.startswith("pulse-finding-v1:"):
-                fkey = anc.scope_key.split(":", 1)[1]
-                member_keys = set(
-                    EventDossierClaim.objects.filter(
-                        event_dossier_source__event_dossier=dossier,
-                        scope_key__startswith=f"pulse-event-member-v1:{fkey}:",
-                        extraction_version="pulse-event-identity-v1",
-                    ).values_list("scope_key", flat=True)[:3]
-                )
-                if len(member_keys) > 1:
-                    return None
+        # Reject dossiers carrying conflicting pulse-event-member-v1: markers for the same finding
+        # using 1 batch query per dossier instead of 1 query per anchor.
+        fkeys = [anc.scope_key.split(":", 1)[1] for anc in anchors if anc.scope_key.startswith("pulse-finding-v1:")]
+        if fkeys:
+            member_by_fkey: dict[str, set[str]] = {}
+            for sk in EventDossierClaim.objects.filter(
+                event_dossier_source__event_dossier=dossier,
+                scope_key__startswith="pulse-event-member-v1:",
+                extraction_version="pulse-event-identity-v1",
+            ).values_list("scope_key", flat=True):
+                parts = sk.split(":", 2)
+                if len(parts) >= 3:
+                    member_by_fkey.setdefault(parts[1], set()).add(sk)
+            if any(len(member_by_fkey.get(fk, ())) > 1 for fk in fkeys):
+                return None
+        # Batch-resolve pulse-self-identity-v1: product IDs for this dossier's anchors in 1 query.
+        self_id_scopes = {"pulse-self-identity-v1:" + fk for fk in fkeys}
+        self_id_map: dict[tuple, set[int]] = {}
+        if self_id_scopes:
+            for src_id, arch_id, sk, pid in EventDossierClaim.objects.filter(
+                event_dossier_source_id__in={anc.event_dossier_source_id for anc in anchors},
+                scope_key__in=self_id_scopes,
+                extraction_version="pulse-product-identity-v1",
+                reported_product__isnull=False,
+            ).values_list("event_dossier_source_id", "source_archive_id", "scope_key", "reported_product_id"):
+                self_id_map.setdefault((src_id, arch_id, sk), set()).add(pid)
         keys, categories, brands, products, versions, variants, posts = set(), set(), set(), set(), set(), set(), set()
         for anc in anchors:
             try:
@@ -2694,9 +2770,10 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
                 variants.add(f["variant"].casefold())
             if anc.event_dossier_source.post_id:
                 posts.add(anc.event_dossier_source.post_id)
-            pid = _resolved_anchor_product(anc, dossier)
-            if pid:
-                products.add(pid)
+            id_scope = "pulse-self-identity-v1:" + anc.scope_key.removeprefix("pulse-finding-v1:")
+            pids = self_id_map.get((anc.event_dossier_source_id, anc.source_archive_id, id_scope), set())
+            if len(pids) == 1:
+                products.add(next(iter(pids)))
         if dossier.current_review_id:
             det = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).select_related("product").first()
             if det:
@@ -2724,7 +2801,12 @@ def _reconcile_same_name_dossiers(*, claim_id, candidate_limit, max_merges, dead
             "anchors": anchors,
         }
 
-    dossiers = list(EventDossier.objects.select_for_update(of=("self",)).filter(pk__in=cand_ids).order_by("first_seen_at", "pk"))
+    dossiers = list(
+        EventDossier.objects.select_for_update(of=("self",))
+        .filter(pk__in=cand_ids)
+        .select_related("current_review")
+        .order_by("first_seen_at", "pk")
+    )
     profiles = []
     for d in dossiers:
         if monotonic() >= deadline:

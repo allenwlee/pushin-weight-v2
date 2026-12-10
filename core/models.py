@@ -1792,7 +1792,7 @@ class Account(models.Model):
                 if (
                     field_name == "handle"
                     and account.handle != validated
-                    and cls.x.filter(handle__iexact=validated)
+                    and cls.x.filter(normalized_handle=validated.lstrip("@").lower())
                     .exclude(author_id=target_id)
                     .exists()
                 ):
@@ -2145,6 +2145,15 @@ class ProductReleaseDetectionState(models.Model):
             models.Index(
                 fields=["requested_at", "post"], name="idx_release_detection_due",
                 condition=models.Q(completed_at__isnull=True) | models.Q(completed_at__lt=models.F("requested_at")),
+            ),
+            models.Index(
+                fields=["requested_at", "post"],
+                include=["retry_at"],
+                name="idx_rel_detect_active_due",
+                condition=(
+                    (models.Q(completed_at__isnull=True) | models.Q(completed_at__lt=models.F("requested_at")))
+                    & models.Q(attempts__lt=3)
+                ),
             ),
         ]
         constraints = [
@@ -4035,6 +4044,14 @@ class CollectionScopeRun(models.Model):
             models.Index(
                 fields=["retry_at", "id"], name="idx_rel_mapping_recon_due",
                 condition=models.Q(scope_kind="release_mapping_reconcile", outcome="pending"),
+            ),
+            models.Index(
+                fields=["retry_at", "run", "id"], name="idx_rel_integration_due",
+                condition=models.Q(scope_kind="release_integration", outcome="pending"),
+            ),
+            models.Index(
+                fields=["run", "id"], name="idx_rel_numeric_proj_due",
+                condition=models.Q(scope_kind="numeric_projection", outcome="pending"),
             ),
         ]
         constraints = (
@@ -9422,6 +9439,16 @@ class CollectionJob(models.Model):
             models.Index(fields=["state", "next_due_at"], name="idx_collection_job_due"),
             models.Index(fields=["updated_at", "id"], name="idx_lineage_wakeup_ready",
                          condition=models.Q(operation="lineage_wakeup", state="ready", last_success__isnull=True)),
+            models.Index(
+                fields=["created_at", "id"],
+                name="idx_rel_acq_ready_uncaptured",
+                condition=models.Q(
+                    operation="release_acquisition",
+                    mode="manual",
+                    state="ready",
+                    last_success__isnull=True,
+                ),
+            ),
         ]
         constraints = [
             models.CheckConstraint(condition=(models.Q(purpose="metric", contract__isnull=False) | models.Q(purpose__in=["catalog", "content"], contract__isnull=True)), name="ck_collection_job_contract"),
@@ -11128,6 +11155,31 @@ class EventDossierClaim(models.Model):
             models.Index(MD5(Upper("assertion_text")), models.F("id"),
                          condition=models.Q(scope_key__startswith="pulse-lineage-v1:", source_archive__isnull=False),
                          name="idx_ed_lineage_hash_id"),
+            models.Index(
+                MD5(Upper("assertion_text")),
+                models.F("id"),
+                condition=(
+                    models.Q(scope_key__startswith="pulse-finding-v1:")
+                    | models.Q(scope_key__startswith="pulse-name-v1:")
+                ),
+                name="idx_ed_claim_pulse_name_hash",
+            ),
+            models.Index(
+                MD5(Upper("related_offering_name")),
+                condition=models.Q(reported_relationship_type__isnull=False),
+                name="idx_ed_claim_rel_offering_hash",
+            ),
+            models.Index(
+                fields=["scope_key"],
+                condition=models.Q(extraction_version="pulse-publisher-preview-v1"),
+                name="idx_ed_claim_preview_scope",
+            ),
+            models.Index(
+                fields=["reported_brand", "recorded_at", "id"],
+                include=["event_dossier_source"],
+                condition=models.Q(scope_key__startswith="pulse-finding-v1:"),
+                name="idx_ed_claim_finding_brand_rec",
+            ),
         ]
         constraints = [
             models.CheckConstraint(

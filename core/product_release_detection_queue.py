@@ -471,7 +471,11 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
         except ProductNameBusy:
             # Same as a busy publication row: keep the saved post due for the next drain.
             result["busy"] += 1
-        except Exception:
+        except Exception as exc:
+            from celery.exceptions import SoftTimeLimitExceeded
+
+            if isinstance(exc, SoftTimeLimitExceeded):
+                raise
             logger.exception("Release detection failed for saved Post %s", post_id)
             result["failed"] += 1
             if requested is not None:
