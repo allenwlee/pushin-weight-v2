@@ -389,9 +389,13 @@ def read_home_counts(
                     SELECT b.nickname, p.created_at, 1::bigint
                     FROM health
                     CROSS JOIN LATERAL unnest(health.dirty_buckets) AS db(bucket_start)
-                    JOIN posts p
-                      ON p.created_at >= greatest(db.bucket_start, %s::timestamptz)
-                     AND p.created_at < least(db.bucket_start + interval '15 minutes', %s::timestamptz)
+                    CROSS JOIN LATERAL (
+                        SELECT p.tweet_id, p.created_at
+                        FROM posts p
+                        WHERE p.created_at >= greatest(db.bucket_start, %s::timestamptz)
+                          AND p.created_at < least(db.bucket_start + interval '15 minutes', %s::timestamptz)
+                        OFFSET 0
+                    ) p
                     CROSS JOIN LATERAL (
                         SELECT brand_id FROM posts_brands
                         WHERE post_id = p.tweet_id
