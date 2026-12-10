@@ -1636,6 +1636,10 @@ class Account(models.Model):
         indexes = [
             models.Index(fields=["handle"], name="idx_accounts_handle"),
             models.Index(fields=["last_seen_at"], name="idx_accounts_last_seen_at"),
+            models.Index(
+                fields=["data_source", "last_seen_at", "account_key"],
+                name="idx_accounts_src_last_seen_key",
+            ),
         ]
         ordering = ["handle"]
         constraints = [
@@ -2090,6 +2094,10 @@ class Post(models.Model):
             models.Index(
                 models.F("fetched_at").desc(), Collate("tweet_id", "C"),
                 name="idx_posts_fetched_id_c",
+            ),
+            models.Index(
+                fields=["fetched_at", "tweet_id"],
+                name="idx_posts_fetched_at_tweet_id",
             ),
             models.Index(fields=["created_at"], name="idx_posts_created_at"),
             models.Index(
@@ -6571,6 +6579,10 @@ class AccountProfileSnapshot(models.Model):
             models.Index(
                 fields=["account", "-last_observed_at"],
                 name="idx_profile_snap_account_last",
+            ),
+            models.Index(
+                fields=["last_observed_at", "id"],
+                name="idx_profile_snap_obs_id",
             ),
             models.Index(fields=["profile_hash"], name="idx_profile_snap_hash"),
         ]

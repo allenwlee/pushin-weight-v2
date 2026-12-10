@@ -70,7 +70,7 @@ class MaterializationDefinition:
         ):
             raise ValueError("Dirty ID capability must be an explicit local function name")
         if self.dirty_refresh_threshold is not None and (
-            not self.online_dirty_ids_capability or not 1 <= self.dirty_refresh_threshold <= 512
+            not self.online_dirty_ids_capability or not 1 <= self.dirty_refresh_threshold <= 4096
         ):
             raise ValueError("Dirty ID refresh threshold must fit the bounded tracker")
 

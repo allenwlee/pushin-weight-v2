@@ -40,6 +40,7 @@ HOME_COUNTS = MaterializationDefinition(
     bootstrap_timeout="300s",
     refresh_work_mem="16MB",
     online_barrier_attempts=61,
+    online_dirty_ids_capability="home_counts_dirty_post_ids_v1",
 )
 
 
@@ -184,38 +185,71 @@ def read_home_counts(
         split_start + timedelta(minutes=15)
         if midpoint is not None and split_start < midpoint else split_start
     )
-    # Writers track the earliest old/new timestamp affected by a count change.
-    # Discard its entire quarter hour so saved and live rows cannot overlap.
-    # Unknown/global invalidation still falls back to the exact source query.
-    health_sql = f"""
-        SELECT boundary FROM (
-            SELECT least(
-                cutoff, %s::timestamptz,
-                CASE WHEN source_generation = published_generation THEN cutoff
-                ELSE date_bin('15 minutes', dirty_since,
-                              TIMESTAMPTZ '2000-01-01 00:00:00+00') END
-            ) AS boundary, {_HISTORY_CLEAN} AS clean
-            FROM materialization_state
-            WHERE dataset_key = %s AND cutoff IS NOT NULL
-            AND published_generation IS NOT NULL
-            AND (source_generation = published_generation OR dirty_since IS NOT NULL)
-        ) publication WHERE clean OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
-    """
-    health_params = [day, HOME_COUNTS.dataset_key]
+    # Writers track the earliest old/new timestamp affected by a count change,
+    # plus bounded historical dirty_post_ids when 0256 is active. Discard only
+    # affected quarter-hour buckets so saved and live rows cannot overlap.
+    # Unknown/global/overflow invalidation still falls back to dirty_since or
+    # the exact source query.
     try:
         # A catalog/lifecycle preflight avoids taking a read lock on an initially
         # unpopulated view while its first ordinary REFRESH is running.
         with transaction.atomic(), connection.cursor() as cursor:
             if not _populated(cursor):
                 return None
+            dirty_cap_proc = (
+                f"{HOME_COUNTS.online_dirty_ids_capability}()"
+                if HOME_COUNTS.online_dirty_ids_capability
+                else None
+            )
+
+            preflight_sql = f"""
+                WITH pub AS (
+                    SELECT
+                        least(cutoff, %s::timestamptz) AS saved_cutoff,
+                        least(
+                            cutoff, %s::timestamptz,
+                            CASE WHEN source_generation = published_generation THEN cutoff
+                            ELSE date_bin('15 minutes', dirty_since,
+                                          TIMESTAMPTZ '2000-01-01 00:00:00+00') END
+                        ) AS clean_boundary,
+                        {_HISTORY_CLEAN} AS clean,
+                        dirty_post_ids,
+                        (COALESCE(to_regprocedure(%s) IS NOT NULL, FALSE)
+                         AND dirty_post_ids IS NOT NULL) AS use_dirty_ids
+                    FROM materialization_state
+                    WHERE dataset_key = %s AND cutoff IS NOT NULL
+                    AND published_generation IS NOT NULL
+                    AND (source_generation = published_generation OR dirty_since IS NOT NULL)
+                ), dirty_check AS (
+                    SELECT
+                        count(p.tweet_id)::int AS found_count
+                    FROM pub
+                    LEFT JOIN posts p
+                      ON pub.use_dirty_ids
+                     AND cardinality(pub.dirty_post_ids) > 0
+                     AND p.tweet_id = ANY(pub.dirty_post_ids)
+                )
+                SELECT
+                    CASE
+                        WHEN pub.use_dirty_ids AND dc.found_count = cardinality(pub.dirty_post_ids)
+                        THEN pub.saved_cutoff
+                        ELSE pub.clean_boundary
+                    END AS boundary
+                FROM pub
+                JOIN dirty_check dc ON TRUE
+                WHERE pub.clean
+                   OR (pub.use_dirty_ids AND dc.found_count = cardinality(pub.dirty_post_ids))
+                   OR pub.clean_boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00'
+            """
             cursor.execute(
-                f"WITH health AS ({health_sql}) SELECT boundary FROM health",
-                health_params,
+                preflight_sql,
+                [day, day, dirty_cap_proc, HOME_COUNTS.dataset_key],
             )
             publication = cursor.fetchone()
             if not publication:
                 return None
             boundary = publication[0]
+            saved_end = min(boundary, end)
             flag_sql = ""
             raw_flag_sql = ""
             for column, alias, value in (
@@ -239,10 +273,19 @@ def read_home_counts(
             if saved_start != start:
                 live_ranges.append((start, min(saved_start, end)))
             saved_edge_sql = ""
-            saved_edge_params = []
+            saved_edge_params: list[datetime] = []
+            dirty_split_exclude_sql = ""
+            dirty_split_exclude_params: list[datetime] = []
             if split_start != split_end:
                 saved_edge_sql = "AND NOT (bucket_start >= %s AND bucket_start < %s)"
                 saved_edge_params = [split_start, split_end]
+                dirty_split_exclude_sql = (
+                    "AND NOT (date_bin('15 minutes', p.created_at, "
+                    "TIMESTAMPTZ '2000-01-01 00:00:00+00') >= %s "
+                    "AND date_bin('15 minutes', p.created_at, "
+                    "TIMESTAMPTZ '2000-01-01 00:00:00+00') < %s)"
+                )
+                dirty_split_exclude_params = [split_start, split_end]
                 live_ranges.append((max(start, split_start), min(split_end, end)))
             live_range_sql = " OR ".join(
                 "(p.created_at >= %s AND p.created_at < %s)" for _ in live_ranges
@@ -250,19 +293,75 @@ def read_home_counts(
             live_range_params = [timestamp for interval in live_ranges for timestamp in interval]
             # Keep the time-bounded posts as the driver even for short tails;
             # a brand-first plan can scan all links and probe the large posts table.
-            # Recheck the publication boundary in the count statement's MVCC snapshot: an
-            # earlier concurrent correction forces the exact-source fallback.
+            # Recheck the publication boundary and resolve dirty 15-minute buckets
+            # in the count statement's own MVCC snapshot: any overflow or earlier
+            # concurrent deletion forces the exact-source fallback.
             cursor.execute(
                 f"""
-                WITH health AS (
-                    SELECT boundary FROM ({health_sql}) publication
-                    WHERE boundary >= %s
+                WITH pub AS (
+                    SELECT
+                        least(cutoff, %s::timestamptz) AS saved_cutoff,
+                        least(
+                            cutoff, %s::timestamptz,
+                            CASE WHEN source_generation = published_generation THEN cutoff
+                            ELSE date_bin('15 minutes', dirty_since,
+                                          TIMESTAMPTZ '2000-01-01 00:00:00+00') END
+                        ) AS clean_boundary,
+                        {_HISTORY_CLEAN} AS clean,
+                        dirty_post_ids,
+                        (COALESCE(to_regprocedure(%s) IS NOT NULL, FALSE)
+                         AND dirty_post_ids IS NOT NULL) AS use_dirty_ids
+                    FROM materialization_state
+                    WHERE dataset_key = %s AND cutoff IS NOT NULL
+                    AND published_generation IS NOT NULL
+                    AND (source_generation = published_generation OR dirty_since IS NOT NULL)
+                ), dirty_posts AS (
+                    SELECT
+                        count(p.tweet_id)::int AS found_count,
+                        COALESCE(
+                            array_agg(DISTINCT date_bin('15 minutes', p.created_at,
+                                                        TIMESTAMPTZ '2000-01-01 00:00:00+00'))
+                                FILTER (
+                                    WHERE date_bin('15 minutes', p.created_at,
+                                                   TIMESTAMPTZ '2000-01-01 00:00:00+00') >= %s
+                                      AND date_bin('15 minutes', p.created_at,
+                                                   TIMESTAMPTZ '2000-01-01 00:00:00+00') < %s
+                                    {dirty_split_exclude_sql}
+                                ),
+                            ARRAY[]::timestamptz[]
+                        ) AS dirty_buckets
+                    FROM pub
+                    LEFT JOIN posts p
+                      ON pub.use_dirty_ids
+                     AND cardinality(pub.dirty_post_ids) > 0
+                     AND p.tweet_id = ANY(pub.dirty_post_ids)
+                ), health AS (
+                    SELECT boundary, dirty_buckets FROM (
+                        SELECT
+                            CASE
+                                WHEN pub.use_dirty_ids AND dp.found_count = cardinality(pub.dirty_post_ids)
+                                THEN pub.saved_cutoff
+                                ELSE pub.clean_boundary
+                            END AS boundary,
+                            CASE
+                                WHEN pub.use_dirty_ids AND dp.found_count = cardinality(pub.dirty_post_ids)
+                                THEN dp.dirty_buckets
+                                ELSE ARRAY[]::timestamptz[]
+                            END AS dirty_buckets,
+                            pub.clean,
+                            (pub.use_dirty_ids AND dp.found_count = cardinality(pub.dirty_post_ids)) AS bounded
+                        FROM pub
+                        JOIN dirty_posts dp ON TRUE
+                    ) publication
+                    WHERE (clean OR bounded OR boundary > TIMESTAMPTZ '0001-01-01 00:00:00+00')
+                      AND boundary >= %s
                 ), counts AS (
                     SELECT brand_id, bucket_start, post_count AS n
                     FROM home_brand_time_counts, health
                     WHERE brand_id = ANY(%s::varchar[] COLLATE case_insensitive)
                     AND bucket_start >= %s AND bucket_start < %s
                     {saved_edge_sql}
+                    AND NOT (bucket_start = ANY(health.dirty_buckets))
                     {flag_sql}
                     UNION ALL
                     SELECT b.nickname, p.created_at, 1::bigint
@@ -278,6 +377,23 @@ def read_home_counts(
                     WHERE b.nickname = ANY(%s::varchar[] COLLATE case_insensitive)
                     AND ({live_range_sql})
                     {raw_flag_sql}
+                    UNION ALL
+                    SELECT b.nickname, p.created_at, 1::bigint
+                    FROM health
+                    CROSS JOIN LATERAL unnest(health.dirty_buckets) AS db(bucket_start)
+                    JOIN posts p
+                      ON p.created_at >= greatest(db.bucket_start, %s::timestamptz)
+                     AND p.created_at < least(db.bucket_start + interval '15 minutes', %s::timestamptz)
+                    CROSS JOIN LATERAL (
+                        SELECT brand_id FROM posts_brands
+                        WHERE post_id = p.tweet_id
+                        OFFSET 0
+                    ) pb
+                    JOIN brands b ON b.nickname = pb.brand_id
+                    LEFT JOIN posts_unsanctioned_flags f ON f.post_id = p.tweet_id
+                    LEFT JOIN posts_untracked_brand_promotions u ON u.post_id = p.tweet_id
+                    WHERE b.nickname = ANY(%s::varchar[] COLLATE case_insensitive)
+                    {raw_flag_sql}
                 ), grouped AS (
                     SELECT brand_id, {group_sql} AS bucket, sum(n)::bigint AS count
                     FROM counts GROUP BY brand_id, bucket
@@ -286,14 +402,23 @@ def read_home_counts(
                 FROM (VALUES (1)) seed(n) LEFT JOIN grouped g ON TRUE
                 """,
                 [
-                    *health_params,
+                    day,
+                    day,
+                    dirty_cap_proc,
+                    HOME_COUNTS.dataset_key,
+                    saved_start,
+                    saved_end,
+                    *dirty_split_exclude_params,
                     boundary,
                     brand_ids,
                     saved_start,
-                    min(boundary, end),
+                    saved_end,
                     *saved_edge_params,
                     brand_ids,
                     *live_range_params,
+                    saved_start,
+                    saved_end,
+                    brand_ids,
                     *group_params,
                 ],
             )

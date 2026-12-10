@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 
 from django.db import transaction
-from django.db.models import BooleanField, Count, Exists, OuterRef, Q
+from django.db.models import BooleanField, Count, Exists, Expression, F, OuterRef, Q, Value
 from django.db.models.expressions import RawSQL
 from django.utils import timezone
 
@@ -160,6 +160,40 @@ def scan_initial_batch(*, limit=100, deadline=None):
     return coverage()
 
 
+class _RowValueGreaterThan(Expression):
+    """Parameterized SQL row-value comparison `(a, b) > (x, y)` for B-tree keyset scans."""
+
+    output_field = BooleanField()
+
+    def __init__(self, left: tuple[Expression, ...], right: tuple[Expression, ...]):
+        super().__init__()
+        self.left = left
+        self.right = right
+
+    def get_source_expressions(self):
+        return [*self.left, *self.right]
+
+    def set_source_expressions(self, exprs):
+        mid = len(self.left)
+        self.left = tuple(exprs[:mid])
+        self.right = tuple(exprs[mid:])
+
+    def as_sql(self, compiler, connection):
+        lhs_sql: list[str] = []
+        lhs_params: list[object] = []
+        rhs_sql: list[str] = []
+        rhs_params: list[object] = []
+        for expr in self.left:
+            sql, params = compiler.compile(expr)
+            lhs_sql.append(sql)
+            lhs_params.extend(params)
+        for expr in self.right:
+            sql, params = compiler.compile(expr)
+            rhs_sql.append(sql)
+            rhs_params.extend(params)
+        return f"({', '.join(lhs_sql)}) > ({', '.join(rhs_sql)})", [*lhs_params, *rhs_params]
+
+
 def _observations(key, model, time_field, *, limit, account_field=None, deadline=None):
     with transaction.atomic():
         scan, _ = OfficialCompanyScan.objects.select_for_update().get_or_create(key=key)
@@ -169,17 +203,27 @@ def _observations(key, model, time_field, *, limit, account_field=None, deadline
             else {"at": scan.started_at.isoformat(), "pk": None}
         )
         at = datetime.fromisoformat(cursor["at"])
-        after = Q(**{time_field + "__gt": at})
-        if cursor["pk"] is not None:
-            if model is Account and str(cursor["pk"]).isdecimal():
-                # Before provider-neutral accounts, this tie breaker was a
-                # native X ID. UUID order differs, so replay the timestamp
-                # boundary once rather than skipping tied observations.
-                after |= Q(**{time_field: at})
-            else:
-                after |= Q(**{time_field: at, "pk__gt": cursor["pk"]})
         # Observation timestamps, never the post's publication date.
-        observations = model.objects.filter(after).order_by(time_field, "pk")
+        # Use row-value keyset predicates `(time_field, pk) > (at, pk)` so
+        # PostgreSQL executes an ordered B-tree index scan stopping at LIMIT
+        # instead of BitmapOr + full sort over weeks of multi-GB tables.
+        if cursor["pk"] is None:
+            observations = model.objects.filter(**{time_field + "__gt": at})
+        elif model is Account and str(cursor["pk"]).isdecimal():
+            # Before provider-neutral accounts, this tie breaker was a
+            # native X ID. UUID order differs, so replay the timestamp
+            # boundary once rather than skipping tied observations.
+            observations = model.objects.filter(**{time_field + "__gte": at})
+        else:
+            pk_field = model._meta.pk
+            pk_value = pk_field.to_python(cursor["pk"])
+            observations = model.objects.filter(
+                _RowValueGreaterThan(
+                    (F(time_field), F("pk")),
+                    (Value(at), Value(pk_value, output_field=pk_field)),
+                )
+            )
+        observations = observations.order_by(time_field, "pk")
         if account_field:
             observations = observations.filter(
                 **{account_field + "__data_source_id": "x"}

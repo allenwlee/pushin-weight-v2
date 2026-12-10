@@ -22,12 +22,7 @@ from core.materializations import MaterializationDefinition
 #
 # Removing an entry here turns the test RED until the dataset adopts
 # `online_dirty_ids_capability`. Leaving a stale entry after adoption also fails.
-EXPLICIT_DIRTY_IDS_EXEMPTIONS: dict[str, str] = {
-    "home.brand_time_counts.v1": (
-        "Tracked in C1 (2026-12-10): HOME_COUNTS omits online_dirty_ids_capability; "
-        "remove this exemption as the red-before-fix pin when implementing C1."
-    ),
-}
+EXPLICIT_DIRTY_IDS_EXEMPTIONS: dict[str, str] = {}
 
 
 def discover_materialization_definitions() -> list[tuple[str, MaterializationDefinition]]:

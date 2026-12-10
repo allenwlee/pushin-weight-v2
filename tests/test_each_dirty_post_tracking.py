@@ -52,18 +52,23 @@ def test_refresh_tracks_new_writes_and_global_invalidation_falls_back(fact_brand
 
 def test_helper_deduplicates_binary_ids_and_overflow_disables_tracking():
     with connection.cursor() as cursor:
-        cursor.execute("SELECT each_dirty_append(ARRAY['a']::text[], 'A'), each_dirty_append(ARRAY['a']::text[], 'a'), each_dirty_append(ARRAY(SELECT i::text FROM generate_series(1,512) i), 'extra'), each_dirty_append(ARRAY[]::text[], repeat('x',257))")
+        cursor.execute(
+            "SELECT each_dirty_append(ARRAY['a']::text[], 'A'), "
+            "each_dirty_append(ARRAY['a']::text[], 'a'), "
+            "each_dirty_append(ARRAY(SELECT i::text FROM generate_series(1,4096) i), 'extra'), "
+            "each_dirty_append(ARRAY[]::text[], repeat('x',257))"
+        )
         assert cursor.fetchone() == (['a', 'A'], ['a'], None, None)
 
 
 def test_overflow_falls_back_and_invalid_arrays_are_rejected(fact_brand):
     assert refresh_materialization(EACH_FACTS)['status'] == 'refreshed'
-    MaterializationState.objects.filter(pk=DATASET).update(dirty_post_ids=[str(i) for i in range(512)])
+    MaterializationState.objects.filter(pk=DATASET).update(dirty_post_ids=[str(i) for i in range(4096)])
     Post.objects.filter(pk='each-facts-5').update(lang='ja')
     assert MaterializationState.objects.get(pk=DATASET).dirty_post_ids is None
     options = {'now': NOW, 'bucket_timezone': 'UTC', '_rank': False}
     assert _each_chart_payload(fact_brand.pk, 'lang', 365, 'en', **options) == reference_each_chart_payload(fact_brand.pk, 'lang', 365, 'en', **options)
-    for invalid in ([str(i) for i in range(513)], ['x' * 257], [None]):
+    for invalid in ([str(i) for i in range(4097)], ['x' * 257], [None]):
         with pytest.raises(DatabaseError), transaction.atomic():
             MaterializationState.objects.filter(pk=DATASET).update(dirty_post_ids=invalid)
 
