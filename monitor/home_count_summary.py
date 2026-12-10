@@ -224,10 +224,14 @@ def read_home_counts(
                     SELECT
                         count(p.tweet_id)::int AS found_count
                     FROM pub
-                    LEFT JOIN posts p
-                      ON pub.use_dirty_ids
-                     AND cardinality(pub.dirty_post_ids) > 0
-                     AND p.tweet_id = ANY(pub.dirty_post_ids)
+                    LEFT JOIN LATERAL (
+                        SELECT p.tweet_id
+                        FROM unnest(
+                            CASE WHEN pub.use_dirty_ids THEN pub.dirty_post_ids
+                            ELSE ARRAY[]::text[] END
+                        ) AS d(id)
+                        JOIN posts p ON p.tweet_id = (d.id COLLATE "default")
+                    ) p ON TRUE
                 )
                 SELECT
                     CASE
@@ -331,10 +335,14 @@ def read_home_counts(
                             ARRAY[]::timestamptz[]
                         ) AS dirty_buckets
                     FROM pub
-                    LEFT JOIN posts p
-                      ON pub.use_dirty_ids
-                     AND cardinality(pub.dirty_post_ids) > 0
-                     AND p.tweet_id = ANY(pub.dirty_post_ids)
+                    LEFT JOIN LATERAL (
+                        SELECT p.tweet_id, p.created_at
+                        FROM unnest(
+                            CASE WHEN pub.use_dirty_ids THEN pub.dirty_post_ids
+                            ELSE ARRAY[]::text[] END
+                        ) AS d(id)
+                        JOIN posts p ON p.tweet_id = (d.id COLLATE "default")
+                    ) p ON TRUE
                 ), health AS (
                     SELECT boundary, dirty_buckets FROM (
                         SELECT
