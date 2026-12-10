@@ -465,8 +465,17 @@ def same_release_names(left, right, excerpt):
     """Recognize explicit equivalent names for one offering in its source."""
     if not left or not right or left.casefold() == right.casefold():
         return False
-    variant_words = r"\b(?:base|preview|lite|pro|mini|max|nano|turbo|instruct|thinking)\b"
+    variant_words = r"\b(?:base|preview|lite|pro|mini|max|nano|turbo|instruct|thinking|code|coder)\b"
     if set(re.findall(variant_words, left.casefold())) != set(re.findall(variant_words, right.casefold())):
+        return False
+    from core.product_aliases import (
+        has_version_or_code_mismatch,
+        is_bare_brand_or_company_label,
+    )
+
+    if has_version_or_code_mismatch(left, right, allow_unversioned_codename=True):
+        return False
+    if is_bare_brand_or_company_label(left) or is_bare_brand_or_company_label(right):
         return False
     for first, second in ((left, right), (right, left)):
         first, second = re.escape(first), re.escape(second)

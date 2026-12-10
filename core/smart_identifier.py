@@ -154,6 +154,7 @@ def _product_evidence(
     value,
     unresolved,
     *,
+    apply_writers=False,
     brand_id=None,
     finding=None,
 ):
@@ -169,22 +170,42 @@ def _product_evidence(
         for hit in provider_hits:
             yield hit.product_id, hit.evidence
         return
+    known_product_ids = set()
     for hit in lookup_product_identifiers(
         value,
         brand_id=brand_id,
         finding=finding,
     ):
+        known_product_ids.add(hit.product_id)
         yield hit.product_id, hit.evidence
     if "/" in value:
         return
-    for claim, packet in _selected_release_anchors(value):
+    # When read-only (lookup_identifier), we only need resolved release claims, and if
+    # lookup_product_identifiers already found product(s), only claims resolving to a
+    # *different* product could change the outcome (matched -> conflict).
+    exclude_product_ids = known_product_ids if (not apply_writers and known_product_ids) else None
+    seen_products = set(known_product_ids)
+    for claim, packet in _selected_release_anchors(
+        value,
+        resolved_only=not apply_writers,
+        exclude_product_ids=exclude_product_ids,
+        max_posts=20 if not apply_writers else None,
+    ):
         product_id = _resolved_anchor_product(
             claim, claim.event_dossier_source.event_dossier, packet=packet
         )
         if product_id:
+            if exclude_product_ids and product_id in exclude_product_ids:
+                continue
+            seen_products.add(product_id)
             yield product_id, f"selected release claim {claim.pk}"
-        else:
+            if not apply_writers and len(seen_products) >= 2:
+                return
+        elif apply_writers:
             unresolved.append(claim)
+            if len(unresolved) >= 2 and not seen_products:
+                # _identify only triggers _identify_saved_release when len(unresolved) == 1.
+                pass
 
 
 def _source_still_supports(claim, packet):
@@ -221,29 +242,85 @@ def _source_still_supports(claim, packet):
     return False
 
 
-def _selected_release_anchors(value):
-    from django.db.models import Q
-    from core.classified_product_releases import read_publication_findings
-    from core.models import EventDossierClaim
+_SIBLING_HEURISTIC_ASSERTION_MARKER = ": observed alias of the one named "
+_EXCLUDED_INTAKE_OUTCOMES = ("non_release", "scam", "superseded")
 
+
+def _selected_release_anchors(
+    value,
+    *,
+    resolved_only: bool = False,
+    exclude_product_ids: set[int] | None = None,
+    max_posts: int | None = None,
+):
+    from django.db.models import Exists, OuterRef, Q, Subquery, Value
+    from django.db.models.functions import MD5, Upper
+
+    from core.classified_product_releases import read_publication_findings
+    from core.models import EventDossierClaim, EventDossierIntakeDecision, ProductReleaseDetail
+
+    latest_outcome = Subquery(
+        EventDossierIntakeDecision.objects.filter(
+            event_dossier_id=OuterRef("event_dossier_source__event_dossier_id"),
+        )
+        .order_by("-recorded_at", "-pk")
+        .values("outcome")[:1]
+    )
+    sibling_guess_identity = EventDossierClaim.objects.filter(
+        event_dossier_source_id=OuterRef("event_dossier_source_id"),
+        source_archive_id=OuterRef("source_archive_id"),
+        scope_key__startswith="pulse-self-identity-v1:",
+        assertion_text__contains=_SIBLING_HEURISTIC_ASSERTION_MARKER,
+    )
     claims = (
-        EventDossierClaim.objects.filter(
+        EventDossierClaim.objects.annotate(
+            _assertion_hash=MD5(Upper("assertion_text")),
+            _latest_intake_outcome=latest_outcome,
+            _has_sibling_guess=Exists(sibling_guess_identity),
+        )
+        .filter(
             Q(scope_key__startswith="pulse-finding-v1:", claim_kind_reference__code="release_report")
             | Q(scope_key__startswith="pulse-name-v1:", claim_kind_reference__code="release_context"),
+            Q(_latest_intake_outcome__isnull=True) | ~Q(_latest_intake_outcome__in=_EXCLUDED_INTAKE_OUTCOMES),
+            _assertion_hash=MD5(Upper(Value(value))),
             assertion_text__iexact=value,
             extraction_version__startswith="pulse-classified-findings-v1:",
             event_dossier_source__post__isnull=False,
             event_dossier_source__event_dossier__merged_into__isnull=True,
+            _has_sibling_guess=False,
         )
-        .select_related(
-            "event_dossier_source__post", "event_dossier_source__event_dossier"
-        )
-        .order_by("event_dossier_source__post_id", "pk")
     )
+    if resolved_only:
+        self_identity_qs = EventDossierClaim.objects.filter(
+            event_dossier_source_id=OuterRef("event_dossier_source_id"),
+            source_archive_id=OuterRef("source_archive_id"),
+            scope_key__startswith="pulse-self-identity-v1:",
+            reported_product_id__isnull=False,
+        ).exclude(assertion_text__contains=_SIBLING_HEURISTIC_ASSERTION_MARKER)
+        review_detail_qs = ProductReleaseDetail.objects.filter(
+            review_id=OuterRef("event_dossier_source__event_dossier__current_review_id"),
+            review__review_state="confirmed",
+            product_id__isnull=False,
+        )
+        if exclude_product_ids:
+            self_identity_qs = self_identity_qs.exclude(reported_product_id__in=exclude_product_ids)
+            review_detail_qs = review_detail_qs.exclude(product_id__in=exclude_product_ids)
+        claims = claims.filter(
+            Exists(self_identity_qs) | Exists(review_detail_qs)
+        )
+    claims = claims.select_related(
+        "event_dossier_source__post",
+        "event_dossier_source__event_dossier",
+        "event_dossier_source__event_dossier__current_review",
+    ).order_by("-event_dossier_source__post_id", "pk")
     seen_anchors = set()
+    posts_checked = 0
     for post_id, candidates in groupby(
-        claims.iterator(), key=lambda c: c.event_dossier_source.post_id
+        claims.iterator(chunk_size=50), key=lambda c: c.event_dossier_source.post_id
     ):
+        if max_posts is not None and posts_checked >= max_posts:
+            break
+        posts_checked += 1
         selected_rows = list(read_publication_findings(post_id) or ())
         by_key = {row["finding"]["finding_key"]: row for row in selected_rows}
         for claim in candidates:
@@ -255,7 +332,9 @@ def _selected_release_anchors(value):
                 claim
                 if str(claim.pk) == packet["anchor_claim_id"]
                 else EventDossierClaim.objects.select_related(
-                    "event_dossier_source__post", "event_dossier_source__event_dossier"
+                    "event_dossier_source__post",
+                    "event_dossier_source__event_dossier",
+                    "event_dossier_source__event_dossier__current_review",
                 ).filter(pk=packet["anchor_claim_id"]).first()
             )
             if anchor is not None and _source_still_supports(anchor, packet):
@@ -412,6 +491,7 @@ def _identify(
             matches = _product_evidence(
                 value,
                 unresolved,
+                apply_writers=apply_writers,
                 brand_id=brand_id,
                 finding=finding,
             )

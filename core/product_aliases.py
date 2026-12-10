@@ -82,12 +82,16 @@ _VARIANT_QUANT_RE = re.compile(
     r"(?<![0-9A-Za-z])(?:"
     r"fp4|fp8|fp16|bf16|int4|int8|gguf|awq|gptq|mlx|nvfp4|q[2-8]_[0k](?:_[sml])?|"
     r"instruct|base|chat|preview|alpha|beta|rc\d*|"
-    r"lite|mini|nano|micro|pro|max|ultra|air|flash|turbo|plus|coder|"
+    r"lite|mini|nano|micro|pro|max|ultra|air|flash|turbo|plus|code|coder|"
     r"thinking|reasoning|vision|vl|omni|audio|tts|asr|embedding|reranker|"
     r"distill(?:ed)?|quant(?:ized)?|"
     r"\d+(?:\.\d+)?[bmk](?:-a\d+(?:\.\d+)?[bmk])?"
     r")(?![0-9A-Za-z])",
     re.IGNORECASE,
+)
+_VERSION_CORE_RE = re.compile(r"\d+(?:\.\d+)*")
+_MODEL_CODE_RE = re.compile(
+    r"(?<![0-9A-Za-z])([A-Za-z]{1,2})-?(\d+(?:\.\d+)*)(?![0-9A-Za-z])"
 )
 
 
@@ -652,6 +656,66 @@ def _variant_quant_tokens(value: str | None) -> set[str]:
     return {match.group(0).casefold() for match in _VARIANT_QUANT_RE.finditer(value)}
 
 
+def _version_number_tokens(value: str | None) -> set[str]:
+    """Numeric version cores (e.g. '1.1', '4', '5.5'), excluding parameter/quant tokens."""
+    if not value:
+        return set()
+    stripped = _VARIANT_QUANT_RE.sub(" ", value)
+    return set(_VERSION_CORE_RE.findall(stripped))
+
+
+def _model_code_tokens(value: str | None) -> set[str]:
+    """Standalone letter+digit model codes (e.g. 'H4', 'M4', 'V4', 'o3') after stripping quant tokens."""
+    if not value:
+        return set()
+    stripped = _VARIANT_QUANT_RE.sub(" ", value)
+    return {f"{letters.casefold()}{digits}" for letters, digits in _MODEL_CODE_RE.findall(stripped)}
+
+
+def has_version_or_code_mismatch(
+    candidate: str | None,
+    target: str | None,
+    *,
+    allow_unversioned_codename: bool = False,
+) -> bool:
+    """True when ``candidate`` and ``target`` carry incompatible version numbers or model codes."""
+    if not candidate or not target:
+        return False
+    c_vers = _version_number_tokens(candidate)
+    t_vers = _version_number_tokens(target)
+    if allow_unversioned_codename:
+        if c_vers and t_vers and c_vers != t_vers:
+            return True
+    elif c_vers != t_vers:
+        return True
+    c_codes = _model_code_tokens(candidate)
+    t_codes = _model_code_tokens(target)
+    if c_codes and t_codes and c_codes != t_codes:
+        return True
+    return False
+
+
+def is_bare_brand_or_company_label(value: str | None) -> bool:
+    """True when ``value`` is solely a Brand or Company label (e.g. 'Claude', 'Gemini')."""
+    if not isinstance(value, str):
+        return False
+    trimmed = _clean_alias_text(value)
+    if not trimmed:
+        return False
+    if Brand.objects.filter(
+        Q(nickname__iexact=trimmed)
+        | Q(display_name__iexact=trimmed)
+        | Q(display_name_en__iexact=trimmed)
+        | Q(display_name_zh_cn__iexact=trimmed)
+    ).exists():
+        return True
+    if Company.objects.filter(
+        Q(nickname__iexact=trimmed) | Q(labels__label__iexact=trimmed)
+    ).exists():
+        return True
+    return False
+
+
 def _is_generic_tier_stem_name(value: str) -> bool:
     tokens = [tok.casefold() for tok in re.split(r"[\s._-]+", value.strip(_WS_STRIP)) if tok]
     if not tokens:
@@ -757,6 +821,10 @@ def _admit_runtime_alias(
 
     if product.display_name and _variant_quant_tokens(trimmed) != _variant_quant_tokens(product.display_name):
         return False, "altered variant or quantization token", None, None, None
+    if product.display_name and has_version_or_code_mismatch(trimmed, product.display_name):
+        return False, "altered version or model code token", None, None, None
+    if product.display_name and is_bare_brand_or_company_label(product.display_name):
+        return False, "target product display_name is bare brand or company label", None, None, None
 
     if Brand.objects.filter(
         Q(nickname__iexact=trimmed)
@@ -919,6 +987,12 @@ def record_release_claim_alias(
     if not raw_alias or not normalized or len(normalized) > MAX_NORMALIZED_LENGTH:
         return None
     if product.display_name and normalize_name_alias(product.display_name) == normalized:
+        return None
+    if product.display_name and is_bare_brand_or_company_label(product.display_name):
+        return None
+    if product.display_name and has_version_or_code_mismatch(
+        raw_alias, product.display_name, allow_unversioned_codename=True
+    ):
         return None
 
     with connection.cursor() as cursor:

@@ -606,14 +606,24 @@ def _extract_source_effective_date(post, first, assertions):
     return None
 
 
-def _source_brand_id(post, finding, first):
+def _is_link_roundup_post(post_text: str | None) -> bool:
+    """True when a post is a multi-line show-notes/link roundup (3+ lines with URLs)."""
+    if not post_text:
+        return False
+    url_lines = sum(1 for line in post_text.splitlines() if "http://" in line or "https://" in line)
+    return url_lines >= 3
+
+
+def _source_brand_id(post, finding, first, *, multi_finding: bool = False):
     """Resolve a source-backed Brand nickname when the classifier left brand_id empty.
 
     Requires direct textual corroboration in the post/excerpt or an explicit issuer/offering
     brand prefix or HF repo owner backed by the Brand catalog; never invents a brand from
     harvest attribution alone (e.g. a third-party post attributed to ``llama`` that never
     mentions Llama stays None) and never promotes a third-party hosting platform
-    ('live on X', '上线 X') as issuer.
+    ('live on X', '上线 X') as issuer. On multi-finding or link-roundup posts, URL and
+    single-brand text corroboration are restricted to the finding's own excerpt/references
+    so unrelated items cannot inherit another topic's brand.
     """
     if finding.get("brand_id"):
         return finding["brand_id"]
@@ -623,7 +633,8 @@ def _source_brand_id(post, finding, first):
     from core.models import Brand, BrandAccount, BrandCompany, PostBrand
 
     excerpt_text = " ".join(filter(None, [first.get("source_excerpt"), first.get("assertion_text")]))
-    text = " ".join(filter(None, [excerpt_text, post.text or ""]))
+    scoped_only = bool((multi_finding or _is_link_roundup_post(post.text)) and excerpt_text)
+    text = excerpt_text if scoped_only else " ".join(filter(None, [excerpt_text, post.text or ""]))
     issuer = finding.get("issuer_evidence") or {}
     issuer_name = (issuer.get("observed_name") or "").strip() if isinstance(issuer, dict) else ""
     if issuer_name and not _is_host_only_mention(text, issuer_name):
@@ -631,13 +642,22 @@ def _source_brand_id(post, finding, first):
         if len(hits) == 1:
             return hits[0]
 
-    # 1. Explicit HF repository owner (candidate_repo_id or expanded HF URL in post).
+    # 1. Explicit HF repository owner (candidate_repo_id or expanded HF URL in scope).
     hf_owners = set()
     cand_repo = (finding.get("candidate_repo_id") or "").strip()
     if "/" in cand_repo:
         hf_owners.add(cand_repo.split("/", 1)[0])
-    urls = [u.get("expanded_url", "") for u in ((post.entities or {}).get("urls") or []) if isinstance(u, dict)]
-    for blob in [post.text or "", *urls]:
+    if scoped_only:
+        ref_urls = [
+            row.get("url", "")
+            for row in (finding.get("reference_evidence") or ())
+            if isinstance(row, dict)
+        ]
+        url_blobs = [excerpt_text, *ref_urls]
+    else:
+        urls = [u.get("expanded_url", "") for u in ((post.entities or {}).get("urls") or []) if isinstance(u, dict)]
+        url_blobs = [post.text or "", *urls]
+    for blob in url_blobs:
         for m in _HF_OWNER_URL_RE.finditer(blob):
             owner_slug = m.group(1)
             if owner_slug.lower() not in {"blog", "spaces", "datasets", "docs", "papers", "collections"}:
@@ -647,7 +667,7 @@ def _source_brand_id(post, finding, first):
         hf_brand = (
             BrandAccount.objects.filter(
                 account__data_source_id="hf",
-                account__normalized_handle__iexact=owner_slug,
+                account__normalized_handle=owner_slug.casefold(),
                 brand__is_sentinel=False,
             ).values_list("brand_id", flat=True).distinct()[:2]
         )
@@ -952,7 +972,9 @@ def persist_classified_release_findings(
             capture_kind="product_release_intake",
         )
         first = _pulse_assertion(assertions[0])
-        resolved_brand_id = _source_brand_id(post, finding, first)
+        resolved_brand_id = _source_brand_id(
+            post, finding, first, multi_finding=len(findings) > 1
+        )
         matches = {
             dossier_id for dossier_id, previous in prior.get(_offering_label(finding), ())
             if _compatible_source_finding(previous, finding)

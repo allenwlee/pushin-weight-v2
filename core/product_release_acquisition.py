@@ -2277,6 +2277,31 @@ def _retain_pulse_hf_lead(claim, repo):
                      source_archive_id=archive.pk)
 
 
+def compatible_hf_name_search_gap_reason(*, job_key: str, target_key: str, term: str) -> str:
+    """Return the existing sealed gap_reason for a shared ``release-hf-search:`` job, or the canonical default.
+
+    Older sealed jobs registered by ``SmartMatcher.schedule_recheck`` carried
+    ``gap_reason='expected_open_weights'`` while ``queue_hf_name_search`` used
+    ``gap_reason='unresolved_product_identity'`` under the same ``job_key``. Reusing a
+    compatible existing sealed target preserves ``CollectionJobTarget`` immutability while
+    standardizing all new jobs on ``'unresolved_product_identity'``.
+    """
+    from core import models
+
+    existing = (
+        models.CollectionJobTarget.objects.filter(
+            job__job_key=job_key,
+            target_key=target_key,
+            native_identifier=term,
+            target_role="name_search",
+            gap_reason__in=("unresolved_product_identity", "expected_open_weights"),
+        )
+        .values_list("gap_reason", flat=True)
+        .first()
+    )
+    return existing or "unresolved_product_identity"
+
+
 def queue_hf_name_search(claim_id, *, exact_only=False, defer_integration=False):
     """Queue a bounded source-linked exact lookup, or search the reported name."""
     from django.db import transaction
@@ -2327,8 +2352,14 @@ def queue_hf_name_search(claim_id, *, exact_only=False, defer_integration=False)
             term = leads[0]["term"]
         role = "exact_model" if repo else "name_search"
         key = digest(["release-hf-exact-v1" if repo else "release-hf-name-search-v1", term])
+        job_key = ("release-hf-exact:" if repo else "release-hf-search:") + key
+        gap_reason = (
+            "unresolved_product_identity"
+            if repo
+            else compatible_hf_name_search_gap_reason(job_key=job_key, target_key=key, term=term)
+        )
         job = register_job(
-            job_key=("release-hf-exact:" if repo else "release-hf-search:") + key,
+            job_key=job_key,
             source=models.DataSource.objects.get(pk="hf"),
             purpose="content", operation="release_acquisition", mode="manual",
             definition={"version": 2, "options": {}},
@@ -2339,7 +2370,7 @@ def queue_hf_name_search(claim_id, *, exact_only=False, defer_integration=False)
             targets=[{
                 "target_key": key, "native_identifier": term, "target_kind": "model",
                 "target_role": role, "resolution_state": "unresolved",
-                "gap_reason": "unresolved_product_identity",
+                "gap_reason": gap_reason,
             }],
         )
         link_claim_to_job(claim.pk, job.pk)
