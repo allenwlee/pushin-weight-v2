@@ -384,6 +384,7 @@ def test_path2_hf_repo_id_fallback_and_negative_guards():
     anchor = date(2026, 11, 12)
 
     # 1. Unique public HF model product (ZERO SourceSubjectMappings)
+    # Match real production HF flow storage: period_label_date set, as_of_date/archive_snapshot_date NULL
     good = Product.objects.create(
         display_name="Unique HF Model",
         repo_id="UniqueOrg/Unique-Model-7B",
@@ -392,14 +393,18 @@ def test_path2_hf_repo_id_fallback_and_negative_guards():
         private=False,
         disabled=False,
     )
-    _record_unmapped_observation(
+    obs_hf, mv_hf = _record_unmapped_observation(
         source_id="hf",
         metric_key="downloads",
-        metric_version=1,
+        metric_version=2,
         source_identifier="UniqueOrg/Unique-Model-7B",
         source_subject_kind="repository",
         day=anchor + timedelta(days=1),
         value=54321,
+    )
+    CollectionObservation.objects.filter(pk=obs_hf.pk).update(archive_snapshot_date=None)
+    MetricValue.objects.filter(pk=mv_hf.pk).update(
+        as_of_date=None, as_of_at=None, period_label_date=anchor + timedelta(days=1)
     )
     res = build_single_brand_chart(
         _chart_request(good.product_key, anchor, history_mode="hindsight"),

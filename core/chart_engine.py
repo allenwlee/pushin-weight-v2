@@ -1473,6 +1473,7 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
             day = (
                 obs.archive_snapshot_date
                 or obs.reconstruction_date
+                or row.period_label_date
                 or row.as_of_date
                 or (row.as_of_at.date() if row.as_of_at else None)
             )
