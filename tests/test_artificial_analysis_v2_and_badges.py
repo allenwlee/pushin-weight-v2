@@ -10,7 +10,7 @@ from django.core.cache.backends.locmem import LocMemCache
 from playwright.sync_api import sync_playwright
 
 from core.artificial_analysis import (
-    artificial_analysis_due_today,
+    artificial_analysis_due,
     collect_artificial_analysis_snapshot,
 )
 from core.chart_engine import ChartRequest, ReleaseAnchor, build_single_brand_chart
@@ -92,7 +92,7 @@ def test_artificial_analysis_collector_idempotency_and_chart_engine():
 
     product, _, _, _ = confirmed(date(2026, 9, 10))
     now = datetime(2026, 9, 12, 12, 0, tzinfo=UTC)
-    assert artificial_analysis_due_today(now=now) is True
+    assert artificial_analysis_due(now=now) is True
 
     first = collect_artificial_analysis_snapshot(
         api_key="test-aa-key",
@@ -104,7 +104,9 @@ def test_artificial_analysis_collector_idempotency_and_chart_engine():
     assert first["requests"] == 8  # 2 LLM pages + 6 media endpoints
     assert first["observations_written"] == 3
     assert first["matched_products"] == 2
-    assert artificial_analysis_due_today(now=now) is False
+    assert artificial_analysis_due(now=now) is False
+    assert artificial_analysis_due(now=now + timedelta(hours=5, minutes=59)) is False
+    assert artificial_analysis_due(now=now + timedelta(hours=6, minutes=1)) is True
 
     obs_count = CollectionObservation.objects.filter(run__job__source_id="artificial_analysis").count()
     mv_count = MetricValue.objects.filter(observation__run__job__source_id="artificial_analysis").count()

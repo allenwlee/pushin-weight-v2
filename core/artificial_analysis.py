@@ -9,7 +9,7 @@ import re
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -236,15 +236,27 @@ def match_product_id(
     return None
 
 
-def artificial_analysis_due_today(*, now: datetime | None = None) -> bool:
-    """Return True when no succeeded Artificial Analysis run exists for today's UTC date."""
+POLL_INTERVAL_SECONDS = 6 * 3600  # 4 sweeps/day = 40 req/day (free limit: 100/day)
+
+
+def artificial_analysis_due(
+    *,
+    now: datetime | None = None,
+    interval_seconds: int = POLL_INTERVAL_SECONDS,
+) -> bool:
+    """Return True when no succeeded Artificial Analysis run exists within the last interval."""
     current = (now or timezone.now()).astimezone(UTC)
-    day_start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = current - timedelta(seconds=interval_seconds)
     return not CollectionRun.objects.filter(
         job__job_key=JOB_KEY,
         status="success",
-        started_at__gte=day_start,
+        started_at__gte=cutoff,
     ).exists()
+
+
+def artificial_analysis_due_today(*, now: datetime | None = None) -> bool:
+    """Compatibility wrapper checking the active 6-hour Artificial Analysis poll interval."""
+    return artificial_analysis_due(now=now)
 
 
 def collect_artificial_analysis_snapshot(
@@ -312,11 +324,11 @@ def collect_artificial_analysis_snapshot(
         by_norm, brand_by_product = _build_product_lookup()
 
         with fenced_run(claim, now=current) as (_, run):
-            existing_keys = set(
+            existing_by_key = dict(
                 CollectionObservation.objects.filter(
                     run__job__source_id="artificial_analysis",
                     published_date=snapshot_date,
-                ).values_list("observation_key", flat=True)
+                ).values_list("observation_key", "id")
             )
             with transaction.atomic():
                 for record in records:
@@ -336,9 +348,19 @@ def collect_artificial_analysis_snapshot(
                             "utf-8"
                         )
                     ).hexdigest()
-                    if obs_key in existing_keys:
+                    existing_obs_id = existing_by_key.get(obs_key)
+                    if existing_obs_id is not None:
+                        for metric_key, value in valid_metrics.items():
+                            sm = metrics_by_key[metric_key]
+                            MetricValue.objects.update_or_create(
+                                observation_id=existing_obs_id,
+                                source_metric=sm,
+                                defaults={
+                                    "as_of_date": snapshot_date,
+                                    "float_value": float(value),
+                                },
+                            )
                         continue
-                    existing_keys.add(obs_key)
 
                     matched_pid = match_product_id(record, by_norm, brand_by_product)
                     if matched_pid is not None:
@@ -359,6 +381,7 @@ def collect_artificial_analysis_snapshot(
                         category_key=record["category"],
                         observation_key=obs_key,
                     )
+                    existing_by_key[obs_key] = obs.pk
                     observations_written += 1
 
                     for metric_key, value in valid_metrics.items():

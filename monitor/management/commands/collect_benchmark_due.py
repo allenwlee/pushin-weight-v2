@@ -61,12 +61,12 @@ class Command(BaseCommand):
         output.extend(dispatch_collection_roles(execute=options["apply"], now=now))
         if options["apply"]:
             from core.artificial_analysis import (
-                artificial_analysis_due_today,
+                artificial_analysis_due,
                 collect_artificial_analysis_snapshot,
             )
 
             try:
-                if artificial_analysis_due_today(now=now):
+                if artificial_analysis_due(now=now):
                     aa_result = collect_artificial_analysis_snapshot(now=now)
                     output.append({"source": "artificial_analysis", **aa_result})
             except Exception as exc:
