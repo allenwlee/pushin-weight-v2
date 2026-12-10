@@ -1144,3 +1144,34 @@ def test_corroborated_runtime_alias_cannot_mutate_taxonomy_or_hijack_brand():
         )
     unbranded.refresh_from_db()
     assert unbranded.brand_id is None
+
+
+def test_0254_lock_retry_retries_55p03_and_reraises_other_errors():
+    from django.db import OperationalError
+
+    class _LockErr(Exception):
+        sqlstate = "55P03"
+
+    class _OtherErr(Exception):
+        sqlstate = "40001"
+
+    attempts = {"count": 0}
+
+    def _flaky():
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            err = OperationalError("lock timeout")
+            err.__cause__ = _LockErr()
+            raise err
+        return "ok"
+
+    assert migration_0254._run_with_lock_retry(_flaky, max_attempts=5, delay_seconds=0) == "ok"
+    assert attempts["count"] == 3
+
+    def _other():
+        err = OperationalError("serialization failure")
+        err.__cause__ = _OtherErr()
+        raise err
+
+    with pytest.raises(OperationalError, match="serialization failure"):
+        migration_0254._run_with_lock_retry(_other, max_attempts=5, delay_seconds=0)
