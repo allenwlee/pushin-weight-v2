@@ -137,7 +137,10 @@ def test_artificial_analysis_collector_idempotency_and_chart_engine():
     elo_pts = [p["raw"] for p in keys["artificial_analysis:media_elo"]["points"] if p["raw"] is not None]
     assert idx_pts == [47.0]
     assert elo_pts == [1142.0]
-    assert any("Artificial Analysis" in note for note in chart["notes"])
+    assert keys["artificial_analysis:intelligence_index"]["label"] == "AI Ranking Lab Intelligence Index"
+    assert keys["artificial_analysis:media_elo"]["label"] == "AI Ranking Lab Arena ELO"
+    assert any("AI Ranking Lab" in note for note in chart["notes"])
+    assert all("Artificial Analysis" not in note for note in chart["notes"])
 
 
 @pytest.fixture
