@@ -9,6 +9,7 @@ on:
       - 'x_monitor/**'
       - 'tests/**'
       - 'project/**'
+      - 'scripts/probes/public_surface_canary.py'
       - 'config/**'
       - 'config.yaml'
       - 'render*.yaml'
@@ -23,6 +24,7 @@ on:
       - 'x_monitor/**'
       - 'tests/**'
       - 'project/**'
+      - 'scripts/probes/public_surface_canary.py'
       - 'config/**'
       - 'config.yaml'
       - 'render*.yaml'
@@ -119,6 +121,10 @@ jobs:
           tests/test_home_v22_browser.py::HomeV22BrowserTests::test_anonymous_filters_window_and_pulse_share_one_request_state
           tests/test_home_v22_browser.py::HomeV22BrowserTests::test_per_brand_narratives_render_bilingually_as_semantic_cards
           tests/test_ui_assurance_gate.py
+          tests/test_materialization_contracts.py
+          tests/test_public_surface_registry.py
+          tests/test_public_surface_canary.py
+          tests/test_public_chart_dirty_state_regression.py
       - name: Bridgewright candidate interaction assurance
         env:
           CYBER_QUAN_REFERENCE_DIR: ${{ runner.temp }}/cyber-quan-reference

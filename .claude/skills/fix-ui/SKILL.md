@@ -75,6 +75,15 @@ Change only the smallest surface that corrects the defect. Preserve all runtime 
 
 Do not put iteration labels, agent notes, planning text, or implementation commentary in templates, static assets, or user-visible source. Product source describes the product; Git history describes the work.
 
+## Four-artifact closure contract (preventing sibling and prod-scale regressions)
+
+When fixing a webpage defect or a backend change affecting an interactive view, close the loop with four executable artifacts rather than prose assurances:
+
+1. **Adversarial call-chain pin (M18):** reproduce the failing state red-before-fix through the real URL → view → DB/template path (including historical dirty edits, cold prepared-reader caches, or multi-window requests when relevant) and ensure the test runs in `.github/workflows/homepage-counts.yml` or `tests/ui_assurance/gate.py`.
+2. **Variant-analysis sibling sweep:** check every sibling sharing the same mechanism (all four windows `1/7/30/365`, sibling chart endpoints `/chart.html`, `/chart/`, `/dashboard/each/chart/`, `/general/chart/`, all registered `MaterializationDefinition`s, and all three locales `en`/`zh_hans`/`ja`). Extend `tests/test_materialization_contracts.py` or `tests/test_public_surface_registry.py` when a bug class can recur across siblings.
+3. **Query-budget and prod-scale proof (when SQL, caching, or materializations change):** assert a bounded query count (`CaptureQueriesContext` / `assertNumQueries`) in CI **and** verify affected `30d`/`365d` queries under production timeouts against production-shaped volume via `~/.local/bin/pushinweight-test-db` before shipping.
+4. **Canary coverage and live post-deploy check:** add any newly discovered route or failure mode to `scripts/probes/public_surface_canary.py`, and run `python3 scripts/probes/public_surface_canary.py --base-url <env-url>` after staging and production deploys (reporting exact passed/total counts and slowest check ms).
+
 ## Definition of Done
 
 - The reported failure is red before the product fix and green after it.
