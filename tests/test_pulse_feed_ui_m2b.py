@@ -54,8 +54,8 @@ def test_brand_daily_post_counts_matches_live_posts_and_falls_back(monkeypatch):
         "2026-11-12": 1,
     }
 
-    # Verify fallback when home_counts_usable_boundary returns None gives identical result.
-    monkeypatch.setattr("monitor.home_count_summary.home_counts_usable_boundary", lambda *a, **kw: None)
+    # Verify fallback when read_home_counts returns None gives identical result.
+    monkeypatch.setattr("monitor.home_count_summary.read_home_counts", lambda *a, **kw: None)
     fallback_counts = chart_engine._brand_daily_post_counts(brand.pk, start, end, cutoff)
     assert fallback_counts == fast_counts
 

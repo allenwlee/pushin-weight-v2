@@ -1593,64 +1593,59 @@ def _complete_utc_window(start, end, cutoff):
 
 
 def _brand_daily_post_counts(brand_id, start, end, cutoff):
-    """Aggregate unfiltered daily brand post counts using home_brand_time_counts when usable."""
+    """Aggregate unfiltered daily brand post counts using read_home_counts when cutoff-safe."""
     from django.db import DatabaseError, connection, transaction
     from django.db.models import Count
     from django.db.models.functions import TruncDate
 
     from core.models import Post
 
-    counts: dict[str, int] = {}
-    tail_start = start
     if connection.vendor == "postgresql":
-        from monitor.home_count_summary import home_counts_usable_boundary
+        from monitor.home_count_summary import read_home_counts
 
         try:
-            with transaction.atomic():
-                with connection.cursor() as cursor:
-                    boundary = home_counts_usable_boundary(
-                        cursor,
-                        start=start,
-                        end=end,
-                        observation_cutoff=cutoff,
-                    )
-                    if boundary is not None and boundary > start:
-                        cursor.execute(
-                            """
-                            SELECT (date_trunc('day', bucket_start AT TIME ZONE 'UTC'))::date AS day,
-                                   SUM(post_count)::bigint AS count
-                            FROM home_brand_time_counts
-                            WHERE brand_id = %s
-                              AND bucket_start >= %s
-                              AND bucket_start < %s
-                            GROUP BY 1
-                            ORDER BY 1
-                            """,
-                            [brand_id, start, boundary],
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT 1
+                    FROM posts
+                    WHERE fetched_at > %s::timestamptz
+                      AND created_at >= %s::timestamptz
+                      AND created_at < %s::timestamptz
+                    LIMIT 1
+                    """,
+                    [cutoff, start, end],
+                )
+                has_post_cutoff = cursor.fetchone() is not None
+            if not has_post_cutoff:
+                summary_rows = read_home_counts(
+                    start=start,
+                    end=end,
+                    brand_ids=[brand_id],
+                    timezone_name="UTC",
+                )
+                if summary_rows is not None:
+                    return dict(
+                        sorted(
+                            (row["bucket"].isoformat(), int(row["count"]))
+                            for row in summary_rows
+                            if row["count"]
                         )
-                        for day, total in cursor.fetchall():
-                            if total:
-                                counts[day.isoformat()] = int(total)
-                        tail_start = boundary
+                    )
         except DatabaseError:
-            counts = {}
-            tail_start = start
-    if tail_start < end:
-        rows = (
-            Post.objects.filter(
-                brands__brand_id=brand_id,
-                created_at__gte=tail_start,
-                created_at__lt=end,
-            )
-            .annotate(day=TruncDate("created_at", tzinfo=UTC))
-            .values("day")
-            .annotate(count=Count("pk", distinct=True))
-            .order_by("day")
+            pass
+    rows = (
+        Post.objects.filter(
+            brands__brand_id=brand_id,
+            created_at__gte=start,
+            created_at__lt=end,
         )
-        for row in rows:
-            day_key = row["day"].isoformat()
-            counts[day_key] = counts.get(day_key, 0) + int(row["count"])
-    return dict(sorted(counts.items()))
+        .annotate(day=TruncDate("created_at", tzinfo=UTC))
+        .values("day")
+        .annotate(count=Count("pk", distinct=True))
+        .order_by("day")
+    )
+    return {row["day"].isoformat(): int(row["count"]) for row in rows}
 
 
 def _single_brand_discussion(resolved):
