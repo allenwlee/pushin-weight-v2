@@ -299,6 +299,8 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 15 * 60, "queue_order_s
 CELERY_BEAT_SCHEDULE = {}
 # Event-driven release work is opt-in. It creates no schedule or beat entry.
 PRODUCT_RELEASE_BACKGROUND_ENABLED = env.bool("PRODUCT_RELEASE_BACKGROUND_ENABLED", default=False)
+# Coalesce duplicate Pulse wakeups via the Celery Redis broker (fails open when unavailable).
+PULSE_WAKEUP_COALESCE_ENABLED = env.bool("PULSE_WAKEUP_COALESCE_ENABLED", default=True)
 # A local file store only; separate services still require a verified transport.
 # An empty path reports unavailable and never implies running/stopped.
 PULSE_CONTROL_DIRECTORY = env("PULSE_CONTROL_DIRECTORY", default="")

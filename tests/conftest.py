@@ -181,6 +181,12 @@ def _use_finder_backed_staticfiles_storage(settings):
     settings.STORAGES = PYTEST_STORAGES
 
 
+@pytest.fixture(autouse=True)
+def _disable_live_redis_wakeup_coalescing(settings):
+    """Keep ordinary tests independent of shared host localhost:6379 Redis state."""
+    settings.PULSE_WAKEUP_COALESCE_ENABLED = False
+
+
 @pytest.fixture
 def seeded_policy_keywords(db):
     """Seed the active policy's DB attribution rows for cycle tests.

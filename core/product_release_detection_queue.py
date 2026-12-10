@@ -83,7 +83,11 @@ def enqueue_posts(post_ids):
                         retry_at=Case(When(completed, then=Value(None)), default=F("retry_at")),
                         error_code=Case(When(completed, then=Value("")), default=F("error_code")),
                     )
-        except Exception:
+        except Exception as exc:
+            from celery.exceptions import SoftTimeLimitExceeded
+
+            if isinstance(exc, SoftTimeLimitExceeded):
+                raise
             logger.exception("Release detection enqueue stopped after %s saved Posts", queued)
             return {"selected": len(ids), "queued": queued, "missing": missing,
                     "failed": missing + len(ids) - start, "status": "error"}

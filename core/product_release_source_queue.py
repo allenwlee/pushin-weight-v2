@@ -88,7 +88,11 @@ def drain_mapping_reconciliations(*, limit=25, page_size=50, max_seconds=15):
                 marker.save(update_fields=["cursor", "outcome", "execution_state", "coverage_state", "enumeration_complete"])
             result["processed"] += 1
             result["queued"] += len(page)
-        except Exception:
+        except Exception as exc:
+            from celery.exceptions import SoftTimeLimitExceeded
+
+            if isinstance(exc, SoftTimeLimitExceeded):
+                raise
             logger.exception("Mapping reconciliation failed for marker %s", marker_id)
             result["failed"] += 1
             with transaction.atomic():
@@ -229,7 +233,11 @@ def _drain_observations(*, limit, max_seconds, observation_ids, before_observati
             result["candidates"] += int(outcome["disposition"] != "no_signal")
         except ReleaseIdentityBusy:
             result["busy"] += 1
-        except Exception:
+        except Exception as exc:
+            from celery.exceptions import SoftTimeLimitExceeded
+
+            if isinstance(exc, SoftTimeLimitExceeded):
+                raise
             logger.exception("Source release detection failed for marker %s", marker_id)
             result["failed"] += 1
             with transaction.atomic():

@@ -66,7 +66,8 @@ def test_saved_findings_replay_and_read_without_creating_products():
         == 1
     )
     assert models.EventDossier.objects.count() == 1
-    assert models.EventDossierClaim.objects.count() == 4
+    # 5 claims per single-assertion finding: finding anchor, category, name, novelty, and assertion.
+    assert models.EventDossierClaim.objects.count() == 5
     assert models.EventDossierClaim.objects.get(scope_key__startswith="pulse-novelty-v1:").assertion_text == "new_release"
     assert not models.Product.objects.exists()
 
@@ -93,7 +94,8 @@ def test_single_finding_resource_observation_and_replay():
     archive = models.CollectionEvidenceArchive.objects.get(capture_kind="product_release_intake")
     assert models.EventDossier.objects.count() == 1
     assert models.EventDossierSource.objects.count() == 1
-    assert models.EventDossierClaim.objects.count() == 4
+    # 5 claims per single-assertion finding: finding anchor, category, name, novelty, and assertion.
+    assert models.EventDossierClaim.objects.count() == 5
     assert models.EventDossierClaim.objects.get(scope_key__startswith="pulse-novelty-v1:").assertion_text == "new_release"
     assert models.CollectionEvidenceArchive.objects.count() == 1
     assert not models.Product.objects.exists()
@@ -471,7 +473,8 @@ def test_assertion_order_does_not_change_saved_evidence():
         first["findings"][0]["anchor_claim_id"]
         == second["findings"][0]["anchor_claim_id"]
     )
-    assert models.EventDossierClaim.objects.count() == 5
+    # 4 finding metadata claims (anchor, category, name, novelty) + 2 distinct assertions.
+    assert models.EventDossierClaim.objects.count() == 6
 
 
 def test_observation_origin_and_post_canonicalization_keep_source_lineage():

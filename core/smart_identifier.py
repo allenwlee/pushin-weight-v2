@@ -171,12 +171,15 @@ def _product_evidence(
             yield hit.product_id, hit.evidence
         return
     known_product_ids = set()
+    known_product_keys = set()
     for hit in lookup_product_identifiers(
         value,
         brand_id=brand_id,
         finding=finding,
     ):
         known_product_ids.add(hit.product_id)
+        if hit.product_key is not None:
+            known_product_keys.add(hit.product_key)
         yield hit.product_id, hit.evidence
     if "/" in value:
         return
@@ -184,11 +187,13 @@ def _product_evidence(
     # lookup_product_identifiers already found product(s), only claims resolving to a
     # *different* product could change the outcome (matched -> conflict).
     exclude_product_ids = known_product_ids if (not apply_writers and known_product_ids) else None
+    exclude_product_keys = known_product_keys if (not apply_writers and known_product_keys) else None
     seen_products = set(known_product_ids)
     for claim, packet in _selected_release_anchors(
         value,
         resolved_only=not apply_writers,
         exclude_product_ids=exclude_product_ids,
+        exclude_product_keys=exclude_product_keys,
         max_posts=20 if not apply_writers else None,
     ):
         product_id = _resolved_anchor_product(
@@ -251,6 +256,7 @@ def _selected_release_anchors(
     *,
     resolved_only: bool = False,
     exclude_product_ids: set[int] | None = None,
+    exclude_product_keys: set | None = None,
     max_posts: int | None = None,
 ):
     from django.db.models import Exists, OuterRef, Q, Subquery, Value
@@ -273,21 +279,20 @@ def _selected_release_anchors(
         assertion_text__contains=_SIBLING_HEURISTIC_ASSERTION_MARKER,
     )
     claims = (
-        EventDossierClaim.objects.annotate(
+        EventDossierClaim.objects.alias(
             _assertion_hash=MD5(Upper("assertion_text")),
             _latest_intake_outcome=latest_outcome,
-            _has_sibling_guess=Exists(sibling_guess_identity),
         )
         .filter(
             Q(scope_key__startswith="pulse-finding-v1:", claim_kind_reference__code="release_report")
             | Q(scope_key__startswith="pulse-name-v1:", claim_kind_reference__code="release_context"),
             Q(_latest_intake_outcome__isnull=True) | ~Q(_latest_intake_outcome__in=_EXCLUDED_INTAKE_OUTCOMES),
+            ~Exists(sibling_guess_identity),
             _assertion_hash=MD5(Upper(Value(value))),
             assertion_text__iexact=value,
             extraction_version__startswith="pulse-classified-findings-v1:",
             event_dossier_source__post__isnull=False,
             event_dossier_source__event_dossier__merged_into__isnull=True,
-            _has_sibling_guess=False,
         )
     )
     if resolved_only:
@@ -304,7 +309,11 @@ def _selected_release_anchors(
         )
         if exclude_product_ids:
             self_identity_qs = self_identity_qs.exclude(reported_product_id__in=exclude_product_ids)
-            review_detail_qs = review_detail_qs.exclude(product_id__in=exclude_product_ids)
+        if exclude_product_keys:
+            # ProductReleaseDetail.product uses to_field="product_key" (UUID), not integer Product.pk.
+            review_detail_qs = review_detail_qs.exclude(product_id__in=exclude_product_keys)
+        elif exclude_product_ids:
+            review_detail_qs = review_detail_qs.exclude(product__id__in=exclude_product_ids)
         claims = claims.filter(
             Exists(self_identity_qs) | Exists(review_detail_qs)
         )

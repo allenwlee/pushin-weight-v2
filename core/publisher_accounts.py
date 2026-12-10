@@ -214,7 +214,6 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         BrandAccount,
         BrandKeyword,
         OfficialCompanyAccountState,
-        Product,
         ProductGroup,
     )
     from core.official_company_accounts import (

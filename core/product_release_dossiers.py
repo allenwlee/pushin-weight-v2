@@ -630,7 +630,7 @@ def _source_brand_id(post, finding, first, *, multi_finding: bool = False):
     if post is None:
         return None
     from django.db.models import Q
-    from core.models import Brand, BrandAccount, BrandCompany, PostBrand
+    from core.models import Brand, BrandAccount, PostBrand
 
     excerpt_text = " ".join(filter(None, [first.get("source_excerpt"), first.get("assertion_text")]))
     scoped_only = bool((multi_finding or _is_link_roundup_post(post.text)) and excerpt_text)

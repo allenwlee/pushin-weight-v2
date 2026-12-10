@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from datetime import timedelta
 import hashlib
-import json
-from unittest.mock import patch
 
 from celery.exceptions import SoftTimeLimitExceeded
 from django.db import connection
@@ -874,14 +872,10 @@ def test_apply_acquisition_integration_chunks_high_fanout_links_via_cursor(monke
     """P3 Blind Spot 2 (fanout cap): an HF job linked to more claims than MAX_INTEGRATION_LINKS_PER_CHUNK
     must process in bounded chunks using CollectionScopeRun.cursor without burning retry strikes."""
     from core import product_release_acquisition as pra
-    from core.collection_capture import archive_document
     from core.collection_jobs import register_job
     from core.models import (
         Account,
         Brand,
-        CollectionObservation,
-        CollectionObservationInput,
-        CollectionRequest,
         CollectionRun,
         CollectionScopeRun,
         DataSource,
@@ -997,22 +991,30 @@ def test_apply_acquisition_integration_chunks_high_fanout_links_via_cursor(monke
 
 @pytest.mark.django_db
 def test_wakeup_coalescing_deduplicates_drain_and_merges_scoped_recovery_dossiers(monkeypatch, settings):
-    """P3 Blind Spot 3: Redis coalescing collapses repeated drain and scoped recovery wakeups into
-    a single FIFO entry while aggregating all dossier_ids and failing open when Redis is absent."""
+    """P3 Blind Spot 3 + Review P0-2/P1-5/P2-1: Redis coalescing collapses repeated drain and
+    scoped recovery wakeups, caps popped dossiers at 25, keeps unscoped turns global, supersedes
+    longer delayed countdowns with shorter ones, releases keys on enqueue failure, and fails open."""
     from core import product_release_acquisition as pra
     from monitor import tasks as monitor_tasks
 
     settings.PRODUCT_RELEASE_BACKGROUND_ENABLED = True
+    settings.PULSE_WAKEUP_COALESCE_ENABLED = True
 
     class _FakeRedis:
         def __init__(self):
             self.kv: dict[str, str] = {}
             self.sets: dict[str, set[str]] = {}
+            self.ttls: dict[str, int] = {}
+
+        def get(self, key):
+            return self.kv.get(key)
 
         def set(self, key, val, *, nx=False, ex=None):
             if nx and key in self.kv:
                 return False
-            self.kv[key] = val
+            self.kv[key] = str(val)
+            if ex is not None:
+                self.ttls[key] = ex
             return True
 
         def delete(self, *keys):
@@ -1022,7 +1024,13 @@ def test_wakeup_coalescing_deduplicates_drain_and_merges_scoped_recovery_dossier
         def sadd(self, key, *vals):
             self.sets.setdefault(key, set()).update(vals)
 
+        def srem(self, key, *vals):
+            bucket = self.sets.get(key, set())
+            for val in vals:
+                bucket.discard(val)
+
         def expire(self, key, ttl):
+            self.ttls[key] = ttl
             return True
 
         def spop(self, key, count=1):
@@ -1063,17 +1071,564 @@ def test_wakeup_coalescing_deduplicates_drain_and_merges_scoped_recovery_dossier
     pra.dispatch_detection_drain()
     assert len(drain_calls) == 2
 
+    # Shorter delayed countdown supersedes a longer delayed countdown (never swallowed behind 600s).
+    pra.dispatch_detection_drain(countdown=600)
+    assert len(drain_calls) == 3
+    pra.dispatch_detection_drain(countdown=600)
+    assert len(drain_calls) == 3
+    pra.dispatch_detection_drain(countdown=5)
+    assert len(drain_calls) == 4
+    assert drain_calls[-1]["countdown"] == 5
+
     # Scoped recovery dispatches coalesce into 1 enqueue while aggregating all dossier_ids.
     pra.dispatch_due_recovery(dossier_ids=["d-1"])
     pra.dispatch_due_recovery(dossier_ids=["d-2"])
     pra.dispatch_due_recovery(dossier_ids=["d-3"])
     assert len(recovery_calls) == 1
+    assert fake.ttls[pra.PULSE_RECOVERY_DOSSIERS_KEY] == pra.PULSE_RECOVERY_DOSSIERS_TTL_SECONDS
 
-    merged, more = pra.pop_recovery_wakeup_dossiers(dossier_ids=["d-1"])
-    assert set(merged) == {"d-1", "d-2", "d-3"}
-    assert more is False
+    # An unscoped recovery turn MUST stay unscoped (None) and never pop scoped dossiers.
+    unscoped, unscoped_more = pra.pop_recovery_wakeup_dossiers(dossier_ids=None)
+    assert unscoped is None and unscoped_more is False
+    assert fake.scard(pra.PULSE_RECOVERY_DOSSIERS_KEY) == 3
+
+    # Scoped pop caps merged dossiers strictly at <= 25 and reports remaining=True when >25 exist.
+    extra = [f"extra-{i}" for i in range(30)]
+    pra.dispatch_due_recovery(dossier_ids=extra)
+    explicit_25 = [f"exp-{i}" for i in range(25)]
+    merged_cap, more_cap = pra.pop_recovery_wakeup_dossiers(dossier_ids=explicit_25, max_dossiers=25)
+    assert len(merged_cap) == 25
+    assert more_cap is True
+
+    # Draining remaining coalesced dossiers via empty explicit list [] pops <=25 and preserves scoped mode.
+    batch2, more2 = pra.pop_recovery_wakeup_dossiers(dossier_ids=[], max_dossiers=25)
+    assert len(batch2) == 25 and more2 is True
+    batch3, more3 = pra.pop_recovery_wakeup_dossiers(dossier_ids=[], max_dossiers=25)
+    assert len(batch3) == 8 and more3 is False
+
+    # Requeue helper restores popped dossiers cleanly on SoftTimeLimitExceeded.
+    pra.requeue_recovery_wakeup_dossiers(["d-requeued-1", "d-requeued-2"])
+    requeued, _ = pra.pop_recovery_wakeup_dossiers(dossier_ids=[], max_dossiers=25)
+    assert set(requeued) == {"d-requeued-1", "d-requeued-2"}
+
+    # Token is released if apply_async raises so subsequent dispatches are not suppressed.
+    def _boom(**_kw):
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(monitor_tasks.drain_product_release_detections, "apply_async", _boom)
+    pra.clear_detection_drain_wakeup()
+    pra.dispatch_detection_drain()
+    assert pra.PULSE_DETECTION_DRAIN_KEY not in fake.kv
+    monkeypatch.setattr(
+        monitor_tasks.drain_product_release_detections,
+        "apply_async",
+        lambda **kw: drain_calls.append(kw),
+    )
+    pra.dispatch_detection_drain()
+    assert len(drain_calls) == 5
 
     # Fail-open when Redis is unavailable.
     monkeypatch.setattr(pra, "_pulse_wakeup_redis", lambda: None)
     pra.dispatch_detection_drain()
-    assert len(drain_calls) == 3
+    assert len(drain_calls) == 6
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_bounded_read_real_pg_timeout_recovers_cleanly_without_internal_error():
+    """Review P0-1: real PG statement_timeout inside _bounded_read must rollback cleanly via
+    atomic() without triggering 25P02 InternalError in finally:, both standalone and nested."""
+    from django.db import OperationalError, connection, transaction
+
+    from core.product_release_acquisition import drain_due_hf_acquisitions
+
+    def _run_timed_out_read():
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                cur.execute("SHOW statement_timeout")
+                prev = cur.fetchone()[0]
+                cur.execute("SELECT set_config('statement_timeout', '50ms', true)")
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_sleep(0.2)")
+            if not connection.needs_rollback:
+                with connection.cursor() as cur:
+                    cur.execute("SELECT set_config('statement_timeout', %s, true)", [prev])
+
+    with pytest.raises(OperationalError):
+        _run_timed_out_read()
+
+    # Connection and outer transaction must remain healthy and statement_timeout restored.
+    with transaction.atomic():
+        with pytest.raises(OperationalError):
+            _run_timed_out_read()
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone()[0] == 1
+
+    # Also verify drain_due_hf_acquisitions executes cleanly end-to-end on PG18.
+    result = drain_due_hf_acquisitions(client=None, limit=2, execute=False)
+    assert result["selected"] == 0
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_selected_release_anchors_excludes_known_confirmed_review_product_by_uuid_key(monkeypatch):
+    """Review P1-1: ProductReleaseDetail.product uses UUID product_key; excluding a known
+    confirmed-review product must skip its 22 newer posts in SQL so a competing older Product B
+    is still discovered as 'conflict' instead of being hidden behind max_posts=20."""
+    from django.db import transaction
+
+    from core import classified_product_releases as cpr
+    from core.models import (
+        Brand,
+        EventDossier,
+        EventDossierClaim,
+        Post,
+        Product,
+        ProductType,
+    )
+    from core.product_release_dossiers import (
+        persist_classified_release_findings,
+        read_saved_release_findings,
+    )
+    from core.smart_identifier import lookup_identifier
+
+    brand = Brand.objects.create(nickname="m1-uuid-brand", display_name="UuidLab")
+    pt, _ = ProductType.objects.get_or_create(code="model-llm", defaults={"label_en": "LLM"})
+    prod_a = Product.objects.create(display_name="NovaCheck 9", brand=brand, product_type=pt)
+    prod_b = Product.objects.create(display_name="NovaCheck Legacy", brand=brand, product_type=pt)
+    now = timezone.now()
+    saved_by_post: dict[str, tuple[str, str]] = {}
+
+    def _seed_confirmed_post(idx: int, prod: Product, observed: str, offset_minutes: int):
+        text = f"UuidLab announced {observed} today (post {idx})."
+        post = Post.objects.create(
+            tweet_id=f"9909000{idx:04d}",
+            text=text,
+            created_at=now - timedelta(minutes=offset_minutes),
+        )
+        rev_id = hashlib.sha256(f"uuid-rev-{idx}".encode()).hexdigest()
+        saved = persist_classified_release_findings(
+            source={"kind": "post", "id": post.pk},
+            revision_id=rev_id,
+            content_fingerprint=hashlib.sha256(f"uuid-fp-{idx}".encode()).hexdigest(),
+            extraction_version="pulse-classified-findings-v1:test",
+            findings=[
+                {
+                    "finding_key": hashlib.sha256(f"uuid-fk-{idx}".encode()).hexdigest(),
+                    "observed_name": observed,
+                    "version": None,
+                    "variant": None,
+                    "novelty": "new_release",
+                    "category": "model-llm",
+                    "brand_id": brand.nickname,
+                    "brand_candidate_id": None,
+                    "candidate_repo_id": None,
+                    "assertions": [
+                        {
+                            "claim_kind": "announcement",
+                            "assertion_text": text,
+                            "source_excerpt": text,
+                            "source_locator": None,
+                            "access_channel": None,
+                            "effective_precision": "unknown",
+                            "event_timezone": None,
+                            "effective_at": None,
+                            "effective_date": None,
+                            "effective_year": None,
+                            "effective_month": None,
+                            "not_before": None,
+                            "not_after": None,
+                        }
+                    ],
+                }
+            ],
+        )
+        saved_by_post[post.pk] = rev_id
+        row = saved["findings"][0]
+        dossier = EventDossier.objects.get(pk=row["dossier_id"])
+        anchor = EventDossierClaim.objects.get(pk=row["anchor_claim_id"])
+        from core.event_dossiers import ClaimDecision, ProductReleaseInput, complete_review
+
+        review_now = timezone.now()
+        with transaction.atomic():
+            complete_review(
+                dossier.pk,
+                expected_current_review_id=None,
+                display_title=observed,
+                review_state="confirmed",
+                evidence_cutoff_at=review_now,
+                reviewed_at=review_now,
+                method_version="human-review-v1",
+                actor="operator",
+                reason="confirmed fixture",
+                claims=[ClaimDecision(claim_id=anchor.pk, disposition="accepted", reason="confirmed")],
+                product_release=ProductReleaseInput(
+                    product_key=prod.product_key,
+                    observed_name=observed,
+                ),
+            )
+
+    # Older post (lower tweet_id) belongs to competing Product B, followed by 22 newer posts for Product A.
+    _seed_confirmed_post(1, prod_b, "NovaCheck 9", offset_minutes=120)
+    for i in range(2, 24):
+        _seed_confirmed_post(i, prod_a, "NovaCheck 9", offset_minutes=100 - i)
+
+    checked_posts: list[str] = []
+
+    def _read_pub(post_id, **_kw):
+        checked_posts.append(post_id)
+        rev_id = saved_by_post.get(post_id)
+        if rev_id is None:
+            return ()
+        return read_saved_release_findings(source={"kind": "post", "id": post_id}, revision_id=rev_id)
+
+    monkeypatch.setattr(cpr, "read_publication_findings", _read_pub)
+
+    with CaptureQueriesContext(connection) as ctx:
+        res = lookup_identifier("product", "NovaCheck 9", brand_id=brand.nickname)
+
+    assert res.status == "conflict", f"Expected conflict with Product B, got {res}"
+    assert set(res.candidate_ids) == {prod_a.pk, prod_b.pk}
+    # Product A's 22 confirmed-review posts must be skipped in SQL, not replayed one by one.
+    assert checked_posts == ["99090000001"], f"Expected SQL exclusion of Product A posts; checked {checked_posts}"
+    assert len(ctx) <= 25, f"Expected Product A posts skipped in SQL; ran {len(ctx)} queries"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_publisher_native_candidates_hits_idx_products_norm_repo_id():
+    """Review P1-2 / Adversarial P1-1: _publisher_native_candidates must emit the exact partial
+    predicate and C-collation range bounds so PG18 chooses Index Scan on idx_products_norm_repo_id."""
+    from django.db import transaction
+
+    from core.models import Account, Brand, BrandAccount, DataSource, Product, ProductType, Role
+    from core.product_identity import _publisher_native_candidates
+
+    hf, _ = DataSource.objects.get_or_create(
+        id="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption", "enabled": True, "adapter_key": "hf"}
+    )
+    brand = Brand.objects.create(nickname="m1-native-brand", display_name="NativeLab")
+    role, _ = Role.objects.get_or_create(pk="official")
+    acct = Account.objects.create(
+        data_source=hf,
+        external_identifier="nativelab",
+        handle="NativeLab",
+        normalized_identifier="nativelab",
+    )
+    BrandAccount.objects.create(brand=brand, account=acct, role=role)
+    pt, _ = ProductType.objects.get_or_create(code="model-llm", defaults={"label_en": "LLM"})
+    for i in range(30):
+        Product.objects.create(display_name=f"Noise {i}", repo_id=f"noiseorg{i}/noise-{i}", product_type=pt)
+    target = Product.objects.create(
+        display_name="NativeLab Alpha-7",
+        repo_id="NativeLab/Alpha-7",
+        brand=brand,
+        product_type=pt,
+    )
+
+    with transaction.atomic():
+        with CaptureQueriesContext(connection) as ctx:
+            found = _publisher_native_candidates(brand.nickname, "Alpha-7")
+        assert found == {target.pk}
+        product_queries = [q["sql"] for q in ctx if 'FROM "products"' in q["sql"] and "FOR UPDATE" in q["sql"]]
+        assert len(product_queries) == 1
+        with connection.cursor() as cur:
+            cur.execute("SET LOCAL enable_seqscan = off")
+            cur.execute("EXPLAIN " + product_queries[0])
+            plan = "\n".join(r[0] for r in cur.fetchall())
+        assert "idx_products_norm_repo_id" in plan, f"Missed idx_products_norm_repo_id:\n{plan}"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_drain_due_hf_acquisitions_fair_jobs_drains_multiple_projections():
+    """Adversarial P1-3 / P2-2: fair_jobs() must drain multiple projection_pending jobs even when
+    last_success is already set (not capping at 1 per invocation)."""
+    from core import product_release_acquisition as pra
+    from core.collection_jobs import register_job, set_job_state
+    from core.models import (
+        CollectionRun,
+        CollectionScopeRun,
+        DataSource,
+        EventDossierClaim,
+        EventDossierClaimCollectionJob,
+        Post,
+    )
+    from core.product_release_dossiers import persist_classified_release_findings
+
+    hf, _ = DataSource.objects.get_or_create(
+        id="hf", defaults={"name": "Hugging Face", "source_type": "model_adoption", "enabled": True, "adapter_key": "hf"}
+    )
+    now = timezone.now()
+    proj_job_ids = []
+    for i in range(3):
+        text = f"ProjLab released ProjModel-{i} weights today."
+        post = Post.objects.create(tweet_id=f"9910000{i}", text=text, created_at=now)
+        saved = persist_classified_release_findings(
+            source={"kind": "post", "id": post.pk},
+            revision_id=hashlib.sha256(f"proj-rev-{i}".encode()).hexdigest(),
+            content_fingerprint=hashlib.sha256(f"proj-fp-{i}".encode()).hexdigest(),
+            extraction_version="pulse-classified-findings-v1:test",
+            findings=[
+                {
+                    "finding_key": hashlib.sha256(f"proj-fk-{i}".encode()).hexdigest(),
+                    "observed_name": f"ProjModel-{i}",
+                    "version": None,
+                    "variant": None,
+                    "novelty": "new_release",
+                    "category": "model-llm",
+                    "brand_id": None,
+                    "brand_candidate_id": None,
+                    "candidate_repo_id": None,
+                    "assertions": [
+                        {
+                            "claim_kind": "announcement",
+                            "assertion_text": text,
+                            "source_excerpt": text,
+                            "source_locator": None,
+                            "access_channel": None,
+                            "effective_precision": "unknown",
+                            "event_timezone": None,
+                            "effective_at": None,
+                            "effective_date": None,
+                            "effective_year": None,
+                            "effective_month": None,
+                            "not_before": None,
+                            "not_after": None,
+                        }
+                    ],
+                }
+            ],
+        )
+        anchor = EventDossierClaim.objects.get(pk=saved["findings"][0]["anchor_claim_id"])
+        job = register_job(
+            job_key=f"release-hf-exact:proj-{i}",
+            source=hf,
+            purpose="content",
+            operation="release_acquisition",
+            mode="manual",
+            definition={"version": 2, "options": {}},
+            settings={
+                "owner_kind": "source",
+                "schedule_kind": "manual",
+                "schedule_driver": "manual",
+                "max_requests": 3,
+                "max_bytes": 1048576,
+                "max_seconds": 30,
+                "max_items": 10,
+            },
+            targets=[
+                {
+                    "target_key": f"proj-target-{i}",
+                    "native_identifier": f"projlab/projmodel-{i}",
+                    "target_kind": "model",
+                    "target_role": "exact_model",
+                    "resolution_state": "unresolved",
+                    "gap_reason": "unresolved_product_identity",
+                }
+            ],
+        )
+        from core.collection_state import claim_job, finish_run
+
+        job = set_job_state(job.pk, "ready")
+        EventDossierClaimCollectionJob.objects.create(claim=anchor, job=job)
+        lease = claim_job(job.pk, typed=True, manual_authorized=True)
+        run = CollectionRun.objects.get(pk=lease.run_id)
+        finish_run(lease, status="success", typed=True, request_count=0, physical_accounting_complete=True)
+        CollectionScopeRun.objects.create(
+            run=run,
+            scope_kind="numeric_projection",
+            scope_key="metrics",
+            outcome="pending",
+            execution_state="pending",
+            coverage_state="pending",
+            phase="release-projection-v1",
+        )
+        proj_job_ids.append(str(job.pk))
+
+    res = pra.drain_due_hf_acquisitions(client=None, limit=5, execute=False)
+    selected_ids = [row["job_id"] for row in res["jobs"]]
+    assert set(proj_job_ids).issubset(set(selected_ids)), f"Expected all 3 projection jobs selected, got {selected_ids}"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db
+def test_lowercase_brand_tier_blocked_and_release_claim_guards_symmetric():
+    """Review P2-3 & P2-5: lowercase '<brand> <tier>' phrases are blocked from AE5 sibling
+    description fallback, and record_release_claim_alias rejects bare-brand raw aliases and
+    variant-mismatched aliases while allowing brand-prefixed Alpha models."""
+    from core.models import (
+        Brand,
+        EventDossierClaim,
+        Post,
+        Product,
+        ProductType,
+    )
+    from core.product_aliases import _variant_quant_tokens, record_release_claim_alias
+    from core.smart_matcher import _is_unnamed_description_for_sibling
+
+    mm = Brand.objects.create(nickname="m1-mm", display_name="MiniMax", display_name_en="MiniMax")
+    claude_b = Brand.objects.create(nickname="m1-claude", display_name="Claude", display_name_en="Claude")
+    alpha_b = Brand.objects.create(nickname="m1-alpha", display_name="Alpha", display_name_en="Alpha")
+    pt, _ = ProductType.objects.get_or_create(code="model-llm", defaults={"label_en": "LLM"})
+
+    # Lowercase '<brand> <tier>' must NOT qualify as unnamed prose description for AE5.
+    assert not _is_unnamed_description_for_sibling("minimax code", brand_id=mm.nickname, finding={"category": "model-llm"})
+    assert not _is_unnamed_description_for_sibling("claude code", brand_id=claude_b.nickname, finding={"category": "model-llm"})
+    assert not _is_unnamed_description_for_sibling("minimax speech", brand_id=mm.nickname, finding={"category": "model-llm"})
+    # Genuine prose description still passes.
+    assert _is_unnamed_description_for_sibling(
+        "new AI model for car crash simulation", brand_id=mm.nickname, finding={"category": "model-llm"}
+    )
+
+    # Leading brand prefix 'Alpha' is stripped before variant-token comparison, while non-brand 'Alpha' is kept.
+    assert _variant_quant_tokens("Alpha Nova 2", brand_id=alpha_b.nickname) == set()
+    assert _variant_quant_tokens("Nova 2", brand_id=alpha_b.nickname) == set()
+    assert _variant_quant_tokens("Qwen 3 Alpha", brand_id=mm.nickname) == {"alpha"}
+
+    # record_release_claim_alias rejects bare-brand raw_alias and variant-word mismatch.
+    from core.product_release_dossiers import persist_classified_release_findings
+
+    post = Post.objects.create(tweet_id="99110001", text="Anthropic released Claude Mythos 5 today.")
+    saved = persist_classified_release_findings(
+        source={"kind": "post", "id": post.pk},
+        revision_id=hashlib.sha256(b"guard-rev").hexdigest(),
+        content_fingerprint=hashlib.sha256(b"guard-fp").hexdigest(),
+        extraction_version="pulse-classified-findings-v1:test",
+        findings=[
+            {
+                "finding_key": hashlib.sha256(b"guard-fk").hexdigest(),
+                "observed_name": "Claude Mythos 5",
+                "version": None,
+                "variant": None,
+                "novelty": "new_release",
+                "category": "model-llm",
+                "brand_id": claude_b.nickname,
+                "brand_candidate_id": None,
+                "candidate_repo_id": None,
+                "assertions": [
+                    {
+                        "claim_kind": "announcement",
+                        "assertion_text": post.text,
+                        "source_excerpt": post.text,
+                        "source_locator": None,
+                        "access_channel": None,
+                        "effective_precision": "unknown",
+                        "event_timezone": None,
+                        "effective_at": None,
+                        "effective_date": None,
+                        "effective_year": None,
+                        "effective_month": None,
+                        "not_before": None,
+                        "not_after": None,
+                    }
+                ],
+            }
+        ],
+    )
+    claim = EventDossierClaim.objects.get(pk=saved["findings"][0]["anchor_claim_id"])
+    prod_mythos = Product.objects.create(display_name="Claude Mythos 5", brand=claude_b, product_type=pt)
+    prod_mm_code = Product.objects.create(display_name="MiniMax Code", brand=mm, product_type=pt)
+    assert record_release_claim_alias(prod_mythos, "Claude", post=post, anchor_claim=claim) is None
+    assert record_release_claim_alias(prod_mm_code, "Minimax H4", post=post, anchor_claim=claim) is None
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_link_sibling_descriptions_batched_flank_stays_bounded_for_offset_siblings(monkeypatch):
+    """Review P2-1: unresolved unnamed siblings 10-50 minutes apart from the named sibling resolve
+    via a single batched flank query instead of O(U * D) per-sibling identify_description calls."""
+    from core import smart_matcher as sm
+    from core.models import Brand, EventDossierClaim, Post, Product, ProductType
+    from core.product_release_dossiers import persist_classified_release_findings
+    from core.smart_matcher import link_sibling_descriptions
+
+    brand = Brand.objects.create(nickname="m1-flank-brand", display_name="FlankLab")
+    pt, _ = ProductType.objects.get_or_create(code="model-llm", defaults={"label_en": "LLM"})
+    product = Product.objects.create(display_name="FlankModel 1", brand=brand, product_type=pt)
+    now = timezone.now()
+
+    def _make_post_claim(idx: int, name: str, minutes_ago: int):
+        text = f"FlankLab shipped {name} for simulation."
+        post = Post.objects.create(
+            tweet_id=f"9912000{idx}",
+            text=text,
+            created_at=now - timedelta(minutes=minutes_ago),
+        )
+        saved = persist_classified_release_findings(
+            source={"kind": "post", "id": post.pk},
+            revision_id=hashlib.sha256(f"flank-rev-{idx}".encode()).hexdigest(),
+            content_fingerprint=hashlib.sha256(f"flank-fp-{idx}".encode()).hexdigest(),
+            extraction_version="pulse-classified-findings-v1:test",
+            findings=[
+                {
+                    "finding_key": hashlib.sha256(f"flank-fk-{idx}".encode()).hexdigest(),
+                    "observed_name": name,
+                    "version": None,
+                    "variant": None,
+                    "novelty": "new_release",
+                    "category": "model-llm",
+                    "brand_id": brand.nickname,
+                    "brand_candidate_id": None,
+                    "candidate_repo_id": None,
+                    "assertions": [
+                        {
+                            "claim_kind": "announcement",
+                            "assertion_text": text,
+                            "source_excerpt": text,
+                            "source_locator": None,
+                            "access_channel": None,
+                            "effective_precision": "unknown",
+                            "event_timezone": None,
+                            "effective_at": None,
+                            "effective_date": None,
+                            "effective_year": None,
+                            "effective_month": None,
+                            "not_before": None,
+                            "not_after": None,
+                        }
+                    ],
+                }
+            ],
+        )
+        return EventDossierClaim.objects.select_related(
+            "event_dossier_source__post", "event_dossier_source__event_dossier"
+        ).get(pk=saved["findings"][0]["anchor_claim_id"]), saved["findings"][0]
+
+    # Seed 5 unresolved unnamed descriptions spaced 10-50 minutes before the named post.
+    descriptions = [
+        "new AI model for fluid simulation in wind tunnels",
+        "new AI model for ocean wave simulation research",
+        "new AI model for thermal airflow simulation studies",
+        "new AI model for urban flood simulation modeling",
+        "new AI model for coastal storm simulation forecasts",
+    ]
+    for i, desc in enumerate(descriptions, start=1):
+        _make_post_claim(i, desc, minutes_ago=i * 10)
+    named_claim, _ = _make_post_claim(0, "FlankModel 1", minutes_ago=0)
+    named_finding = {
+        "finding_key": hashlib.sha256(b"flank-fk-0").hexdigest(),
+        "observed_name": "FlankModel 1",
+        "category": "model-llm",
+        "brand_id": brand.nickname,
+    }
+
+    bounded_calls = []
+    orig_bounded = sm._sibling_anchors_bounded
+
+    def _counting_bounded(*args, **kwargs):
+        bounded_calls.append((args, kwargs))
+        return orig_bounded(*args, **kwargs)
+
+    def _forbid_identify_description(*_args, **_kwargs):
+        raise AssertionError("link_sibling_descriptions must not fall back to O(U) identify_description")
+
+    monkeypatch.setattr(sm, "_sibling_anchors_bounded", _counting_bounded)
+    monkeypatch.setattr(sm, "identify_description", _forbid_identify_description)
+
+    linked = link_sibling_descriptions(product, named_claim, named_finding)
+
+    assert len(linked) == 5, f"Expected all 5 offset unnamed siblings linked, got {len(linked)}"
+    # Main window + single batched left-flank query (NOT 1 + 5 per-sibling queries).
+    assert len(bounded_calls) == 2, f"Expected exactly 2 bounded window queries, got {len(bounded_calls)}"

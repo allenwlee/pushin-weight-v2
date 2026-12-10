@@ -74,13 +74,20 @@ def identity_application():
     if not acquired:
         yield boundary
         return
+    from celery.exceptions import SoftTimeLimitExceeded
+
     token = _active_identity.set(boundary)
+    soft_timed_out = False
     try:
         boundary.allowed()
         yield boundary
+    except SoftTimeLimitExceeded:
+        soft_timed_out = True
+        raise
     finally:
         try:
-            boundary.allowed()
+            if not soft_timed_out:
+                boundary.allowed()
         finally:
             _active_identity.reset(token)
             with connection.cursor() as cursor:

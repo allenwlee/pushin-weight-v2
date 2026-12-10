@@ -396,7 +396,7 @@ def _suffix_brand_candidates(name, *, brand_id=None, post=None, finding=None):
     hint_brands = []
     if brand_id:
         hint_brands.extend(_same_company_sibling_brands(brand_id))
-    elif post is not None:
+    if post is not None:
         post_brands = list(
             PostBrand.objects.filter(post=post, brand__is_sentinel=False)
             .select_related("brand")
@@ -422,13 +422,18 @@ def _suffix_brand_candidates(name, *, brand_id=None, post=None, finding=None):
                     for tok in terms
                 ):
                     matched_excerpt_brands.append(pb.brand_id)
-        chosen_brands = matched_excerpt_brands or ([] if is_roundup else [pb.brand_id for pb in post_brands])
+        if brand_id:
+            # Keep only excerpt-corroborated sub-brands when brand_id is already set;
+            # never pull uncorroborated roundup brands from PostBrand.
+            chosen_brands = matched_excerpt_brands
+        else:
+            chosen_brands = matched_excerpt_brands or ([] if is_roundup else [pb.brand_id for pb in post_brands])
         for b_id in chosen_brands:
             for sib in _same_company_sibling_brands(b_id):
                 if sib not in hint_brands:
                     hint_brands.append(sib)
         scan_text = excerpt_text if is_roundup else (getattr(post, "text", None) or "").casefold()
-        if scan_text and not hint_brands:
+        if not brand_id and scan_text and not hint_brands:
             for b_id, disp_en, disp in Brand.objects.filter(is_sentinel=False).values_list(
                 "nickname", "display_name_en", "display_name"
             ):
@@ -540,8 +545,15 @@ def identify_product(
         )
 
         if product.display_name and normalize_name_alias(candidate) != normalize_name_alias(product.display_name):
-            is_manual_alias = any("manual product alias" in ev for ev in found.evidence)
-            is_release_claim_alias = any("release_claim" in ev or "release alias" in ev for ev in found.evidence)
+            # On conflict resolution, scope evidence flags strictly to the chosen product so
+            # a manual alias on a discarded candidate cannot disable guards for this product.
+            product_evidence = (
+                [ev for ev in found.evidence if ev.startswith(f"{product.pk}: ")]
+                if found.status == "conflict"
+                else list(found.evidence)
+            )
+            is_manual_alias = any("manual product alias" in ev for ev in product_evidence)
+            is_release_claim_alias = any("release_claim" in ev or "release alias" in ev for ev in product_evidence)
             if not is_manual_alias and is_bare_brand_or_company_label(product.display_name):
                 evidence.append(
                     f"Product {product.pk} ({product.display_name!r}) is a bare brand/company label; "
@@ -556,9 +568,11 @@ def identify_product(
                         )
                         continue
                 else:
+                    eff_brand = product.brand_id or brand_id
                     if (
                         has_version_or_code_mismatch(candidate, product.display_name)
-                        or _variant_quant_tokens(candidate) != _variant_quant_tokens(product.display_name)
+                        or _variant_quant_tokens(candidate, brand_id=eff_brand)
+                        != _variant_quant_tokens(product.display_name, brand_id=eff_brand)
                     ):
                         evidence.append(
                             f"{candidate!r} alters version/variant of Product {product.pk} ({product.display_name!r})"
@@ -829,11 +843,14 @@ _SIBLING_DESC_CODE_OR_VERSION_RE = re.compile(
 _SIBLING_DESC_SKIP_CATEGORIES = frozenset({None, "", "other", "unknown"})
 
 
+_SIBLING_ANCHOR_LIMIT = 100
+
+
 def _is_unnamed_description_for_sibling(name, *, brand_id, finding):
     """True only for genuine multi-word prose descriptions (e.g. 'new AI model for car crash simulation'),
     never for distinct named models, single tokens, versioned codes, or brand/company names."""
     from core.models import Brand, BrandDiscoveryCandidateToken
-    from core.product_aliases import is_bare_brand_or_company_label
+    from core.product_aliases import _variant_quant_tokens, is_bare_brand_or_company_label
     from core.product_identity import looks_like_product_name
 
     trimmed = " ".join((name or "").split())
@@ -847,6 +864,8 @@ def _is_unnamed_description_for_sibling(name, *, brand_id, finding):
     if is_bare_token(trimmed):
         return False
     if _SIBLING_DESC_CODE_OR_VERSION_RE.search(trimmed):
+        return False
+    if len(tokens) <= 3 and _variant_quant_tokens(trimmed, brand_id=brand_id):
         return False
     finding_ctx = {**finding, "brand_id": brand_id}
     if looks_like_product_name(trimmed, finding_ctx):
@@ -866,21 +885,37 @@ def _is_unnamed_description_for_sibling(name, *, brand_id, finding):
             )
             .values_list("nickname", flat=True)[:2]
         )
-        if lead_brands and not any(same_company_brands(b, brand_id) for b in lead_brands):
-            return False
+        if lead_brands:
+            # A 2-word '<brand> <token>' phrase (e.g. 'minimax code', 'google minis') is a
+            # lowercase proper offering name, never an unnamed prose description.
+            if len(tokens) == 2 or not any(same_company_brands(b, brand_id) for b in lead_brands):
+                return False
     return True
 
 
-def _sibling_anchors(brand_id, category, around, *, exclude_dossier=None, exclude_post_id=None):
-    """Pulse finding anchors on the same brand and category inside the sibling window."""
+def _sibling_anchors_bounded(
+    brand_id,
+    category,
+    around=None,
+    *,
+    window_start=None,
+    window_end=None,
+    exclude_dossier=None,
+    exclude_post_id=None,
+    limit: int = _SIBLING_ANCHOR_LIMIT,
+):
+    """Fetch same-brand/category pulse finding anchors in the window with truncation detection."""
     from core.models import EventDossierClaim
+    from core.product_release_dossiers import _read_pulse_packet
 
+    start = window_start if window_start is not None else around - SIBLING_WINDOW
+    end = window_end if window_end is not None else around + SIBLING_WINDOW
     rows = EventDossierClaim.objects.filter(
         scope_key__startswith="pulse-finding-v1:",
         extraction_version__startswith="pulse-classified-findings-v1:",
         reported_brand_id=brand_id,
         event_dossier_source__post__isnull=False,
-        event_dossier_source__post__created_at__range=(around - SIBLING_WINDOW, around + SIBLING_WINDOW),
+        event_dossier_source__post__created_at__range=(start, end),
         event_dossier_source__event_dossier__merged_into__isnull=True,
     ).select_related(
         "event_dossier_source__post",
@@ -892,15 +927,30 @@ def _sibling_anchors(brand_id, category, around, *, exclude_dossier=None, exclud
         rows = rows.exclude(event_dossier_source__event_dossier_id=exclude_dossier)
     if exclude_post_id is not None:
         rows = rows.exclude(event_dossier_source__post_id=exclude_post_id)
-    from core.product_release_dossiers import _read_pulse_packet
-
-    for claim in rows.order_by("recorded_at", "pk")[:100]:
+    # Walk newest claims first on idx_ed_claim_finding_brand_rec instead of scanning from oldest history.
+    fetched = list(rows.order_by("-recorded_at", "-pk")[: limit + 1])
+    truncated = len(fetched) > limit
+    anchors = []
+    for claim in fetched[:limit]:
         try:
             packet = _read_pulse_packet(claim)
         except ValueError:
             continue
         if packet["finding"].get("category") == category:
-            yield claim, packet
+            anchors.append((claim, packet))
+    return anchors, truncated
+
+
+def _sibling_anchors(brand_id, category, around, *, exclude_dossier=None, exclude_post_id=None):
+    """Pulse finding anchors on the same brand and category inside the sibling window."""
+    anchors, _ = _sibling_anchors_bounded(
+        brand_id,
+        category,
+        around,
+        exclude_dossier=exclude_dossier,
+        exclude_post_id=exclude_post_id,
+    )
+    yield from anchors
 
 
 def _batch_resolved_anchor_products(claim_packets):
@@ -1005,14 +1055,18 @@ def identify_description(dossier, anchor, finding):
         or not _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=finding)
     ):
         return None
-    named_siblings = []
-    for claim, packet in _sibling_anchors(
+    anchors, truncated = _sibling_anchors_bounded(
         brand_id,
         finding.get("category"),
         post.created_at,
         exclude_dossier=dossier.pk,
         exclude_post_id=post.pk,
-    ):
+    )
+    if truncated:
+        # Cannot prove uniqueness of "the one named sibling" on a truncated window.
+        return None
+    named_siblings = []
+    for claim, packet in anchors:
         sibling = packet["finding"]
         sib_brand = sibling.get("brand_id") or claim.reported_brand_id or brand_id
         if looks_like_product_name(sibling.get("observed_name") or "", {**sibling, "brand_id": sib_brand}):
@@ -1114,22 +1168,23 @@ def link_sibling_descriptions(product, anchor, finding):
         if anchor.event_dossier_source.event_dossier.merged_into_id is None
         else canonical_dossier(anchor.event_dossier_source.event_dossier_id)
     )
-    siblings = list(
-        _sibling_anchors(
-            brand_id,
-            finding.get("category"),
-            post.created_at,
-            exclude_dossier=own.pk,
-            exclude_post_id=post.pk,
-        )
+    siblings, siblings_truncated = _sibling_anchors_bounded(
+        brand_id,
+        finding.get("category"),
+        post.created_at,
+        exclude_dossier=own.pk,
+        exclude_post_id=post.pk,
     )
     if not siblings:
         return []
     resolved_map = _batch_resolved_anchor_products(siblings)
     # Build O(S) view of resolved named siblings in the window around this anchor.
-    named_products: dict[int, list[tuple[datetime, str, str]]] = {}
+    # Each tuple stores (created_at, claim_id_str, post_id, dossier_id).
+    named_products: dict[int, list[tuple[datetime, str, str, object]]] = {}
+    seen_named_claims: set[str] = set()
     if looks_like_product_name(finding.get("observed_name") or "", {**finding, "brand_id": brand_id}):
-        named_products.setdefault(product.pk, []).append((post.created_at, str(anchor.pk), post.pk))
+        named_products.setdefault(product.pk, []).append((post.created_at, str(anchor.pk), post.pk, own.pk))
+        seen_named_claims.add(str(anchor.pk))
     for claim, packet in siblings:
         pid = resolved_map.get(claim.pk)
         if not pid:
@@ -1140,8 +1195,71 @@ def link_sibling_descriptions(product, anchor, finding):
         if sib_post is not None and sib_post.created_at is not None and looks_like_product_name(
             sib.get("observed_name") or "", {**sib, "brand_id": sib_brand}
         ):
-            named_products.setdefault(pid, []).append((sib_post.created_at, str(claim.pk), sib_post.pk))
+            cid_str = str(claim.pk)
+            if cid_str not in seen_named_claims:
+                seen_named_claims.add(cid_str)
+                named_products.setdefault(pid, []).append(
+                    (sib_post.created_at, cid_str, sib_post.pk, claim.event_dossier_source.event_dossier_id)
+                )
 
+    # Identify unresolved unnamed-description candidates that pass local uniqueness; if any have
+    # timestamps outside ±1s of post.created_at, verify their full ±SIBLING_WINDOW flanks in ONE
+    # batched DB lookup instead of O(U * D) identify_description calls.
+    unresolved_desc_candidates = []
+    if not siblings_truncated:
+        for claim, packet in siblings:
+            sibling = packet["finding"]
+            name = (sibling.get("observed_name") or "").strip()
+            sib_post = claim.event_dossier_source.post
+            if (
+                name
+                and resolved_map.get(claim.pk) is None
+                and sib_post is not None
+                and sib_post.created_at is not None
+                and _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=sibling)
+            ):
+                unresolved_desc_candidates.append((claim, packet, sib_post))
+
+    flank_truncated = False
+    if unresolved_desc_candidates:
+        min_ts = min(sp.created_at for _, _, sp in unresolved_desc_candidates)
+        max_ts = max(sp.created_at for _, _, sp in unresolved_desc_candidates)
+        left_start, left_end = min_ts - SIBLING_WINDOW, post.created_at - SIBLING_WINDOW
+        right_start, right_end = post.created_at + SIBLING_WINDOW, max_ts + SIBLING_WINDOW
+        flank_anchors = []
+        if left_start < left_end:
+            left_rows, left_trunc = _sibling_anchors_bounded(
+                brand_id, finding.get("category"),
+                window_start=left_start, window_end=left_end,
+            )
+            flank_anchors.extend(left_rows)
+            flank_truncated = flank_truncated or left_trunc
+        if right_start < right_end:
+            right_rows, right_trunc = _sibling_anchors_bounded(
+                brand_id, finding.get("category"),
+                window_start=right_start, window_end=right_end,
+            )
+            flank_anchors.extend(right_rows)
+            flank_truncated = flank_truncated or right_trunc
+        if flank_anchors and not flank_truncated:
+            flank_named = []
+            for fclaim, fpacket in flank_anchors:
+                fsib = fpacket["finding"]
+                fbrand = fsib.get("brand_id") or fclaim.reported_brand_id or brand_id
+                if looks_like_product_name(fsib.get("observed_name") or "", {**fsib, "brand_id": fbrand}):
+                    flank_named.append((fclaim, fpacket))
+            flank_resolved = _batch_resolved_anchor_products(flank_named)
+            for fclaim, _fpacket in flank_named:
+                pid = flank_resolved.get(fclaim.pk)
+                fpost = fclaim.event_dossier_source.post
+                cid_str = str(fclaim.pk)
+                if pid and fpost is not None and fpost.created_at is not None and cid_str not in seen_named_claims:
+                    seen_named_claims.add(cid_str)
+                    named_products.setdefault(pid, []).append(
+                        (fpost.created_at, cid_str, fpost.pk, fclaim.event_dossier_source.event_dossier_id)
+                    )
+
+    desc_candidate_pks = {claim.pk for claim, _, _ in unresolved_desc_candidates}
     linked = []
     for claim, packet in siblings:
         sibling = packet["finding"]
@@ -1156,29 +1274,27 @@ def link_sibling_descriptions(product, anchor, finding):
         sib_post = claim.event_dossier_source.post
         reason = None
         is_description_link = False
-        if _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=sibling):
-            if sib_post is not None and sib_post.created_at is not None:
-                # Check whether exactly one named product sits within ±SIBLING_WINDOW of this sibling.
-                in_window: dict[int, list[str]] = {}
-                for pid, entries in named_products.items():
-                    for ts, cid, p_id in entries:
-                        if p_id != sib_post.pk and abs(ts - sib_post.created_at) <= SIBLING_WINDOW:
-                            in_window.setdefault(pid, []).append(cid)
-                if len(in_window) == 1 and product.pk in in_window:
-                    # Verify against full window only if sibling's own ±6h window extends beyond ours;
-                    # if unambiguous here, confirm via single-pass check when timestamps differ significantly.
-                    if abs(sib_post.created_at - post.created_at) <= timedelta(seconds=1):
-                        reason = (
-                            f"observed alias of the one named {brand_id} sibling finding "
-                            f"({', '.join(in_window[product.pk])}) inside {SIBLING_WINDOW}"
-                        )
-                        is_description_link = True
-                    else:
-                        described = identify_description(dossier, claim, sibling)
-                        if described is not None and described[0].pk == product.pk:
-                            reason = described[1]
-                            is_description_link = True
-        elif (product.display_name or "").strip().casefold() == name.casefold():
+        if claim.pk in desc_candidate_pks and not siblings_truncated and not flank_truncated:
+            in_window: dict[int, list[str]] = {}
+            for pid, entries in named_products.items():
+                for ts, cid, p_id, d_id in entries:
+                    if (
+                        p_id != sib_post.pk
+                        and d_id != dossier.pk
+                        and abs(ts - sib_post.created_at) <= SIBLING_WINDOW
+                    ):
+                        in_window.setdefault(pid, []).append(cid)
+            if len(in_window) == 1 and product.pk in in_window:
+                reason = (
+                    f"observed alias of the one named {brand_id} sibling finding "
+                    f"({', '.join(in_window[product.pk])}) inside {SIBLING_WINDOW}"
+                )
+                is_description_link = True
+        elif (
+            claim.pk not in desc_candidate_pks
+            and not _is_unnamed_description_for_sibling(name, brand_id=brand_id, finding=sibling)
+            and (product.display_name or "").strip().casefold() == name.casefold()
+        ):
             reason = f"exact name match to sibling Product {product.pk} ({product.display_name}) on brand {brand_id}"
         if reason is None:
             continue
@@ -1389,12 +1505,13 @@ def schedule_recheck(dossier, anchor, finding, product, *, now=None):
     key = digest(["release-hf-name-search-v1", term])
     job_key = SEARCH_JOB_PREFIX + key
     with transaction.atomic():
+        hf_source = models.DataSource.objects.select_for_update().get(pk="hf")
         gap_reason = compatible_hf_name_search_gap_reason(
             job_key=job_key, target_key=key, term=term
         )
         job = register_job(
             job_key=job_key,
-            source=models.DataSource.objects.get(pk="hf"),
+            source=hf_source,
             purpose="content", operation="release_acquisition", mode="manual",
             definition={"version": 2, "options": {}},
             settings={

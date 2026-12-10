@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import time
+from contextlib import contextmanager
 from typing import ClassVar
 
 from django.db import OperationalError, migrations, models
@@ -11,7 +11,10 @@ from django.db.models.functions import MD5, Upper
 
 INDEX_LOCK = 8_675_311
 BUILD_TIMEOUT = "10min"
-LOCK_TIMEOUT = "5s"
+# Do not enforce a short lock_timeout across CREATE/DROP INDEX CONCURRENTLY Phases 2/3,
+# where PostgreSQL waits on VirtualXactLock for pre-existing worker transactions; BUILD_TIMEOUT
+# bounds the overall operation while ShareUpdateExclusiveLock never blocks DML reads/writes.
+LOCK_TIMEOUT = "0"
 LOCK_RETRY_ATTEMPTS = 5
 LOCK_RETRY_SLEEP_SECONDS = 2.0
 
@@ -245,24 +248,42 @@ def _index_status(cursor, *, schema: str, table: str, name: str) -> dict | None:
     return status
 
 
+def _is_index_build_active(cursor, oid: int) -> bool:
+    cursor.execute(
+        "SELECT EXISTS(SELECT 1 FROM pg_stat_progress_create_index WHERE index_relid = %s)",
+        [oid],
+    )
+    return bool(cursor.fetchone()[0])
+
+
 def _create_one_index(db, cursor, *, schema: str, table: str, name: str, clause: str) -> None:
     qualified_index = f"{db.ops.quote_name(schema)}.{db.ops.quote_name(name)}"
     qualified_table = f"{db.ops.quote_name(schema)}.{db.ops.quote_name(table)}"
-    status = _index_status(cursor, schema=schema, table=table, name=name)
-    if status is not None:
-        if status["valid"] and status["ready"] and status["live"]:
-            return
-        cursor.execute(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_progress_create_index WHERE index_relid = %s)",
-            [status["oid"]],
-        )
-        if not status["live"] or cursor.fetchone()[0]:
-            raise RuntimeError(f"Refusing to repair {name}: index build is still active or draining")
-        _execute_with_lock_retry(cursor, f"DROP INDEX CONCURRENTLY {qualified_index}")
-    _execute_with_lock_retry(
-        cursor,
-        f"CREATE INDEX CONCURRENTLY {db.ops.quote_name(name)} ON {qualified_table} {clause}",
-    )
+    for attempt in range(1, LOCK_RETRY_ATTEMPTS + 1):
+        status = _index_status(cursor, schema=schema, table=table, name=name)
+        if status is not None:
+            if status["valid"] and status["ready"] and status["live"]:
+                return
+            if _is_index_build_active(cursor, status["oid"]):
+                raise RuntimeError(f"Refusing to repair {name}: index build is still active")
+            try:
+                cursor.execute(f"DROP INDEX CONCURRENTLY {qualified_index}")
+            except OperationalError as exc:
+                if not _is_lock_not_available(exc) or attempt >= LOCK_RETRY_ATTEMPTS:
+                    raise
+                time.sleep(LOCK_RETRY_SLEEP_SECONDS)
+                continue
+        try:
+            cursor.execute(
+                f"CREATE INDEX CONCURRENTLY {db.ops.quote_name(name)} ON {qualified_table} {clause}"
+            )
+            break
+        except OperationalError as exc:
+            if not _is_lock_not_available(exc) or attempt >= LOCK_RETRY_ATTEMPTS:
+                raise
+            # Phase 1 may have already committed an INVALID index; loop re-checks _index_status
+            # and cleans up any invalid residue before retrying CREATE INDEX CONCURRENTLY.
+            time.sleep(LOCK_RETRY_SLEEP_SECONDS)
     built = _index_status(cursor, schema=schema, table=table, name=name)
     if not built or not (built["valid"] and built["ready"] and built["live"]):
         raise RuntimeError(f"{name} did not finish building cleanly ({built!r})")
@@ -282,8 +303,8 @@ def drop_indexes(apps, schema_editor) -> None:
             status = _index_status(cursor, schema=schema, table=table, name=name)
             if status is None:
                 continue
-            if not (status["valid"] and status["ready"] and status["live"]):
-                raise RuntimeError(f"Refusing to drop invalid or active index {name}")
+            if _is_index_build_active(cursor, status["oid"]):
+                raise RuntimeError(f"Refusing to drop actively building index {name}")
             qualified_index = f"{db.ops.quote_name(schema)}.{db.ops.quote_name(name)}"
             _execute_with_lock_retry(cursor, f"DROP INDEX CONCURRENTLY {qualified_index}")
 

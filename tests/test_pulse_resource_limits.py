@@ -59,7 +59,8 @@ def test_maximum_findings_shape_has_explicit_growth_and_provider_free_replay(mon
     assert len(transport.calls) == 2
     assert models.EventDossier.objects.count() == 8
     assert models.EventDossierSource.objects.count() == 8
-    assert models.EventDossierClaim.objects.count() == 80
+    # 8 findings * (4 metadata claims [anchor, category, name, novelty] + 8 assertions) = 96 claims.
+    assert models.EventDossierClaim.objects.count() == 96
     assert models.CollectionEvidenceArchive.objects.filter(capture_kind="product_release_intake").count() == 8
     assert not models.Product.objects.exists()
     settings.PULSE_CONTROL_DIRECTORY = str(tmp_path)

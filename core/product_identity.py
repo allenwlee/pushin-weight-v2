@@ -287,12 +287,22 @@ def _record_linked_weights_update(linked, claim, finding, product, post):
 
 def _publisher_native_candidates(owner, name):
     """Find exact model slugs in this brand's already attested registry namespaces."""
-    from django.db.models import Q
+    from django.db.models import BooleanField, Func, Q, TextField
     from django.db.models.functions import Collate
 
     from core.collection_identity import qualified_catalog_ownership
     from core.models import Account, BrandAccount, BrandCompany, CompanyAccount
     from core.product_identity_locks import hf_offering_name_pattern
+
+    class _RepoNotBlank(Func):
+        # Exact partial-index predicate of idx_products_norm_repo_id (0255).
+        template = r"""(btrim(%(expressions)s::text COLLATE "default", E' \t\r\n\f\v\u00a0\u3000') <> '')"""
+        output_field = BooleanField()
+
+    class _NormRepoIdC(Func):
+        # Exact key expression of idx_products_norm_repo_id (0255).
+        template = r"""(lower(btrim(%(expressions)s::text COLLATE "default", E' \t\r\n\f\v\u00a0\u3000')) COLLATE "C")"""
+        output_field = TextField()
 
     brand_account_ids = set(
         BrandAccount.objects.filter(
@@ -314,22 +324,20 @@ def _publisher_native_candidates(owner, name):
     by_namespace = {account.normalized_identifier: account for account in accounts if account.normalized_identifier}
     if not by_namespace:
         return set()
-    # Prefilter via idx_products_norm_repo_id ("C" collation supports native prefix LIKE)
-    # before taking FOR UPDATE row locks and applying the exact regex.
-    ns_predicates = []
-    ns_params = []
+    # Prefilter via idx_products_norm_repo_id using exact C-collation prefix bounds
+    # ('/' is 0x2F, '0' is 0x30) and matching partial predicate before FOR UPDATE locks.
+    ns_filter = Q()
     for ns in sorted(by_namespace):
-        escaped = ns.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        ns_predicates.append(
-            r"""(lower(btrim(products.repo_id::text COLLATE "default", E' \t\r\n\f\v\u00a0\u3000')) COLLATE "C") LIKE %s ESCAPE '\'"""
-        )
-        ns_params.append(f"{escaped}/%")
+        ns_filter |= Q(_norm_repo__gte=f"{ns}/", _norm_repo__lt=f"{ns}0")
     namespaces = "|".join(re.escape(value) for value in by_namespace)
     pattern = "^(" + namespaces + ")/" + hf_offering_name_pattern(name).removeprefix("^")
     matches = (
         _locked_catalog_products()
-        .filter(repo_id__isnull=False)
-        .extra(where=[f"({' OR '.join(ns_predicates)})"], params=ns_params)
+        .alias(
+            _repo_not_blank=_RepoNotBlank("repo_id"),
+            _norm_repo=_NormRepoIdC("repo_id"),
+        )
+        .filter(ns_filter, repo_id__isnull=False, _repo_not_blank=True)
         .annotate(native=Collate("repo_id", "C"))
         .filter(native__iregex=pattern)
     )
@@ -1526,9 +1534,10 @@ def _materialize_reported_relationships(claim, product, finding):
         from django.db.models import Value
         from django.db.models.functions import MD5, Upper
 
+        deduped_names = list({label.casefold(): label for label in reverse_names if label}.values())
         name_filter = Q()
         hash_values = []
-        for label in reverse_names:
+        for label in deduped_names:
             name_filter |= Q(related_offering_name__iexact=label)
             hash_values.append(MD5(Upper(Value(label))))
         incoming = list(
@@ -2171,7 +2180,17 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
                 return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
             ids[replace] = required
     dossiers = list(EventDossier.objects.select_for_update(of=("self",)).filter(pk__in=ids).select_related("current_review").order_by("pk"))
-    counts = {pk: (by_pk[pk][0], by_pk[pk][1]) for pk in ids}
+    # Re-verify eligibility and live counts AFTER acquiring row locks so concurrent
+    # complete_review / attach_source / record_intake_decision writes under READ COMMITTED
+    # cannot slip an incompatible reviewed or rejected dossier into the merge set.
+    locked_candidates = candidates.filter(
+        Q(source_count__gt=1) | binding_review_q() | Q(claim_count__lte=claim_limit),
+        pk__in=ids,
+    )
+    counts = {
+        pk: (post_count, claim_count)
+        for pk, post_count, claim_count in locked_candidates.values_list("pk", "source_count", "claim_count")
+    }
     eligible = []
     for dossier in dossiers:
         remaining = deadline - monotonic()

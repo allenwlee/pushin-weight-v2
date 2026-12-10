@@ -289,6 +289,20 @@ def _verify_release_claim_alias(
 
     if owner is not None and (not product_brand_id or product_brand_id.casefold() != owner.casefold()):
         return None
+    if is_bare_brand_or_company_label(alias_raw):
+        return None
+    product_display_name = (
+        Product.objects.filter(pk=product_id).values_list("display_name", flat=True).first()
+    )
+    if product_display_name:
+        if is_bare_brand_or_company_label(product_display_name):
+            return None
+        if has_version_or_code_mismatch(
+            alias_raw, product_display_name, allow_unversioned_codename=True
+        ):
+            return None
+        if _release_claim_variant_tokens(alias_raw) != _release_claim_variant_tokens(product_display_name):
+            return None
     target_norm = normalize_name_alias(alias_raw)
     witnesses = (
         ProductAliasEvidence.objects.filter(
@@ -650,10 +664,42 @@ def product_aliases_for_product(
 # --- Admission gate & writeback helpers --------------------------------------------------
 
 
-def _variant_quant_tokens(value: str | None) -> set[str]:
+_RELEASE_CLAIM_VARIANT_RE = re.compile(
+    r"\b(?:base|preview|lite|pro|mini|max|nano|turbo|instruct|thinking|code|coder)\b",
+    re.IGNORECASE,
+)
+
+
+def _release_claim_variant_tokens(value: str | None) -> set[str]:
     if not value:
         return set()
-    return {match.group(0).casefold() for match in _VARIANT_QUANT_RE.finditer(value)}
+    return {match.group(0).casefold() for match in _RELEASE_CLAIM_VARIANT_RE.finditer(value)}
+
+
+def strip_leading_brand_prefix(value: str | None, brand_id: str | None) -> str:
+    """Remove a leading exact brand label prefix so brand names like 'Alpha' do not look like tier tokens."""
+    if not value:
+        return ""
+    trimmed = _clean_alias_text(value)
+    if not brand_id or not trimmed:
+        return trimmed
+    from core.smart_matcher import brand_label
+
+    prefixes = [tok for tok in (brand_id, brand_label(brand_id)) if tok]
+    # Try longest prefix first so multi-word brand labels strip cleanly.
+    for prefix in sorted(set(prefixes), key=len, reverse=True):
+        pattern = re.compile(rf"^{re.escape(prefix)}[\s._-]+(.+)$", re.IGNORECASE)
+        match = pattern.match(trimmed)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    return trimmed
+
+
+def _variant_quant_tokens(value: str | None, *, brand_id: str | None = None) -> set[str]:
+    if not value:
+        return set()
+    cleaned = strip_leading_brand_prefix(value, brand_id) if brand_id else value
+    return {match.group(0).casefold() for match in _VARIANT_QUANT_RE.finditer(cleaned)}
 
 
 def _version_number_tokens(value: str | None) -> set[str]:
@@ -819,7 +865,9 @@ def _admit_runtime_alias(
     if not looks_like_product_name(trimmed, finding_ctx):
         return False, "does not look like product name", None, None, None
 
-    if product.display_name and _variant_quant_tokens(trimmed) != _variant_quant_tokens(product.display_name):
+    if product.display_name and _variant_quant_tokens(
+        trimmed, brand_id=product.brand_id
+    ) != _variant_quant_tokens(product.display_name, brand_id=product.brand_id):
         return False, "altered variant or quantization token", None, None, None
     if product.display_name and has_version_or_code_mismatch(trimmed, product.display_name):
         return False, "altered version or model code token", None, None, None
@@ -988,10 +1036,16 @@ def record_release_claim_alias(
         return None
     if product.display_name and normalize_name_alias(product.display_name) == normalized:
         return None
+    if is_bare_brand_or_company_label(raw_alias):
+        return None
     if product.display_name and is_bare_brand_or_company_label(product.display_name):
         return None
     if product.display_name and has_version_or_code_mismatch(
         raw_alias, product.display_name, allow_unversioned_codename=True
+    ):
+        return None
+    if product.display_name and _release_claim_variant_tokens(raw_alias) != _release_claim_variant_tokens(
+        product.display_name
     ):
         return None
 

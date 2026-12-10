@@ -475,8 +475,6 @@ def same_release_names(left, right, excerpt):
 
     if has_version_or_code_mismatch(left, right, allow_unversioned_codename=True):
         return False
-    if is_bare_brand_or_company_label(left) or is_bare_brand_or_company_label(right):
-        return False
     for first, second in ((left, right), (right, left)):
         first, second = re.escape(first), re.escape(second)
         predicate = (
@@ -485,6 +483,8 @@ def same_release_names(left, right, excerpt):
             r"\s+an?\s+[^!?\n]{0,90}?\bmodel\b"
         )
         if re.search(predicate, excerpt, re.IGNORECASE):
+            if is_bare_brand_or_company_label(left) or is_bare_brand_or_company_label(right):
+                return False
             return True
     return False
 
