@@ -156,6 +156,35 @@
 .id-sep { color: #b5c0d4; user-select: none; }
 .id-pending { color: var(--muted); font-style: italic; }
 
+.access-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+}
+.detail-access-badges { margin-top: 10px; }
+.access-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+}
+.access-pill.is-open {
+  color: #115e59;
+  background: #e6f7f5;
+  border: 1px solid #99d8d1;
+}
+.access-pill.is-hosted {
+  color: #7c4a03;
+  background: #fff7e6;
+  border: 1px solid #f0d08a;
+}
+
 .card-dates {
   display: flex;
   flex-wrap: wrap;

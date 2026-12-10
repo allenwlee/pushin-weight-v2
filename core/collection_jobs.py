@@ -21,7 +21,7 @@ OPERATIONS = {
     "match_crosswalk": ("catalog", {"github", "openrouter", "arena", "opencode", "gdpx"}),
     "github_catalog": ("catalog", {"github"}),
     "hf_catalog": ("catalog", {"hf"}),
-    "model_inventory": ("catalog", {"github", "hf", "openrouter", "arena"}),
+    "model_inventory": ("catalog", {"github", "hf", "openrouter", "arena", "artificial_analysis"}),
     "model_history": ("catalog", {"github", "hf", "openrouter", "arena"}),
     "collect_metrics": ("metric", None),
     "x_cycle": ("content", {"x"}),

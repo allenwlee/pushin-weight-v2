@@ -12,7 +12,7 @@ def single_brand_line(source, metric, values, evidence, anchor, start, end):
     observed = sorted(day for day in values if day >= 0)
     first = None
     basis = "complete_week"
-    if source == "arena":
+    if source in {"arena", "artificial_analysis"}:
         basis = "first_observation"
         first = next((day for day in observed if values[day] > 0), None)
         baseline = values[first] if first is not None else None
@@ -60,7 +60,7 @@ def single_brand_line(source, metric, values, evidence, anchor, start, end):
         smooth = (
             (average / baseline - 1) * 100 if average is not None and baseline else None
         )
-        if source == "arena":
+        if source in {"arena", "artificial_analysis"}:
             smooth = percent
         points.append(
             {

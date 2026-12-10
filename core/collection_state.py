@@ -1505,7 +1505,7 @@ def finish_run(
             require(
                 (job.purpose == "catalog" and (
                     job.source_id == "hf" and job.operation in {"model_inventory", "hf_catalog"}
-                    or job.source_id == "openrouter" and job.operation == "model_inventory"
+                    or job.source_id in {"openrouter", "artificial_analysis"} and job.operation == "model_inventory"
                 ))
                 or metric_collection or model_history or github_catalog or x_backfill
                 or x_cycle or chatter

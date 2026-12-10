@@ -126,12 +126,31 @@ def _card(row, *, logo_urls=None):
         pending_release_note = _(
             "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
         )
+    channel_labels = {
+        "weights": _("Open weights"),
+        "source_code": _("Source code"),
+        "api": _("API"),
+        "hosted_app": _("Hosted app"),
+        "software_download": _("Software"),
+        "data_download": _("Dataset"),
+        "physical_product": _("Hardware"),
+    }
+    access_channel_badges = [
+        {
+            "code": code,
+            "label": channel_labels[code],
+            "is_open": code in {"weights", "source_code"},
+        }
+        for code in (row.get("access_channels") or ())
+        if code in channel_labels
+    ]
     brand_info = row.get("brand")
     brand_logo_url = None
     if isinstance(brand_info, dict) and brand_info.get("id"):
         urls = logo_urls if logo_urls is not None else brand_logo_urls()
         brand_logo_url = urls.get(str(brand_info["id"]).lower())
     return {**row, "brand_logo_url": brand_logo_url,
+            "access_channel_badges": access_channel_badges,
             "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
             "pending_release_note": pending_release_note,
             "timeline_kind_label": kinds.get(row.get("timeline_date_kind")),

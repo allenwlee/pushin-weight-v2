@@ -31,6 +31,11 @@
         <span class="date-chip"><span class="date-k">{% trans 'Discovered' %}</span><span class="date-v">{{ entry.discovered_label }}</span></span>
         {% if entry.timeline_date %}<span class="date-chip"><span class="date-k">{% trans 'Supported date' %}</span><span class="date-v">{{ entry.timeline_date|date:'Y-m-d' }}{% if entry.timeline_kind_label %} · {{ entry.timeline_kind_label }}{% endif %}</span></span>{% elif entry.release_dates %}<span class="date-chip"><span class="date-k">{{ entry.release_dates.0.kind_label }}</span><span class="date-v">{{ entry.release_dates.0.display_value }}</span></span>{% else %}<span class="date-chip"><span class="date-k">{% trans 'Release date' %}</span><span class="date-v is-pending">{% trans 'Date pending' %}</span></span>{% endif %}
       </div>
+      {% if entry.access_channel_badges %}
+      <div class="access-badges detail-access-badges" data-access-channels>
+        {% for ch in entry.access_channel_badges %}<span class="access-pill {% if ch.is_open %}is-open{% else %}is-hosted{% endif %}" data-channel="{{ ch.code }}">{{ ch.label }}</span>{% endfor %}
+      </div>
+      {% endif %}
       {% if confirmed_aliases %}
       <div class="alias-pills" data-pulse-aliases>
         <span class="alias-pills-label">{% trans 'Known aliases' %}:</span>

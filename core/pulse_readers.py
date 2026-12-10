@@ -1044,6 +1044,46 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
         return cursor.fetchall()
 
 
+def _access_channels(event_ids, ceiling):
+    """Return sorted distinct ReleaseAccessChannel codes recorded for each dossier."""
+    from collections import defaultdict
+
+    by_event = defaultdict(list)
+    if not event_ids:
+        return by_event
+    order = (
+        "weights",
+        "source_code",
+        "api",
+        "hosted_app",
+        "software_download",
+        "data_download",
+        "physical_product",
+    )
+    rank = {code: idx for idx, code in enumerate(order)}
+    seen = defaultdict(set)
+    rows = (
+        EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier_id__in=event_ids,
+            release_access_channel_reference_id__isnull=False,
+            recorded_at__lte=ceiling,
+            event_dossier_source__linked_at__lte=ceiling,
+        )
+        .values_list(
+            "event_dossier_source__event_dossier_id",
+            "release_access_channel_reference__code",
+        )
+        .distinct()
+    )
+    for eid, code in rows:
+        if code and code not in seen[eid]:
+            seen[eid].add(code)
+            by_event[eid].append(code)
+    for eid, codes in by_event.items():
+        codes.sort(key=lambda c: (rank.get(c, 99), c))
+    return by_event
+
+
 def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=False, include_anchor=False):
     """One bounded canonical-discovery page; absent identity never drops a row."""
     limit = _limit(limit)
@@ -1082,6 +1122,7 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
     event_ids = [row["id"] for row in rows]
     novelties = _finding_novelties(event_ids, cutoff=ceiling)
     sources, dates = _source_previews(event_ids, ceiling), _dates(event_ids, ceiling)
+    access_channels = _access_channels(event_ids, ceiling)
     products, brands, owners, companies = _identities(rows, cutoff=ceiling)
     saved_categories = _saved_categories(
         [
@@ -1176,6 +1217,7 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
                 "dates_more": len(dates[row["id"]]) > DATE_PREVIEW_SIZE,
                 "sources_count": row["source_count"],
                 "sources": sources[row["id"]],
+                "access_channels": access_channels[row["id"]],
                 "identity_conflict": row["qualified_product_id"] is None and (
                     row["claimed_products"] > 1 or row["report_names"] > 1 or row["claimed_brands"] > 1
                 ),
@@ -1267,6 +1309,7 @@ def restore_prepared_pulse_releases(record):
                 for src in entry["sources"]:
                     if isinstance(src, dict) and isinstance(src.get("linked_at"), str):
                         src["linked_at"] = datetime.fromisoformat(src["linked_at"])
+            entry.setdefault("access_channels", [])
             entries.append(entry)
         next_cursor = None
         anchor = record.data.get("next_anchor")
@@ -1348,6 +1391,7 @@ def release_detail(dossier_id):
     novelties = _finding_novelties(event_ids, cutoff=ceiling)
     sources = _source_previews(event_ids, ceiling)
     dates = _dates(event_ids, ceiling)
+    access_channels = _access_channels(event_ids, ceiling)
     products, brands, owners, companies = _identities(rows, cutoff=ceiling)
     saved_categories = _saved_categories(
         [
@@ -1460,6 +1504,7 @@ def release_detail(dossier_id):
         "dates_more": len(date_claims) > DATE_PREVIEW_SIZE,
         "sources_count": row["source_count"],
         "sources": sources[row["id"]],
+        "access_channels": access_channels[row["id"]],
         "identity_conflict": row["qualified_product_id"] is None and (
             row["claimed_products"] > 1 or row["report_names"] > 1 or row["claimed_brands"] > 1
         ),

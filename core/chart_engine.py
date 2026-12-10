@@ -1851,6 +1851,82 @@ def _latest_capture(partitions, same_hf, anchor):
     return {"value": values[day], "source_date": (anchor + timedelta(days=day)).isoformat(), **proof}
 
 
+def _artificial_analysis_lines(
+    *,
+    product,
+    start,
+    end,
+    anchor,
+    line_fn,
+):
+    """Build observed Artificial Analysis v2 series directly from product-linked MetricValues."""
+    from collections import defaultdict
+
+    from core.models import MetricValue
+
+    if product is None or end <= start:
+        return []
+    rows = (
+        MetricValue.objects.filter(
+            observation__run__job__source_id="artificial_analysis",
+            observation__product_id=product.pk,
+            observation__status="ok",
+            observation__observed_at__lte=end,
+            source_metric__metric_key__in=("intelligence_index", "media_elo"),
+            as_of_date__gte=start.date(),
+            as_of_date__lte=end.date(),
+        )
+        .values_list(
+            "source_metric__metric_key",
+            "as_of_date",
+            "float_value",
+            "integer_value",
+            "observation__source_identifier",
+            "observation__category_key",
+        )
+        .order_by("as_of_date", "observation__observed_at", "pk")
+    )
+    by_metric = defaultdict(dict)
+    identifier_by_metric = {}
+    for key, as_of_date, fval, ival, source_identifier, category_key in rows:
+        val = fval if fval is not None else (float(ival) if ival is not None else None)
+        if val is None or as_of_date is None:
+            continue
+        offset = (as_of_date - anchor).days
+        # Deterministic aggregation when multiple AA variants/boards map to one product on the same day.
+        prev = by_metric[key].get(offset)
+        if prev is None or val > prev:
+            by_metric[key][offset] = val
+            identifier_by_metric[key] = (
+                f"{source_identifier} ({category_key})"
+                if key == "media_elo" and category_key
+                else source_identifier
+            )
+
+    specs = (
+        ("intelligence_index", "Artificial Analysis Intelligence Index", "index"),
+        ("media_elo", "Artificial Analysis Arena ELO", "elo"),
+    )
+    output = []
+    for key, label, unit in specs:
+        values = by_metric.get(key)
+        if not values:
+            continue
+        output.append(
+            line_fn(
+                "artificial_analysis",
+                key,
+                label,
+                unit,
+                values,
+                {},
+                status="available",
+                identifier=identifier_by_metric.get(key),
+            )
+        )
+    return output
+
+
 def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29, cache_catalog_states=False):
     """Build the public, read-only single-brand-comp result from stored evidence.
 
@@ -2218,6 +2294,21 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                 if reading is not None:
                     latest_observations.append({"key": output["key"], **reading})
             lines.append(output)
+    aa_lines = _artificial_analysis_lines(
+        product=resolved.target.product,
+        start=request.start,
+        end=min(request.end, request.cutoff),
+        anchor=anchor,
+        line_fn=line,
+    )
+    lines.extend(aa_lines)
+    notes = [
+        "Brand posts represent broader brand discussion; historical collection may be incomplete.",
+        "Arena rank carries the last published rank only between recorded snapshots.",
+        "Hugging Face downloads represent the source's rolling 30-day count.",
+    ]
+    if aa_lines:
+        notes.append("Data: Artificial Analysis (artificialanalysis.ai), collected daily.")
     return {
         **({"latest_observations": latest_observations} if is_pulse else {}),
         **(
@@ -2259,11 +2350,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
         "start_date": (anchor + timedelta(days=start_day)).isoformat(),
         "end_date": (anchor + timedelta(days=end_day - 1)).isoformat(),
         "lines": lines,
-        "notes": [
-            "Brand posts represent broader brand discussion; historical collection may be incomplete.",
-            "Arena rank carries the last published rank only between recorded snapshots.",
-            "Hugging Face downloads represent the source's rolling 30-day count.",
-        ],
+        "notes": notes,
     }
 
 

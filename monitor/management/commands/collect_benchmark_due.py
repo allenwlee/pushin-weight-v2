@@ -59,6 +59,21 @@ class Command(BaseCommand):
                 )
                 self.stderr.write(f"Collection contract {identifier} failed: {detail}")
         output.extend(dispatch_collection_roles(execute=options["apply"], now=now))
+        if options["apply"]:
+            from core.artificial_analysis import (
+                artificial_analysis_due_today,
+                collect_artificial_analysis_snapshot,
+            )
+
+            try:
+                if artificial_analysis_due_today(now=now):
+                    aa_result = collect_artificial_analysis_snapshot(now=now)
+                    output.append({"source": "artificial_analysis", **aa_result})
+            except Exception as exc:
+                self.stderr.write(
+                    "Artificial Analysis collection failed: "
+                    + "".join(traceback.format_exception(exc)).rstrip()
+                )
         self.stdout.write(json.dumps(output))
         if failed:
             raise CommandError(

@@ -59,7 +59,7 @@ SOURCES = {
         "Artificial Analysis",
         "benchmark",
         "https://artificialanalysis.ai",
-        None,
+        "artificial-analysis-v2",
         "exact-v1",
     ),
     "vercel_ai_gateway": (
@@ -160,6 +160,11 @@ def definition_rows():
         ("arena", "vote_count", "state", "count", "battles", "integer"),
         ("arena", "rank", "state", "rank", "position", "integer"),
         ("arena", "variance", "state", "variance", "arena_points_squared", "float"),
+        ("artificial_analysis", "intelligence_index", "state", "score", "aa_index_points", "float"),
+        ("artificial_analysis", "media_elo", "state", "score", "aa_elo_points", "float"),
+        ("artificial_analysis", "media_ci_95", "state", "variance", "aa_elo_points", "float"),
+        ("artificial_analysis", "output_tokens_per_sec", "state", "ratio", "tokens_per_second", "float"),
+        ("artificial_analysis", "price_1m_output_tokens", "state", "monetary", "usd_per_1m_tokens", "float"),
     ]:
         metric_type = {
             "repository_size_kb": "storage_size",
@@ -218,6 +223,11 @@ def definition_rows():
                 "models_count",
                 "datasets_count",
                 "spaces_count",
+                "intelligence_index",
+                "media_elo",
+                "media_ci_95",
+                "output_tokens_per_sec",
+                "price_1m_output_tokens",
             },
             "definition_metadata": {
                 "wire_field": "downloadsAllTime"
