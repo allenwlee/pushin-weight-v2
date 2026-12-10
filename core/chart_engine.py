@@ -538,6 +538,249 @@ def brand_discussion(resolved: ResolvedRequest, *, comparison: bool = False) -> 
     }
 
 
+_SEMANTIC_DEFINITION_EXCLUDED_FIELDS = frozenset({"id", "version", "required"})
+
+_FALLBACK_CATALOG_SCOPES = {
+    "hf": ("model", "repo_id"),
+    "github": ("repository_id",),
+    "openrouter": ("rankings_permaslug", "catalog_id"),
+    "arena": ("arena_model_name",),
+    "opencode": ("model_id",),
+}
+
+
+@dataclass(frozen=True)
+class _FallbackIdentity:
+    """Read-only hindsight identity descriptor backed by a reviewed catalog row or unique HF repo_id."""
+
+    source_id: str
+    product: Product
+    external_identifier: str
+    normalized_identifier: str
+    observation_subject_kind: str
+    exact_identifiers: tuple[str, ...]
+    state_token: tuple[str, str]
+    mapping: SourceSubjectMapping | None = None
+    arena_board: str | None = None
+    arena_category: str | None = None
+    arena_reasoning: str = ""
+    arena_board_label: str = ""
+
+
+def _semantic_definition_signature(snapshot_or_metric):
+    """Semantic measurement contract ignoring id, version, and required flags."""
+    from core.benchmark_metric_identity import definition_snapshot
+
+    snap = (
+        snapshot_or_metric
+        if isinstance(snapshot_or_metric, dict)
+        else definition_snapshot(snapshot_or_metric)
+    )
+    return {
+        k: v for k, v in snap.items() if k not in _SEMANTIC_DEFINITION_EXCLUDED_FIELDS
+    }
+
+
+def _fallback_chart_definition(source, key):
+    """Resolve the canonical semantic SourceMetric definition for a hindsight fallback read."""
+    from decimal import Decimal, InvalidOperation
+
+    from core.benchmark_metric_identity import definition_snapshot
+    from core.models import SourceMetric
+
+    objs = list(SourceMetric.objects.filter(source_id=source, metric_key=key).order_by("version", "pk"))
+    if not objs:
+        return None
+    snapshots = [definition_snapshot(obj) for obj in objs]
+    signatures = [_semantic_definition_signature(snap) for snap in snapshots]
+    if any(sig != signatures[0] for sig in signatures[1:]):
+        return None
+    frozen = snapshots[0]
+    try:
+        rolling_days = Decimal(str(frozen.get("window_amount")))
+    except (InvalidOperation, TypeError, ValueError):
+        rolling_days = None
+    if (
+        source == "hf"
+        and key == "downloads"
+        and not (
+            frozen.get("unit") == "downloads"
+            and frozen.get("window_mode") == "rolling"
+            and rolling_days == Decimal(30)
+            and frozen.get("window_unit") == "day"
+        )
+    ):
+        return None
+    return frozen
+
+
+def _discover_hindsight_fallbacks(product, sources):
+    """Find guarded read-only catalog or unique HF repo_id identities for unmapped sources."""
+    from collections import defaultdict
+
+    from core.collection_identity import catalog_fallback_state
+    from core.models import DataSource
+
+    if not sources or not isinstance(product, Product):
+        return {}, {}, ()
+    enabled_sources = {
+        ds.pk: ds
+        for ds in DataSource.objects.filter(pk__in=sources, enabled=True)
+    }
+    fallbacks = defaultdict(list)
+    diagnostics = {}
+    state_tokens = []
+    for source in sources:
+        if source not in enabled_sources:
+            diagnostics[source] = "source_use_not_permitted"
+    active_sources = [s for s in sources if s in enabled_sources]
+    if not active_sources:
+        return fallbacks, diagnostics, tuple(state_tokens)
+
+    allowed_scopes = {
+        scope for s in active_sources for scope in _FALLBACK_CATALOG_SCOPES.get(s, ())
+    }
+    raw_catalog = list(
+        SourceSubjectMapping.objects.filter(
+            purpose="catalog",
+            source_id__in=active_sources,
+            subject__subject_kind="product",
+            subject__product_id=product.product_key,
+            identifier_scope__code__in=allowed_scopes,
+        )
+        .select_related("subject__product", "publisher_account", "identifier_scope")
+        .order_by("source_id", "pk")[:501]
+    )
+    by_source = defaultdict(list)
+    for row in raw_catalog:
+        if row.identifier_scope_code in _FALLBACK_CATALOG_SCOPES.get(row.source_id, ()):
+            by_source[row.source_id].append(row)
+
+    for source in active_sources:
+        rows = by_source.get(source, [])
+        if len(rows) > 100:
+            diagnostics[source] = "source_mapping_limit_exceeded"
+            continue
+        valid = []
+        saw_non_dedicated = False
+        saw_unqualified = False
+        for row in rows:
+            if not dedicated_product_mapping(row):
+                saw_non_dedicated = True
+                continue
+            state = catalog_fallback_state(row)
+            if not state:
+                saw_unqualified = True
+                continue
+            valid.append((row, state))
+        if valid:
+            obs_kind = "repository" if source in {"hf", "github"} else "model"
+            if source != "arena":
+                distinct_norms = {row.normalized_identifier for row, _ in valid}
+                if len(distinct_norms) != 1:
+                    diagnostics[source] = "mapping_ambiguous"
+                    continue
+                row, state = valid[0]
+                exact_ids = [row.external_identifier]
+                if (
+                    source == "hf"
+                    and product.repo_id
+                    and product.repo_id.casefold() == row.normalized_identifier
+                    and product.repo_id not in exact_ids
+                ):
+                    exact_ids.append(product.repo_id)
+                token = (f"catalog:{row.pk}", state)
+                state_tokens.append(token)
+                fallbacks[source].append(
+                    _FallbackIdentity(
+                        source_id=source,
+                        product=product,
+                        external_identifier=row.external_identifier,
+                        normalized_identifier=row.normalized_identifier,
+                        observation_subject_kind=obs_kind,
+                        exact_identifiers=tuple(exact_ids),
+                        state_token=token,
+                        mapping=row,
+                    )
+                )
+            else:
+                for row, state in valid:
+                    board, category, reasoning = _arena_mapping_dimensions(row)
+                    token = (f"catalog:{row.pk}", state)
+                    state_tokens.append(token)
+                    fallbacks[source].append(
+                        _FallbackIdentity(
+                            source_id="arena",
+                            product=product,
+                            external_identifier=row.external_identifier,
+                            normalized_identifier=row.normalized_identifier,
+                            observation_subject_kind="model",
+                            exact_identifiers=(row.external_identifier,),
+                            state_token=token,
+                            mapping=row,
+                            arena_board=board,
+                            arena_category=category,
+                            arena_reasoning=reasoning,
+                            arena_board_label=_arena_source_fields(row).get("board") or "",
+                        )
+                    )
+            continue
+
+        # Tier 2 fallback: attested unique products.repo_id (HF models only).
+        if (
+            source == "hf"
+            and not rows
+            and product.repo_id
+            and "/" in product.repo_id
+            and product.hf_type == "model"
+            and product.private is not True
+            and product.disabled is not True
+        ):
+            repo_norm = product.repo_id.casefold()
+            duplicate_product = (
+                Product.objects.filter(repo_id=product.repo_id)
+                .exclude(pk=product.pk)
+                .exists()
+            )
+            conflicting_mapping = (
+                SourceSubjectMapping.objects.filter(
+                    source_id="hf",
+                    normalized_identifier=repo_norm,
+                )
+                .exclude(
+                    subject__subject_kind="product",
+                    subject__product_id=product.product_key,
+                )
+                .exists()
+            )
+            if duplicate_product or conflicting_mapping:
+                diagnostics["hf"] = "mapping_ambiguous"
+            else:
+                token = (f"repo:{product.product_key}", f"hf:{product.repo_id}")
+                state_tokens.append(token)
+                fallbacks["hf"].append(
+                    _FallbackIdentity(
+                        source_id="hf",
+                        product=product,
+                        external_identifier=product.repo_id,
+                        normalized_identifier=repo_norm,
+                        observation_subject_kind="repository",
+                        exact_identifiers=(product.repo_id,),
+                        state_token=token,
+                        mapping=None,
+                    )
+                )
+            continue
+
+        if saw_non_dedicated:
+            diagnostics[source] = "non_dedicated_mapping"
+        elif saw_unqualified:
+            diagnostics[source] = "mapping_unreviewed"
+        else:
+            diagnostics[source] = "no_catalog_mapping"
+    return fallbacks, diagnostics, tuple(state_tokens)
+
+
 def _single_chart_definition(mapping, key):
     """Resolve the reviewed frozen definition, rejecting drift and wrong windows."""
     from decimal import Decimal, InvalidOperation
@@ -1048,46 +1291,78 @@ def _arena_mapping_dimensions(mapping):
 
 
 def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
-    """Read pre-crosswalk evidence only through a reviewed, exact product mapping."""
+    """Read pre-crosswalk evidence through a reviewed mapping or guarded hindsight fallback."""
     from collections import defaultdict
 
     from django.db.models import Q
 
-    from core.benchmark_metric_identity import definition_snapshot
     from core.models import MetricValue, SourceSubjectMapping
 
+    is_fallback = isinstance(mapping, _FallbackIdentity)
     source = mapping.source_id
-    if source not in {"hf", "openrouter", "opencode", "arena"}:
+    if source not in {"hf", "github", "openrouter", "opencode", "arena"}:
         return {}
-    frozen = _single_chart_definition(mapping, key)
+    if is_fallback:
+        if source == "github" and (
+            mapping.mapping is None or not dedicated_product_mapping(mapping.mapping)
+        ):
+            return {}
+        frozen = _fallback_chart_definition(source, key)
+        product_key = mapping.product.product_key
+        subject_id = mapping.mapping.subject_id if mapping.mapping is not None else None
+        obs_subject_kind = mapping.observation_subject_kind
+        exact_identifiers = list(mapping.exact_identifiers)
+        normalized_identifier = mapping.normalized_identifier
+        source_mapping = mapping.mapping
+    else:
+        if source == "github" and not dedicated_product_mapping(mapping):
+            return {}
+        frozen = _single_chart_definition(mapping, key)
+        product_key = mapping.subject.product_id
+        subject_id = mapping.subject_id
+        obs_subject_kind = "repository" if source in {"hf", "github"} else "model"
+        exact_identifiers = [mapping.external_identifier]
+        if (
+            source == "hf"
+            and getattr(mapping.subject, "product", None) is not None
+            and mapping.subject.product.repo_id
+            and mapping.subject.product.repo_id.casefold() == mapping.normalized_identifier
+            and mapping.subject.product.repo_id not in exact_identifiers
+        ):
+            exact_identifiers.append(mapping.subject.product.repo_id)
+        normalized_identifier = mapping.normalized_identifier
+        source_mapping = mapping
     if frozen is None:
         return {}
-    identity_ambiguous = (
-        SourceSubjectMapping.objects.filter(
-            source_id=source,
-            source_subject_kind=mapping.source_subject_kind,
-            normalized_identifier=mapping.normalized_identifier,
-        )
-        .exclude(subject_id=mapping.subject_id)
-        .exists()
+    expected_signature = _semantic_definition_signature(frozen)
+    ambiguous_qs = SourceSubjectMapping.objects.filter(
+        source_id=source,
+        normalized_identifier=normalized_identifier,
     )
+    if subject_id is not None:
+        ambiguous_qs = ambiguous_qs.exclude(subject_id=subject_id)
+    else:
+        ambiguous_qs = ambiguous_qs.exclude(
+            subject__subject_kind="product", subject__product_id=product_key
+        )
+    identity_ambiguous = ambiguous_qs.exists()
     rows = MetricValue.objects.filter(
         source_metric__source_id=source,
         source_metric__metric_key=key,
-        observation__source_identifier=mapping.external_identifier,
-        observation__source_subject_kind=mapping.source_subject_kind,
+        observation__source_identifier__in=exact_identifiers,
+        observation__source_subject_kind=obs_subject_kind,
         observation__run__job__source_id=source,
         observation__mapping__isnull=True,
         observation__status="ok",
         observation__run__status__in=["success", "partial"],
     ).filter(
         Q(observation__product__isnull=True)
-        | Q(observation__product__product_key=mapping.subject.product_id)
+        | Q(observation__product__product_key=product_key)
     )
     if identity_ambiguous:
         # An unscoped observation may still be attributed when the existing
         # product relation independently identifies this exact product.
-        rows = rows.filter(observation__product__product_key=mapping.subject.product_id)
+        rows = rows.filter(observation__product__product_key=product_key)
     rows = rows.filter(
         Q(period_label_date__gte=start.date(), period_label_date__lt=end.date())
         | Q(as_of_date__gte=start.date(), as_of_date__lt=end.date())
@@ -1112,7 +1387,16 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
         )
     )
     if split_arena:
-        native_board, native_category, reasoning = _arena_mapping_dimensions(mapping)
+        if is_fallback:
+            native_board = mapping.arena_board
+            native_category = mapping.arena_category
+            reasoning = mapping.arena_reasoning
+            board_label = mapping.arena_board_label
+            configured_board = native_board
+        else:
+            native_board, native_category, reasoning = _arena_mapping_dimensions(mapping)
+            board_label = _arena_source_fields(mapping).get("board")
+            configured_board = mapping.contract.source_configuration[source].get("config")
         if native_board:
             rows = rows.filter(observation__config_key=native_board)
         if native_category:
@@ -1120,8 +1404,7 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
         # A legacy row stores its model ID, board and category. There is no
         # reasoning column. It cannot establish which same-ID setting applied.
         other_variant_scopes = []
-        if not reasoning:
-            board_label = _arena_source_fields(mapping).get("board")
+        if not reasoning and source_mapping is not None:
             siblings = list(
                 SourceSubjectMapping.objects.filter(
                     Q(
@@ -1130,12 +1413,12 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
                     | Q(
                         identifier_metadata__release_endpoint__source_fields__has_key="board"
                     ),
-                    purpose="metric",
+                    purpose=source_mapping.purpose,
                     source_id=source,
-                    subject_id=mapping.subject_id,
-                    normalized_identifier=mapping.normalized_identifier,
+                    subject_id=source_mapping.subject_id,
+                    normalized_identifier=source_mapping.normalized_identifier,
                 )
-                .exclude(pk=mapping.pk)
+                .exclude(pk=source_mapping.pk)
                 .select_related("contract")[:101]
             )
             if len(siblings) > 100:
@@ -1146,21 +1429,22 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
                 )
                 other_board = _arena_source_fields(sibling).get("board")
                 if other_reasoning or (other_board and other_board != board_label):
+                    sibling_cfg = (
+                        sibling.contract.source_configuration[source].get("config")
+                        if sibling.contract_id
+                        else None
+                    )
                     other_variant_scopes.append(
                         (
-                            other_config
-                            or sibling.contract.source_configuration[source].get(
-                                "config"
-                            ),
+                            other_config or sibling_cfg,
                             other_category,
                         )
                     )
-        configured_board = mapping.contract.source_configuration[source].get("config")
         if configured_board:
             # A historical row on another board needs its own Product attribution.
             rows = rows.filter(
                 Q(observation__config_key=configured_board)
-                | Q(observation__product__product_key=mapping.subject.product_id)
+                | Q(observation__product__product_key=product_key)
             )
     if source == "arena" and not split_arena:
         rows = rows.filter(
@@ -1222,7 +1506,7 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
         ):
             continue
         definition = row.source_metric
-        if definition_snapshot(definition) != frozen:
+        if _semantic_definition_signature(definition) != expected_signature:
             if source == "arena":
                 conflicts[scope].add(day)
             continue
@@ -1245,6 +1529,8 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
 def _legacy_daily_values(source, grouped, invalid_days, mapping):
     from decimal import Decimal
 
+    is_fallback = isinstance(mapping, _FallbackIdentity)
+    identity_mapping = mapping.mapping if is_fallback else mapping
     result = {}
     epoch = datetime.min.replace(tzinfo=UTC)
     for day, candidates in grouped.items():
@@ -1273,14 +1559,19 @@ def _legacy_daily_values(source, grouped, invalid_days, mapping):
             invalid_days.add(day)
             continue
         row = max(latest, key=lambda value: value.pk)
+        evidence_payload = {
+            "value_id": row.pk,
+            "observation_id": row.observation_id,
+            "mapping_id": None,
+        }
+        if identity_mapping is not None:
+            evidence_payload["identity_mapping_id"] = str(identity_mapping.pk)
+        else:
+            evidence_payload["identity_basis"] = "product_repo_id"
+            evidence_payload["product_repo_id"] = mapping.external_identifier
         result[day.isoformat()] = {
             "value": next(iter(numbers)),
-            "evidence": {
-                "value_id": row.pk,
-                "observation_id": row.observation_id,
-                "mapping_id": None,
-                "identity_mapping_id": str(mapping.pk),
-            },
+            "evidence": evidence_payload,
         }
     for day in invalid_days:
         result[day.isoformat()] = {
@@ -1310,64 +1601,101 @@ def _single_brand_discussion(resolved):
     from core.models import Post
 
     product = resolved.target.product
-    if not product.brand_id:
-        return {"status": "brand_unavailable", "daily": {}}
     request = resolved.request
     start, end = _complete_utc_window(request.start, request.end, request.cutoff)
     if end <= start:
         return {"status": "outside_cutoff", "daily": {}}
-    rows = (
-        Post.objects.filter(
-            brands__brand_id=product.brand_id,
-            created_at__gte=start,
-            created_at__lt=end,
+    if product.brand_id:
+        rows = (
+            Post.objects.filter(
+                brands__brand_id=product.brand_id,
+                created_at__gte=start,
+                created_at__lt=end,
+            )
+            .annotate(day=TruncDate("created_at", tzinfo=UTC))
+            .values("day")
+            .annotate(count=Count("pk", distinct=True))
+            .order_by("day")
         )
-        .annotate(day=TruncDate("created_at", tzinfo=UTC))
-        .values("day")
-        .annotate(count=Count("pk", distinct=True))
-        .order_by("day")
-    )
-    counts = {row["day"].isoformat(): row["count"] for row in rows}
-    if request.classifications:
-        filtered = brand_discussion(resolved)
-        if filtered.get("status") != "stored_only":
-            return filtered
-        # A zero is observable only on a day with retained source posts.
-        selected = filtered.get("daily", {})
-        counts = {day: selected.get(day, 0) for day in counts}
-    result = {"status": "stored_only", "daily": counts}
+        counts = {row["day"].isoformat(): row["count"] for row in rows}
+        if request.classifications:
+            filtered = brand_discussion(resolved)
+            if filtered.get("status") != "stored_only":
+                return filtered
+            # A zero is observable only on a day with retained source posts.
+            selected = filtered.get("daily", {})
+            counts = {day: selected.get(day, 0) for day in counts}
+        result = {"status": "stored_only", "daily": counts}
+    else:
+        result = {"status": "brand_unavailable", "daily": {}}
     if resolved.target.dossier_id and not request.classifications:
         from django.db.models import Q
 
         from core.models import PostBrandProduct, PostSubjectAttribution
+        from core.product_aliases import product_aliases_for_product
         from core.product_preview_names import POLICY as preview_policy
         from core.product_preview_names import chart_preview_names
 
         # One post can have a verified catalog edge and several reviewed
         # mentions. Count its ID once and only on days with observed evidence.
-        aliases = chart_preview_names(product, request.cutoff, strict=False)
-        eligible = Q(product=product)
-        for name in aliases:
-            eligible |= Q(
-                product__repo_id__isnull=True,
-                product__brand_id=product.brand_id,
-                product__display_name__iexact=name,
-                observed_name__iexact=name,
+        preview_aliases = set(chart_preview_names(product, request.cutoff, strict=False))
+        registry_aliases = {
+            row.alias
+            for row in product_aliases_for_product(
+                product.pk, min_trust="corroborated"
             )
-        edges = (PostBrandProduct.objects.filter(eligible, brand_id=product.brand_id,
-                                                 created_at__lte=request.cutoff)
-                 .exclude(source_evidence={}).exclude(verification_policy_version="").values("post_id"))
+            if row.alias
+            and row.created_at <= request.cutoff
+            and (
+                not row.scoped_brand_id
+                or not product.brand_id
+                or row.scoped_brand_id.casefold() == product.brand_id.casefold()
+            )
+        }
+        aliases = sorted(preview_aliases | registry_aliases)
+        eligible = Q(product=product)
+        if product.brand_id:
+            for name in aliases:
+                eligible |= Q(
+                    product__repo_id__isnull=True,
+                    product__brand_id=product.brand_id,
+                    product__display_name__iexact=name,
+                    observed_name__iexact=name,
+                )
+            brand_ids = [product.brand_id, "_unattributed"]
+        else:
+            brand_ids = ["_unattributed"]
+        edges = (
+            PostBrandProduct.objects.filter(
+                eligible,
+                brand_id__in=brand_ids,
+                created_at__lte=request.cutoff,
+            )
+            .exclude(source_evidence={})
+            .exclude(verification_policy_version="")
+            .values("post_id")
+        )
         mentions = PostSubjectAttribution.objects.filter(
-            subject__subject_kind="product", subject__product_id=product.product_key,
-            attribution_kind="direct_mention", created_at__lte=request.cutoff,
+            subject__subject_kind="product",
+            subject__product_id=product.product_key,
+            attribution_kind="direct_mention",
+            created_at__lte=request.cutoff,
         )
         visible_mentions = ~Q(policy_version=preview_policy)
         for name in aliases:
             visible_mentions |= Q(observed_name__iexact=name)
         mentions = mentions.filter(visible_mentions).values("post_id")
-        exact = (Post.objects.filter(pk__in=edges.union(mentions), created_at__gte=start, created_at__lt=end)
-                 .annotate(day=TruncDate("created_at", tzinfo=UTC)).values("day")
-                 .annotate(count=Count("pk")).order_by("day"))
+        exact = (
+            Post.objects.filter(
+                pk__in=edges.union(mentions),
+                created_at__gte=start,
+                created_at__lt=end,
+            )
+            .annotate(day=TruncDate("created_at", tzinfo=UTC))
+            .values("day")
+            .annotate(count=Count("pk"))
+            .order_by("day")
+        )
         result["product_daily"] = {row["day"]: row["count"] for row in exact}
     return result
 
@@ -1503,7 +1831,8 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
     # offsets. This date never becomes a release milestone in the response.
     anchor = release_day or request.start.date()
     discussion = _single_brand_discussion(resolved) if release_day else {}
-    capture_since = request.cutoff - timedelta(days=14) if request.target.pulse else None
+    is_pulse = bool(getattr(getattr(request, "target", None), "pulse", False))
+    capture_since = request.cutoff - timedelta(days=14) if is_pulse else None
     latest_observations = []
     discussion_values = {
         (date.fromisoformat(day) - anchor).days: value
@@ -1545,19 +1874,28 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                           status="available", identifier=str(resolved.target.product.product_key)))
     candidates = defaultdict(list)
     drafts = {}
+    filtered_reasons = {}
     for index, metric in enumerate(resolved.metrics):
         if metric.mapping is not None:
-            if request.target.pulse:
+            if is_pulse:
                 if metric.mapping.pk not in drafts:
                     drafts[metric.mapping.pk] = unapproved_release_metric_draft(metric.mapping)
                 if drafts[metric.mapping.pk]:
+                    filtered_reasons.setdefault(
+                        metric.mapping.source_id, "unapproved_release_draft"
+                    )
                     continue
             if metric.mapping.source_id == "github" and not dedicated_product_mapping(
                 metric.mapping
             ):
+                filtered_reasons.setdefault("github", "non_dedicated_mapping")
                 continue
             candidates[(metric.mapping.source_id, metric.selection.metric_key)].append(
                 (index, metric)
+            )
+        elif metric.unavailable_reason:
+            filtered_reasons.setdefault(
+                metric.selection.metric_key, metric.unavailable_reason
             )
     metrics = list(SINGLE_BRAND_METRICS)
     known = {(source, key) for source, key, _, _ in metrics}
@@ -1568,26 +1906,143 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
             if definition:
                 metrics.append((source, key, definition["name"], definition["unit"]))
 
+    # Path 2 read-only fallback: in hindsight mode, allow guarded catalog / unique HF
+    # repo_id reads for sources that have no eligible purpose="metric" mapping yet.
+    limited_sources = set(getattr(resolved, "limited_sources", ()))
+    candidate_sources = {source for source, _ in candidates}
+    fallback_sources = [
+        source
+        for source in sorted({src for src, _, _, _ in metrics})
+        if source not in candidate_sources
+        and source not in limited_sources
+        and source not in filtered_reasons
+    ]
+    fallbacks = {}
+    fallback_diagnostics = {}
+    fallback_state_tokens = ()
+    if request.history_mode == "hindsight" and fallback_sources:
+        fallbacks, fallback_diagnostics, fallback_state_tokens = (
+            _discover_hindsight_fallbacks(resolved.target.product, fallback_sources)
+        )
+
     for source, key, label, unit in metrics:
         choices = candidates[(source, key)]
+        fallback_choices = fallbacks.get(source, ()) if not choices else ()
         same_hf = (
-            request.target.pulse and source == "hf" and _same_hf_snapshot_coordinate(choices, key)
+            is_pulse and source == "hf" and _same_hf_snapshot_coordinate(choices, key)
         )
-        if not choices or (source != "arena" and len(choices) != 1 and not same_hf):
-            reason = "mapping_ambiguous" if choices else "mapping_unavailable"
-            if source in getattr(resolved, "limited_sources", ()):
-                reason = "source_mapping_limit_exceeded"
-            lines.append(
-                line(
+        if not choices and fallback_choices:
+            is_arena = source == "arena"
+            scoped = defaultdict(list)
+            for fb in fallback_choices:
+                mapped = {"status": "no_observations", "points": []}
+                try:
+                    retained = _unmapped_exact_values(
+                        fb,
+                        key,
+                        request.start,
+                        min(request.end, request.cutoff),
+                        **({"split_arena": True} if is_arena else {}),
+                    )
+                except ValueError:
+                    mapped = {
+                        "status": "unavailable",
+                        "reason": "source_evidence_limit_exceeded",
+                    }
+                    retained = {}
+                if not is_arena:
+                    scoped[None].append((mapped, retained, fb))
+                    continue
+                for board, category in retained.keys() or {
+                    (fb.arena_board or "text", fb.arena_category or "overall")
+                }:
+                    coordinate = (
+                        board,
+                        category,
+                        fb.external_identifier,
+                        fb.arena_reasoning,
+                        fb.arena_board_label,
+                    )
+                    scoped[coordinate].append(
+                        (mapped, retained.get((board, category), {}), fb)
+                    )
+            default_count = sum(
+                bool(scope and scope[:2] == ("text", "overall")) for scope in scoped
+            )
+            for scope, partitions in sorted(scoped.items()):
+                identifier = partitions[0][2].external_identifier
+                if len(partitions) == 1:
+                    mapped, retained, _ = partitions[0]
+                    values, evidence, status = _single_brand_values(
+                        mapped, retained, anchor
+                    )
+                else:
+                    values, evidence, status = {}, {}, "mapping_ambiguous"
+                output = line(
                     source,
                     key,
                     label,
                     unit,
-                    {},
-                    {},
-                    status=reason,
+                    values,
+                    evidence,
+                    status=status,
+                    identifier=identifier,
+                )
+                if scope:
+                    board, category, variant, reasoning, board_label = scope
+                    output["arena_scope"] = {
+                        "config": board,
+                        "category": category,
+                        "variant": variant,
+                        "reasoning": reasoning or None,
+                        "board": board_label or board,
+                    }
+                    output["default_visible"] = default_count == 1 and (
+                        board,
+                        category,
+                    ) == ("text", "overall")
+                    if (
+                        reasoning
+                        or (board_label and board_label != board)
+                        or not output["default_visible"]
+                    ):
+                        output["key"] += ":" + ":".join(
+                            quote(part, safe="") for part in scope
+                        )
+                lines.append(output)
+            continue
+
+        if not choices or (source != "arena" and len(choices) != 1 and not same_hf):
+            reason = "mapping_ambiguous" if choices else "mapping_unavailable"
+            if source in limited_sources:
+                reason = "source_mapping_limit_exceeded"
+            elif not choices and fallback_diagnostics.get(source) in {
+                "mapping_ambiguous",
+                "source_mapping_limit_exceeded",
+            }:
+                reason = fallback_diagnostics[source]
+            diagnostic = (
+                "mapping_ambiguous"
+                if choices
+                else (
+                    "source_mapping_limit_exceeded"
+                    if source in limited_sources
+                    else filtered_reasons.get(source)
+                    or fallback_diagnostics.get(source)
+                    or "no_catalog_mapping"
                 )
             )
+            output = line(
+                source,
+                key,
+                label,
+                unit,
+                {},
+                {},
+                status=reason,
+            )
+            output["unavailable_reason"] = diagnostic
+            lines.append(output)
             continue
         scoped = defaultdict(list)
         for index, metric in choices:
@@ -1718,9 +2173,14 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                     latest_observations.append({"key": output["key"], **reading})
             lines.append(output)
     return {
-        **({"latest_observations": latest_observations} if request.target.pulse else {}),
+        **({"latest_observations": latest_observations} if is_pulse else {}),
         **(
-            {"_release_catalog_states": resolved.release_catalog_states}
+            {
+                "_release_catalog_states": (
+                    *resolved.release_catalog_states,
+                    *fallback_state_tokens,
+                )
+            }
             if cache_catalog_states
             else {}
         ),

@@ -914,6 +914,18 @@ def commit_prepared_rows(run, prepared, *, reuse_snapshots=False):
             else:
                 created_ids.add(observation.pk)
             observations.append(observation)
+    _LEGACY_ADOPTABLE_PROVENANCE_FIELDS = frozenset(
+        {
+            "window_start_basis",
+            "window_end_basis",
+            "as_of_basis",
+            "as_of_unknown_reason",
+            "window_start_unknown_reason",
+            "window_end_unknown_reason",
+            "reported_time_policy",
+            "provenance_precision",
+        }
+    )
     for observation, (_, values) in zip(observations, prepared, strict=True):
         existing = (
             {v.source_metric_id: v for v in observation.values.all()}
@@ -925,7 +937,10 @@ def commit_prepared_rows(run, prepared, *, reuse_snapshots=False):
             key = (observation.pk, metric_id)
             previous = existing.get(metric_id) or pending_by_key.get(key)
             if previous:
+                adopt_updates = {}
                 for field, expected in value.items():
+                    if field in _LEGACY_ADOPTABLE_PROVENANCE_FIELDS:
+                        continue
                     if field == "source_metric":
                         actual, expected = previous.source_metric_id, expected.pk
                     elif field == "source_timezone":
@@ -936,6 +951,35 @@ def commit_prepared_rows(run, prepared, *, reuse_snapshots=False):
                         actual == expected,
                         "immutable numeric snapshot conflict: " + field,
                     )
+                for field, expected in value.items():
+                    if field not in _LEGACY_ADOPTABLE_PROVENANCE_FIELDS:
+                        continue
+                    actual = getattr(previous, field)
+                    if actual == expected:
+                        continue
+                    if actual is None and expected is not None and previous.pk is not None:
+                        adopt_updates[field] = expected
+                        continue
+                    require(
+                        False,
+                        "immutable numeric snapshot conflict: " + field,
+                    )
+                if adopt_updates:
+                    updated = MetricValue.objects.filter(
+                        pk=previous.pk,
+                        **{f"{field}__isnull": True for field in adopt_updates},
+                    ).update(**adopt_updates)
+                    if updated != 1:
+                        fresh = MetricValue.objects.get(pk=previous.pk)
+                        require(
+                            all(
+                                getattr(fresh, field) == adopted
+                                for field, adopted in adopt_updates.items()
+                            ),
+                            "legacy provenance metadata changed during adoption",
+                        )
+                    for field, adopted in adopt_updates.items():
+                        setattr(previous, field, adopted)
             else:
                 pending_by_key[key] = MetricValue(
                     observation=observation, **timing_storage(value)

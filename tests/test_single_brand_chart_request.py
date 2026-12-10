@@ -423,9 +423,14 @@ def test_release_cache_distinguishes_evidence_and_refreshes_empty_result(monkeyp
         review_id=None,
         claim_id=claim_id,
         fingerprint="a" * 64,
+        update_date=None,
+        milestone_kind="announcement",
     )
     resolve = Mock(return_value=evidence)
-    monkeypatch.setattr(release_chart_handoff, "resolve_release", resolve)
+    monkeypatch.setattr(release_chart_handoff, "resolve_pulse_chart_release", resolve)
+    monkeypatch.setattr(
+        single_brand_chart, "_metric_cache_version", lambda *args, **kwargs: "0:0:0:0:0"
+    )
     values = []
 
     def calculate(request):

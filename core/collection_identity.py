@@ -281,6 +281,41 @@ def release_metric_mapping_is_current(mapping):
     return release_metric_catalog_state(mapping) != ""
 
 
+def catalog_fallback_state(mapping):
+    """Return a deterministic state digest for a read-only hindsight catalog fallback, or '' if invalid."""
+    if (
+        mapping is None
+        or mapping.purpose != "catalog"
+        or not mapping.publisher_account_id
+        or not dedicated_product_mapping(mapping)
+        or not mapping.reviewed_by.strip()
+        or not mapping.evidence_url.strip()
+    ):
+        return ""
+    native = (
+        mapping.external_identifier.casefold()
+        if mapping.source_id == "hf"
+        else mapping.external_identifier
+    )
+    if native != mapping.normalized_identifier:
+        return ""
+    if not qualified_catalog_ownership(mapping.publisher_account, mapping.subject):
+        return ""
+    role = (
+        mapping.identity_snapshot.get("role")
+        or mapping.identifier_metadata.get("role")
+        or ""
+    )
+    return digest([
+        "catalog-fallback-v1",
+        str(mapping.pk),
+        mapping.mapping_hash,
+        str(mapping.publisher_account_id),
+        native,
+        role,
+    ])
+
+
 def unapproved_release_metric_draft(mapping):
     """Recognize an unused automatic contract with no collection decision."""
     contract = mapping.contract

@@ -2,16 +2,20 @@
 
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
 import time as clock
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from django.conf import settings
 from django.core.cache import caches
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Max, Q
 from django.db.models.functions import Collate
@@ -19,6 +23,10 @@ from django.http import Http404, HttpResponseBadRequest, JsonResponse
 from django.utils import timezone, translation
 from django.utils.translation import gettext
 from django.views.decorators.http import require_GET
+from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
 
 from core.chart_engine import (
     ChartRequest,
@@ -26,7 +34,7 @@ from core.chart_engine import (
     build_single_brand_chart,
     single_brand_dates,
 )
-from core.models import CollectionObservation, MetricValue, Product
+from core.models import CollectionObservation, MetricValue, Product, SourceSubjectMapping
 from monitor.content_views import content_locale, private_response
 
 logger = logging.getLogger(__name__)
@@ -39,6 +47,127 @@ _CHART_CACHE_SECONDS = 300
 _CHART_BUILD_LOCK = Lock()
 _CHART_BUILD_INTERVAL_SECONDS = 3
 _LAST_BUILD_FINISHED = float("-inf")
+_PRODUCT_LOCKS_GUARD = Lock()
+_PRODUCT_LOCKS: dict[str, Lock] = {}
+_LAST_BUILD_FINISHED_BY_PRODUCT: dict[str, float] = {}
+_MAX_TRACKED_PRODUCT_KEYS = 512
+_REDIS_CACHE_PREFIX = "pw:chartengine:v3:"
+_REDIS_LOCK_PREFIX = "pw:chartengine:lock:"
+_REDIS_LOCK_TTL_MS = 20000
+_REDIS_RELEASE_SCRIPT = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
+
+
+@lru_cache(maxsize=4)
+def _redis_client_for_url(url):
+    return Redis.from_url(
+        url,
+        socket_connect_timeout=0.15,
+        socket_timeout=0.25,
+        retry=Retry(NoBackoff(), 0),
+        decode_responses=True,
+    )
+
+
+def _shared_redis():
+    url = getattr(settings, "PREPARED_READER_CACHE_URL", "")
+    if not url:
+        return None
+    try:
+        return _redis_client_for_url(url)
+    except (RedisError, ValueError):
+        logger.warning("Invalid or unavailable PREPARED_READER_CACHE_URL; using local cache", exc_info=True)
+        return None
+
+
+def _redis_cache_key(key):
+    return _REDIS_CACHE_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key):
+    client = _shared_redis()
+    if client is not None:
+        try:
+            raw = client.get(_redis_cache_key(key))
+            if raw is not None:
+                return json.loads(raw)
+        except (RedisError, ValueError, TypeError):
+            logger.warning("Shared chart Redis read failed; falling back to local cache", exc_info=True)
+    try:
+        return cache.get(key)
+    except OSError:
+        logger.warning("Local chart cache read failed", exc_info=True)
+        return None
+
+
+def _cache_set(key, value, timeout=_CHART_CACHE_SECONDS):
+    client = _shared_redis()
+    if client is not None:
+        try:
+            payload = json.dumps(value, cls=DjangoJSONEncoder, separators=(",", ":"))
+            client.set(_redis_cache_key(key), payload, ex=timeout)
+        except (RedisError, ValueError, TypeError):
+            logger.warning("Shared chart Redis write failed; writing local cache only", exc_info=True)
+    try:
+        cache.set(key, value, timeout=timeout)
+    except OSError:
+        logger.warning("Local chart cache write failed", exc_info=True)
+
+
+def _cache_delete(key):
+    client = _shared_redis()
+    if client is not None:
+        try:
+            client.delete(_redis_cache_key(key))
+        except RedisError:
+            logger.warning("Shared chart Redis delete failed", exc_info=True)
+    try:
+        cache.delete(key)
+    except OSError:
+        logger.warning("Local chart cache delete failed", exc_info=True)
+
+
+def _product_build_slot(product_key, anchor):
+    token = f"{product_key}:{anchor.isoformat()}"
+    with _PRODUCT_LOCKS_GUARD:
+        lock = _PRODUCT_LOCKS.get(token)
+        if lock is None:
+            if len(_PRODUCT_LOCKS) >= _MAX_TRACKED_PRODUCT_KEYS:
+                unlocked = [k for k, v in _PRODUCT_LOCKS.items() if not v.locked()]
+                for stale in unlocked[: len(unlocked) // 2 or 1]:
+                    _PRODUCT_LOCKS.pop(stale, None)
+                    _LAST_BUILD_FINISHED_BY_PRODUCT.pop(stale, None)
+            lock = Lock()
+            _PRODUCT_LOCKS[token] = lock
+    return token, lock
+
+
+def _try_acquire_redis_lock(slot_token):
+    client = _shared_redis()
+    if client is None:
+        return None, None
+    lock_key = _REDIS_LOCK_PREFIX + hashlib.sha256(slot_token.encode("utf-8")).hexdigest()
+    owner = uuid4().hex
+    try:
+        acquired = bool(client.set(lock_key, owner, nx=True, px=_REDIS_LOCK_TTL_MS))
+        return (lock_key, owner) if acquired else (False, None)
+    except RedisError:
+        logger.warning("Shared chart Redis lock unavailable; falling back to local lock", exc_info=True)
+        return None, None
+
+
+def _release_redis_lock(lock_key, owner):
+    if not lock_key or not owner:
+        return
+    client = _shared_redis()
+    if client is None:
+        return
+    try:
+        client.eval(_REDIS_RELEASE_SCRIPT, 1, lock_key, owner)
+    except RedisError:
+        logger.warning("Shared chart Redis lock release failed", exc_info=True)
 
 
 def _public_products():
@@ -47,19 +176,66 @@ def _public_products():
 
 def _cached_chart(key):
     try:
-        cached = cache.get(key)
+        cached = _cache_get(key)
         states = cached.get("_release_catalog_states", ()) if cached is not None else ()
         if states:
-            from core.collection_identity import release_metric_catalog_state
-            from core.models import SourceSubjectMapping
+            from core.collection_identity import (
+                catalog_fallback_state,
+                release_metric_catalog_state,
+            )
 
-            mappings = SourceSubjectMapping.objects.filter(
-                purpose="metric",
-                pk__in=[pk for pk, _ in states],
-            ).select_related("subject__product", "contract")
-            current = {str(m.pk): release_metric_catalog_state(m) for m in mappings}
-            if current != dict(states):
-                return None
+            metric_expected = {}
+            catalog_expected = {}
+            repo_expected = {}
+            for pk, expected in states:
+                if isinstance(pk, str) and pk.startswith("catalog:"):
+                    catalog_expected[pk.removeprefix("catalog:")] = expected
+                elif isinstance(pk, str) and pk.startswith("repo:"):
+                    repo_expected[pk.removeprefix("repo:")] = expected
+                else:
+                    metric_expected[str(pk)] = expected
+            if metric_expected:
+                mappings = SourceSubjectMapping.objects.filter(
+                    purpose="metric",
+                    pk__in=list(metric_expected),
+                ).select_related("subject__product", "contract")
+                current = {str(m.pk): release_metric_catalog_state(m) for m in mappings}
+                if current != metric_expected:
+                    return None
+            if catalog_expected:
+                catalogs = SourceSubjectMapping.objects.filter(
+                    purpose="catalog",
+                    pk__in=list(catalog_expected),
+                ).select_related("subject__product", "publisher_account")
+                current_cat = {str(m.pk): catalog_fallback_state(m) for m in catalogs}
+                if current_cat != catalog_expected:
+                    return None
+            if repo_expected:
+                prods = Product.objects.filter(
+                    product_key__in=list(repo_expected),
+                    hf_type="model",
+                ).exclude(private=True).exclude(disabled=True).only("product_key", "repo_id")
+                current_repo = {
+                    str(p.product_key): f"hf:{p.repo_id}"
+                    for p in prods
+                    if p.repo_id
+                }
+                if current_repo != repo_expected:
+                    return None
+                for product_key, expected_val in repo_expected.items():
+                    repo_norm = expected_val.removeprefix("hf:").casefold()
+                    if (
+                        SourceSubjectMapping.objects.filter(
+                            source_id="hf",
+                            normalized_identifier=repo_norm,
+                        )
+                        .exclude(
+                            subject__subject_kind="product",
+                            subject__product_id=product_key,
+                        )
+                        .exists()
+                    ):
+                        return None
         return cached
     except (OSError, DatabaseError):
         logger.warning("Chart cache or ownership check unavailable", exc_info=True)
@@ -109,7 +285,40 @@ def _metric_cache_version(product_key, cutoff):
         run__job__source_id="opencode",
         run__direct_ingestion=True,
     ).aggregate(max_id=Max("pk"), count=Count("pk"))
-    return f"{rows['max_id'] or 0}:{rows['count']}:{checks['max_id'] or 0}:{checks['count']}"
+    # Include unmapped native observations (via idx_obs_native_chart) so Path 2
+    # catalog/repo_id fallback charts refresh promptly when new snapshots land.
+    native_ids = list(
+        SourceSubjectMapping.objects.filter(
+            purpose="catalog",
+            subject__subject_kind="product",
+            subject__product_id=product_key,
+            source_id__in=("hf", "github", "openrouter", "arena", "opencode"),
+        )
+        .values_list("external_identifier", flat=True)[:25]
+    )
+    repo_id = (
+        Product.objects.filter(product_key=product_key)
+        .values_list("repo_id", flat=True)
+        .first()
+    )
+    if repo_id and repo_id not in native_ids:
+        native_ids.append(repo_id)
+    native_max_id = 0
+    if native_ids:
+        native_max_id = (
+            CollectionObservation.objects.filter(
+                mapping__isnull=True,
+                source_subject_kind__in=("model", "repository"),
+                source_identifier__in=native_ids,
+                observed_at__range=(cutoff - timedelta(days=1), cutoff),
+                status="ok",
+            ).aggregate(max_id=Max("pk"))["max_id"]
+            or 0
+        )
+    return (
+        f"{rows['max_id'] or 0}:{rows['count']}:{checks['max_id'] or 0}:"
+        f"{checks['count']}:{native_max_id}"
+    )
 
 
 def _calculate_chart(request_data):
@@ -244,49 +453,79 @@ def chart(request):
     refresh = request.GET.get("refresh") == "1"
     result = None if refresh else _cached_chart(cache_key)
     if result is None:
-        if not _CHART_BUILD_LOCK.acquire(blocking=False):
-            return _busy()
-        lock_file = None
-        try:
-            # File cache is shared by workers on this instance; its build lock
-            # must share the same scope to keep old calculations from winning.
-            cache_dir = getattr(cache, "_dir", None)
-            if cache_dir:
-                try:
-                    Path(cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
-                    fd = os.open(
-                        str(Path(cache_dir) / _build_lock_name(product_key, anchor or today)),
-                        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                        0o600,
-                    )
-                    lock_file = os.fdopen(fd, "a+")
-                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return _busy()
-                except OSError:
-                    logger.exception("Chart build lock unavailable")
-                    return JsonResponse(
-                        {"error": "Chart data is temporarily unavailable."}, status=503
-                    )
-            # Recheck after acquiring the shared admission lock.
-            result = None if refresh else _cached_chart(cache_key)
+        slot_token, product_lock = _product_build_slot(product_key, anchor or today)
+        acquired_local = product_lock.acquire(blocking=False)
+        if not acquired_local:
+            # Brief bounded wait so duplicate requests for the same card reuse
+            # the freshly built cache entry instead of returning 429 immediately.
+            for _ in range(4):
+                clock.sleep(0.05)
+                if not refresh:
+                    result = _cached_chart(cache_key)
+                    if result is not None:
+                        break
             if result is None:
-                if (
-                    clock.monotonic() - _LAST_BUILD_FINISHED
-                    < _CHART_BUILD_INTERVAL_SECONDS
-                ):
-                    return _busy()
-                try:
-                    result = _calculate_chart(request_data)
-                except (ValueError, TypeError):
-                    return HttpResponseBadRequest("The requested chart is unavailable.")
-                except DatabaseError:
-                    return JsonResponse(
-                        {"error": "Chart data is temporarily unavailable."}, status=503
+                return _busy()
+        if result is None:
+            lock_file = None
+            redis_lock_key = None
+            redis_lock_owner = None
+            try:
+                redis_lock_key, redis_lock_owner = _try_acquire_redis_lock(slot_token)
+                if redis_lock_key is False:
+                    for _ in range(4):
+                        clock.sleep(0.05)
+                        if not refresh:
+                            result = _cached_chart(cache_key)
+                            if result is not None:
+                                break
+                    if result is None:
+                        return _busy()
+                if result is None and redis_lock_key is None:
+                    # File cache is shared by workers on this instance; its build lock
+                    # must share the same scope to keep old calculations from winning.
+                    cache_dir = getattr(cache, "_dir", None)
+                    if cache_dir:
+                        try:
+                            Path(cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+                            fd = os.open(
+                                str(Path(cache_dir) / _build_lock_name(product_key, anchor or today)),
+                                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                                0o600,
+                            )
+                            lock_file = os.fdopen(fd, "a+")
+                            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return _busy()
+                        except OSError:
+                            logger.exception("Chart build lock unavailable")
+                            return JsonResponse(
+                                {"error": "Chart data is temporarily unavailable."}, status=503
+                            )
+                # Recheck after acquiring the per-product admission lock.
+                if result is None:
+                    result = None if refresh else _cached_chart(cache_key)
+                if result is None:
+                    last_finished = _LAST_BUILD_FINISHED_BY_PRODUCT.get(
+                        slot_token, float("-inf")
                     )
-                finally:
-                    _LAST_BUILD_FINISHED = clock.monotonic()
-                try:
+                    if (
+                        clock.monotonic() - last_finished
+                        < _CHART_BUILD_INTERVAL_SECONDS
+                    ):
+                        return _busy()
+                    try:
+                        result = _calculate_chart(request_data)
+                    except (ValueError, TypeError):
+                        return HttpResponseBadRequest("The requested chart is unavailable.")
+                    except DatabaseError:
+                        return JsonResponse(
+                            {"error": "Chart data is temporarily unavailable."}, status=503
+                        )
+                    finally:
+                        finished_at = clock.monotonic()
+                        _LAST_BUILD_FINISHED_BY_PRODUCT[slot_token] = finished_at
+                        _LAST_BUILD_FINISHED = finished_at
                     if refresh and not qualified:
                         other_source = (
                             "owner-confirmed"
@@ -297,14 +536,13 @@ def chart(request):
                             f"single-brand-comp:v2:{product_key}:"
                             f"{anchor.isoformat()}:{other_source}"
                         )
-                        cache.delete(other_key)
-                    cache.set(cache_key, result, timeout=_CHART_CACHE_SECONDS)
-                except OSError:
-                    logger.warning("Chart cache write failed", exc_info=True)
-        finally:
-            if lock_file is not None:
-                lock_file.close()
-            _CHART_BUILD_LOCK.release()
+                        _cache_delete(other_key)
+                    _cache_set(cache_key, result, timeout=_CHART_CACHE_SECONDS)
+            finally:
+                _release_redis_lock(redis_lock_key, redis_lock_owner)
+                if lock_file is not None:
+                    lock_file.close()
+                product_lock.release()
     locale = content_locale(request)
     result = {**result, "lines": [dict(line) for line in result["lines"]]}
     result.pop("_release_catalog_states", None)

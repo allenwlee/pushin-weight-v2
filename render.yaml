@@ -157,6 +157,8 @@ services:
         value: two_role
       - key: PRODUCT_RELEASE_BACKGROUND_ENABLED
         value: "True"
+      - key: BENCHMARK_COLLECTION_ENABLED
+        value: "True"
       - key: PYTHON_VERSION
         value: 3.12.0
       - key: DEBUG

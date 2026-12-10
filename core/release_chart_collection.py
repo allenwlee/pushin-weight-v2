@@ -163,6 +163,14 @@ def _catalog_recipe(mapping, *, coordinate=None):
         configuration["completed_day_lag"] = 1
     elif source == "arena":
         config = fields.get("config") or mapping.identifier_metadata.get("config")
+        if (
+            not config
+            and coordinate is None
+            and not mapping.identifier_metadata.get("release_endpoint_coordinates")
+            and mapping.identifier_scope_code == "arena_model_name"
+            and fields.get("board") in (None, "", "text")
+        ):
+            config = "text"
         require(
             config in {"text", "text_style_control"}
             and fields.get("category", "overall") == "overall",
