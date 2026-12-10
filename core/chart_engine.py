@@ -1592,6 +1592,67 @@ def _complete_utc_window(start, end, cutoff):
     return start_day, end_day
 
 
+def _brand_daily_post_counts(brand_id, start, end, cutoff):
+    """Aggregate unfiltered daily brand post counts using home_brand_time_counts when usable."""
+    from django.db import DatabaseError, connection, transaction
+    from django.db.models import Count
+    from django.db.models.functions import TruncDate
+
+    from core.models import Post
+
+    counts: dict[str, int] = {}
+    tail_start = start
+    if connection.vendor == "postgresql":
+        from monitor.home_count_summary import home_counts_usable_boundary
+
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    boundary = home_counts_usable_boundary(
+                        cursor,
+                        start=start,
+                        end=end,
+                        observation_cutoff=cutoff,
+                    )
+                    if boundary is not None and boundary > start:
+                        cursor.execute(
+                            """
+                            SELECT (date_trunc('day', bucket_start AT TIME ZONE 'UTC'))::date AS day,
+                                   SUM(post_count)::bigint AS count
+                            FROM home_brand_time_counts
+                            WHERE brand_id = %s
+                              AND bucket_start >= %s
+                              AND bucket_start < %s
+                            GROUP BY 1
+                            ORDER BY 1
+                            """,
+                            [brand_id, start, boundary],
+                        )
+                        for day, total in cursor.fetchall():
+                            if total:
+                                counts[day.isoformat()] = int(total)
+                        tail_start = boundary
+        except DatabaseError:
+            counts = {}
+            tail_start = start
+    if tail_start < end:
+        rows = (
+            Post.objects.filter(
+                brands__brand_id=brand_id,
+                created_at__gte=tail_start,
+                created_at__lt=end,
+            )
+            .annotate(day=TruncDate("created_at", tzinfo=UTC))
+            .values("day")
+            .annotate(count=Count("pk", distinct=True))
+            .order_by("day")
+        )
+        for row in rows:
+            day_key = row["day"].isoformat()
+            counts[day_key] = counts.get(day_key, 0) + int(row["count"])
+    return dict(sorted(counts.items()))
+
+
 def _single_brand_discussion(resolved):
     """Aggregate an unfiltered chart without loading each post into Python."""
     if resolved.request.history_mode != "hindsight":
@@ -1607,18 +1668,7 @@ def _single_brand_discussion(resolved):
     if end <= start:
         return {"status": "outside_cutoff", "daily": {}}
     if product.brand_id:
-        rows = (
-            Post.objects.filter(
-                brands__brand_id=product.brand_id,
-                created_at__gte=start,
-                created_at__lt=end,
-            )
-            .annotate(day=TruncDate("created_at", tzinfo=UTC))
-            .values("day")
-            .annotate(count=Count("pk", distinct=True))
-            .order_by("day")
-        )
-        counts = {row["day"].isoformat(): row["count"] for row in rows}
+        counts = _brand_daily_post_counts(product.brand_id, start, end, request.cutoff)
         if request.classifications:
             filtered = brand_discussion(resolved)
             if filtered.get("status") != "stored_only":

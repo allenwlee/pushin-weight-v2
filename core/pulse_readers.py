@@ -1311,6 +1311,162 @@ def _canonical_event(dossier_id):
     raise PulseReadError("Dossier merge chain exceeds read limit")
 
 
+def release_detail(dossier_id):
+    """Hydrate one canonical product-release dossier for the dedicated detail view."""
+    event_id = _canonical_event(dossier_id)
+    ceiling = timezone.now()
+    rows = list(
+        _events(ceiling)
+        .filter(pk=event_id)
+        .values(
+            "id",
+            "created_at",
+            "first_seen_at",
+            "snapshot_review__pk",
+            "snapshot_review__review_state",
+            "snapshot_review__recorded_at",
+            "observed_name",
+            "snapshot_review__product_release__product__id",
+            "issuer_company_id",
+            "has_pulse_finding",
+            "report_names",
+            "report_name",
+            "claimed_products",
+            "claimed_product_id",
+            "claimed_brands",
+            "claimed_brand_id",
+            "source_count",
+            "intake_outcome",
+            "intake_recorded_at",
+        )
+    )
+    if not rows:
+        raise EventDossier.DoesNotExist
+    row = rows[0]
+    row["qualified_product_id"] = row["snapshot_review__product_release__product__id"]
+    event_ids = [row["id"]]
+    novelties = _finding_novelties(event_ids, cutoff=ceiling)
+    sources = _source_previews(event_ids, ceiling)
+    dates = _dates(event_ids, ceiling)
+    products, brands, owners, companies = _identities(rows, cutoff=ceiling)
+    saved_categories = _saved_categories(
+        [
+            row["id"]
+            for row in rows
+            if row["snapshot_review__pk"] is None
+            and not products.get(_product_id(row), {}).get("product_type__code")
+        ]
+    )
+    product_id = _product_id(row)
+    product = products.get(product_id)
+    brand_id = (product["brand_key"] if product else None) or _reported_brand_id(row)
+    name = (
+        row["observed_name"]
+        if row["snapshot_review__pk"] is not None
+        else row["report_name"] if row["report_names"] == 1 else None
+    )
+    issuer_id = row["issuer_company_id"]
+    company_ids = [issuer_id] if issuer_id else owners.get(brand_id, [])
+    category = product["product_type__code"] if product else None
+    category_source = "product" if category else None
+    category_evidence = saved_categories.get(row["id"], {})
+    reported_categories = sorted(category_evidence.get("categories", ()))
+    category_conflict = len(reported_categories) > 1
+    category_incomplete = category_evidence.get("incomplete", False)
+    if len(reported_categories) == 1 and not category_incomplete:
+        category, = reported_categories
+        category_source = "saved_finding"
+    date_claims = dates[row["id"]]
+    launch_day = None
+    launch_kind = None
+    for claim in date_claims:
+        if claim.get("disposition") in {"rejected", "uncertain"}:
+            continue
+        if claim.get("kind") == "rumor" or claim.get("precision") not in {"day", "datetime"}:
+            continue
+        val = claim.get("value")
+        if isinstance(val, str) and len(val) >= 10:
+            try:
+                from datetime import date as _date
+
+                launch_day = _date.fromisoformat(val[:10])
+                launch_kind = claim.get("kind")
+                break
+            except ValueError:
+                continue
+    novelty = novelties.get(row["id"])
+    if (
+        novelty in (None, "new_release")
+        and launch_day
+        and (row["first_seen_at"].astimezone(UTC).date() - launch_day).days > 90
+    ):
+        novelty = "historical_release"
+
+    confirmed_aliases = []
+    alias_product_id = product["id"] if product and product.get("id") is not None else product_id
+    if alias_product_id is not None:
+        from core.product_aliases import product_aliases_for_product
+
+        seen_norms = set()
+        for alias_row in product_aliases_for_product(alias_product_id, min_trust="corroborated"):
+            if alias_row.alias and alias_row.normalized_alias not in seen_norms:
+                seen_norms.add(alias_row.normalized_alias)
+                confirmed_aliases.append(
+                    {
+                        "alias": alias_row.alias,
+                        "trust_status": alias_row.trust_status,
+                        "alias_kind": alias_row.alias_kind,
+                    }
+                )
+    return {
+        "id": str(row["id"]),
+        "name": name or (product["name"] if product else None),
+        "has_pulse_finding": row["has_pulse_finding"],
+        "novelty": novelty,
+        "has_historical_launch": novelties.get(row["id"]) == "availability_update"
+        and bool(launch_day) and product_id is not None,
+        "review_state": row["snapshot_review__review_state"] or "pending",
+        "review_id": str(row["snapshot_review__pk"]) if row["snapshot_review__pk"] else None,
+        "intake_outcome": row["intake_outcome"],
+        "intake_is_current": not row["snapshot_review__recorded_at"] or (
+            row["intake_recorded_at"] is not None
+            and row["intake_recorded_at"] >= row["snapshot_review__recorded_at"]
+        ),
+        "product_key": str(product["product_key"]) if product else None,
+        "family": product["family"] if product else None,
+        "family_conflict": product["family_conflict"] if product else False,
+        "product_identity_state": (
+            "reviewed" if row["snapshot_review__pk"] is not None else "reported"
+        ) if product else "pending",
+        "provider_mapping_present": (
+            product["catalog_mapping_present"] or product["metric_mapping_present"]
+        ) if product else None,
+        "catalog_mapping_present": product["catalog_mapping_present"] if product else None,
+        "metric_mapping_present": product["metric_mapping_present"] if product else None,
+        "category": category if category in CURRENT_CATEGORIES else None,
+        "category_source": category_source,
+        "category_conflict": category_conflict,
+        "category_evidence_incomplete": category_incomplete,
+        "reported_categories": reported_categories,
+        "legacy_category": category if category and category not in CURRENT_CATEGORIES else None,
+        "brand": brands.get(brand_id),
+        "companies": [companies[key] for key in company_ids[:COMPANY_PREVIEW_SIZE]],
+        "companies_more": len(company_ids) > COMPANY_PREVIEW_SIZE,
+        "timeline_date": launch_day,
+        "timeline_date_kind": launch_kind,
+        "discovered_at": row["created_at"],
+        "first_seen_at": row["first_seen_at"],
+        "release_dates": date_claims[:DATE_PREVIEW_SIZE],
+        "dates_more": len(date_claims) > DATE_PREVIEW_SIZE,
+        "sources_count": row["source_count"],
+        "sources": sources[row["id"]],
+        "identity_conflict": row["qualified_product_id"] is None and (
+            row["claimed_products"] > 1 or row["report_names"] > 1 or row["claimed_brands"] > 1
+        ),
+        "confirmed_aliases": confirmed_aliases,
+    }
+
+
 def release_sources(dossier_id, *, cursor=None, limit=PAGE_SIZE):
     """Page every stored association, with accepted-review support kept separate."""
     limit = _limit(limit)

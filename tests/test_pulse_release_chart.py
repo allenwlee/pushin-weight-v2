@@ -56,19 +56,19 @@ def test_release_card_opens_its_chart_and_pending_release_stays_pending(
                 if "/general/chart/?" in request.url else None)
         page.route("**/*", local_only)
         page.goto(f"{pulse_live_server.url}/pulse?locale=en", wait_until="networkidle")
-        assert chart_requests == []
+        assert all(str(pending.pk) not in url for url in chart_requests)
         assert page.locator("#ce-live-pulse").count() == 0
         card = page.locator(f'[data-pulse-event="{event.pk}"]')
         assert card.count() == 1
         link = card.get_by_role("link", name="View chart")
         assert link.count() == 1
         with page.expect_response(
-            lambda response: "/general/chart/?" in response.url
+            lambda response: "/general/chart/?" in response.url and str(event.pk) in response.url
         ) as received:
             link.click()
         assert urlsplit(page.url).path == "/pulse"
         assert str(event.pk) in urlsplit(page.url).query
-        assert len(chart_requests) == 1
+        assert all(str(pending.pk) not in url for url in chart_requests)
         assert page.locator("[data-pulse-event]").count() >= 2
         assert page.locator("#ce-live-pulse").count() == 1
         response = received.value
@@ -120,7 +120,7 @@ def test_release_card_opens_its_chart_and_pending_release_stays_pending(
         assert "release_date=2026-09-11" in changed.value.url
         assert "release=" not in changed.value.url
         with page.expect_response(
-            lambda response: "/general/chart/?" in response.url
+            lambda response: "/general/chart/?" in response.url and str(pending.pk) in response.url
         ) as pending_response:
             page.goto(f"{pulse_live_server.url}/pulse?release={pending.pk}&locale=en")
         assert pending_response.value.status == 400
@@ -131,7 +131,7 @@ def test_release_card_opens_its_chart_and_pending_release_stays_pending(
             ("zh-cn", "发布图表", "产品身份"),
         ):
             with page.expect_response(
-                lambda response: "/general/chart/?" in response.url
+                lambda response: "/general/chart/?" in response.url and str(pending.pk) in response.url
             ) as localized_response:
                 page.goto(
                     f"{pulse_live_server.url}/pulse?release={pending.pk}&locale={locale}"
@@ -307,7 +307,7 @@ def test_current_p1_p2_writer_supplies_chart_release(
             page.route("**/*", lambda route: route.continue_() if (
                 urlsplit(route.request.url).netloc == urlsplit(server.url).netloc
             ) else route.abort())
-            page.goto(f"{server.url}/pulse?locale=en")
+            page.goto(f"{server.url}/pulse?locale=en", wait_until="networkidle")
             card = page.locator(f'[data-pulse-event="{saved["dossier_id"]}"]')
             with page.expect_response(lambda reply: "/general/chart/?" in reply.url) as opened:
                 card.locator('a[href*="#release-chart"]').click()

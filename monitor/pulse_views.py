@@ -14,9 +14,11 @@ from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_GET, require_POST
 
+from core.brand_presentation import brand_logo_urls
 from core.models import EventDossier
 from core.pulse_readers import (
     PulseReadError,
+    release_detail,
     release_page,
     release_sources,
     restore_prepared_pulse_releases,
@@ -71,7 +73,7 @@ def _instant(value):
     return value.astimezone(JST).strftime("%Y-%m-%d %H:%M JST") if value else ""
 
 
-def _card(row):
+def _card(row, *, logo_urls=None):
     states = {
         "pending": _("Pending review"), "provisional": _("Provisional"),
         "confirmed": _("Confirmed"), "unresolved": _("Unresolved"),
@@ -124,7 +126,13 @@ def _card(row):
         pending_release_note = _(
             "Spotted from secondary evidence — official release date and launch details are pending and will be updated."
         )
-    return {**row, "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
+    brand_info = row.get("brand")
+    brand_logo_url = None
+    if isinstance(brand_info, dict) and brand_info.get("id"):
+        urls = logo_urls if logo_urls is not None else brand_logo_urls()
+        brand_logo_url = urls.get(str(brand_info["id"]).lower())
+    return {**row, "brand_logo_url": brand_logo_url,
+            "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
             "pending_release_note": pending_release_note,
             "timeline_kind_label": kinds.get(row.get("timeline_date_kind")),
             "can_open_chart": bool(
@@ -168,7 +176,8 @@ def pulse(request):
             context.update(read_error=True, error_message=_("Release discoveries are temporarily unavailable. Please try again."))
             return render(request, "monitor/pulse.html", context, status=503)
     context["chart_release_id"] = request.GET.get("release", "")[:64]
-    context.update(entries=[_card(row) for row in page["entries"]],
+    logo_urls = brand_logo_urls()
+    context.update(entries=[_card(row, logo_urls=logo_urls) for row in page["entries"]],
                    next_url=_next_url(reverse("pulse"), page["next_cursor"], locale))
     return render(request, "monitor/pulse.html", context)
 
@@ -179,6 +188,29 @@ def pulse_legacy(request):
     if request.GET:
         target += "?" + request.GET.urlencode()
     return redirect(target, permanent=True)
+
+
+@require_GET
+def detail(request, dossier_id):
+    context = _shell_context(request)
+    try:
+        entry = release_detail(dossier_id)
+    except EventDossier.DoesNotExist as error:
+        raise Http404 from error
+    except (DatabaseError, PulseReadError):
+        context.update(
+            read_error=True,
+            error_message=_("Release discovery details are temporarily unavailable. Please try again."),
+        )
+        return render(request, "monitor/pulse_detail.html", context, status=503)
+    card = _card(entry)
+    context.update(
+        entry=card,
+        confirmed_aliases=entry.get("confirmed_aliases", []),
+        chart_release_id=card["id"] if card["can_open_chart"] else "",
+        read_error=False,
+    )
+    return render(request, "monitor/pulse_detail.html", context)
 
 
 @require_GET

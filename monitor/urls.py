@@ -20,6 +20,7 @@ from .editorial import views as editorial_views
 urlpatterns = [
     path("pulse", pulse_views.pulse, name="pulse"),
     path("pulse/", pulse_views.pulse_legacy),
+    path("pulse/<uuid:dossier_id>", pulse_views.detail, name="pulse_detail"),
     path("pulse/<uuid:dossier_id>/sources", pulse_views.sources, name="pulse_sources"),
     path("admin/pulse/control", pulse_views.control, name="pulse_control"),
     path("general/", general_views.general, name="general"),

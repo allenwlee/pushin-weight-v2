@@ -14,6 +14,86 @@
   let payload, chart, selected = 0, generation = 0, controller, searchController, searchTimer, searchGeneration = 0;
   let days = [], focusKey = 'discussion:posts', historyPage = 1;
   const hidden = new Set(), seenSeries = new Set();
+  let liveCursorPhase = 0, liveCursorRaf = 0;
+  const reducedMotion = Boolean(
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+  function sourceLogoNode(source) {
+    const wrap = document.createElement('span');
+    wrap.style.display = 'inline-flex';
+    wrap.style.alignItems = 'center';
+    wrap.setAttribute('aria-hidden', 'true');
+    const svgs = {
+      discussion: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>',
+      hf: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" fill="#FFD21E" stroke="#C79200" stroke-width="1.3"/><circle cx="8.7" cy="10" r="1.4" fill="#1F2937"/><circle cx="15.3" cy="10" r="1.4" fill="#1F2937"/><path d="M8.3 14.3c1 1.5 2.3 2.2 3.7 2.2s2.7-.7 3.7-2.2" stroke="#1F2937" stroke-width="1.6" stroke-linecap="round"/></svg>',
+      openrouter: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.2" fill="currentColor"/><circle cx="19" cy="6" r="2.2" fill="currentColor"/><circle cx="19" cy="18" r="2.2" fill="currentColor"/><path d="M7.2 11.2 16.8 6.8M7.2 12.8 16.8 17.2"/></svg>',
+      arena: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 17.5 3 6V3h3l11.5 11.5"/><path d="m13 19 6-6"/><path d="m16 16 4 4"/><path d="M9.5 17.5 21 6V3h-3L6.5 14.5"/><path d="m11 19-6-6"/><path d="m8 16-4 4"/></svg>',
+      github: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>',
+      opencode: '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4"/></svg>',
+    };
+    wrap.innerHTML = Object.hasOwn(svgs, source) ? svgs[source] : '<svg class="source-logo-svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/></svg>';
+    return wrap;
+  }
+  function ensureLiveCursorLoop() {
+    if (reducedMotion || liveCursorRaf || !chart) return;
+    let lastTick = 0;
+    function tick(ts) {
+      if (!chart || chart._destroyed) {
+        liveCursorRaf = 0;
+        return;
+      }
+      if (ts - lastTick >= 55) {
+        lastTick = ts;
+        liveCursorPhase = (ts % 1500) / 1500;
+        chart.draw();
+      }
+      liveCursorRaf = requestAnimationFrame(tick);
+    }
+    liveCursorRaf = requestAnimationFrame(tick);
+  }
+  const liveCursorPlugin = {
+    id: 'pulseLiveCursor',
+    afterDatasetsDraw(chartInst) {
+      const { ctx } = chartInst;
+      const phase = reducedMotion ? 0.35 : liveCursorPhase;
+      const blinkAlpha = reducedMotion ? 1 : (0.35 + 0.65 * (0.5 + 0.5 * Math.cos(phase * Math.PI * 2)));
+      const ringRadius = 4.2 + phase * 6.5;
+      const ringAlpha = reducedMotion ? 0.25 : Math.max(0, (1 - phase) * 0.55);
+      chartInst.data.datasets.forEach((ds, dsIdx) => {
+        const meta = chartInst.getDatasetMeta(dsIdx);
+        if (!meta || meta.hidden || !meta.data || !meta.data.length) return;
+        let lastIdx = -1;
+        for (let i = ds.data.length - 1; i >= 0; i--) {
+          if (ds.data[i] != null && Number.isFinite(ds.data[i])) {
+            lastIdx = i;
+            break;
+          }
+        }
+        if (lastIdx < 0) return;
+        const pt = meta.data[lastIdx];
+        if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+        const color = ds.borderColor || '#315ccc';
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, ringRadius, 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = ringAlpha;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4.3, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = 0.95;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 3.0, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = blinkAlpha;
+        ctx.fill();
+        ctx.restore();
+      });
+    },
+  };
   const isArenaRank = line => line?.source === 'arena' && line.metric === 'rank';
   const scale = el('ce-scale');
   // The datasource details retain missing mappings; plot the product's applicable series.
@@ -128,12 +208,14 @@
         pointHoverRadius: rank ? points.map(p => p.raw == null ? 0 : 4) : line.source === 'arena' ? 4 : 0,
         spanGaps: false, tension: 0, fill: false, hidden: !raw && hidden.has(line.key)};
     });
-    chart = new Chart(el('ce-chart'), {type: 'line', data: {labels: days, datasets}, plugins: scale && payload.product.release_date ? [releaseMarker] : [], options: {responsive: true, maintainAspectRatio: false, animation: false,
+    const plugins = scale && payload.product.release_date ? [releaseMarker, liveCursorPlugin] : [liveCursorPlugin];
+    chart = new Chart(el('ce-chart'), {type: 'line', data: {labels: days, datasets}, plugins, options: {responsive: true, maintainAspectRatio: false, animation: false, layout: {padding: {right: 12, top: 6}},
       interaction: {mode: 'index', intersect: false}, plugins: {legend: {display: false}, tooltip: {callbacks: {title: items => items.length ? `${dateLabel(days[items[0].dataIndex])} · UTC` : '',
         label: item => { const line = payload.lines.find(l => l.key === item.dataset.key); const p = line && visiblePoints(line)[item.dataIndex]; return `${item.dataset.label}: ${tick(item.parsed.y)}${isArenaRank(line) && p?.source_date ? ` · ${words.published} ${dateLabel(p.source_date)}` : ''}`; }}}},
       scales: {x: {ticks: {maxTicksLimit: 6, maxRotation: 0, callback: value => dateLabel(days[value])}}, y: {ticks: {callback: v => tick(v)}}},
       onHover: (event, _items, c) => { if (c.chartArea && event.x >= c.chartArea.left && event.x <= c.chartArea.right) inspect(Math.round(c.scales.x.getValueForPixel(event.x))); }
     }});
+    ensureLiveCursorLoop();
     const legend = el('ce-legend');
     legend.replaceChildren();
     chartLines().forEach(line => {
@@ -143,7 +225,7 @@
       button.setAttribute('aria-pressed', String(!hidden.has(line.key)));
       if (!visiblePoints(line).some(p => pointValue(line, p) !== null)) button.classList.add('ce-unavailable');
       const dot = document.createElement('i'); dot.style.background = lineColor(line, index);
-      button.append(dot, document.createTextNode(`${line.label}${line.observed_dates ? '' : ` · ${lineStatus(line)}`}`));
+      button.append(dot, sourceLogoNode(line.source), document.createTextNode(`${line.label}${line.observed_dates ? '' : ` · ${lineStatus(line)}`}`));
       button.addEventListener('click', () => { hidden.has(line.key) ? hidden.delete(line.key) : hidden.add(line.key); draw(); });
       button.addEventListener('focus', () => { focusKey = line.key; referenceText(); });
       button.addEventListener('mouseenter', () => { focusKey = line.key; referenceText(); });
@@ -302,6 +384,14 @@
     historyPage = 1;
     ++generation;
     controller?.abort();
+    if (liveCursorRaf) {
+      cancelAnimationFrame(liveCursorRaf);
+      liveCursorRaf = 0;
+    }
+    if (chart) {
+      chart.destroy();
+      chart = null;
+    }
     el('ce-refresh').disabled = false;
     el('ce-content').hidden = true;
     el('ce-status').hidden = false;
@@ -325,5 +415,15 @@
     load();
   });
   el('ce-refresh').addEventListener('click', () => load(true));
+  window.addEventListener('pagehide', () => {
+    if (liveCursorRaf) {
+      cancelAnimationFrame(liveCursorRaf);
+      liveCursorRaf = 0;
+    }
+    if (chart) {
+      chart.destroy();
+      chart = null;
+    }
+  });
   load();
 })();

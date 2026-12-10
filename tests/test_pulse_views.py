@@ -139,14 +139,16 @@ def test_pulse_real_route_includes_dossier_with_no_review_or_identity(client):
     html = response.content.decode()
     assert str(event.pk) in html
     assert "Release candidate with no linked product name" in html and "Category pending" in html
-    assert "No saved P1 decision for this post" in html
-    assert "A source discussing a release" in html
+    assert f"/pulse/{event.pk}?locale=en" in html
     assert f"/pulse/{event.pk}/sources" in html
     unexpected = [query["sql"] for query in queries if not query["sql"].lstrip().upper().startswith("SELECT")]
     assert unexpected == []
+    detail_html = client.get(f"/pulse/{event.pk}?locale=en").content.decode()
+    assert "No saved P1 decision for this post" in detail_html
+    assert "A source discussing a release" in detail_html
     from core.models import PostEnrichmentState
     PostEnrichmentState.objects.create(post=post, classification_error_code="classification_compressed_invalid:invalid_release_findings")
-    retried = client.get("/pulse?locale=en").content.decode()
+    retried = client.get(f"/pulse/{event.pk}?locale=en").content.decode()
     assert "P1 ran, but its answer failed validation" in retried
     assert "No saved P1 decision for this post" not in retried
 

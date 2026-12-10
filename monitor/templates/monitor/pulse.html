@@ -1,9 +1,10 @@
 {% extends 'monitor/pulse_base.html' %}{% load i18n static %}
 {% block page_assets %}
 {{ block.super }}
+<script src="{% static 'vendor/chartjs/chart.umd-4.4.0.min.js' %}" defer></script>
+<script src="{% static 'monitor/pulse-feed-charts.js' %}" defer></script>
 {% if chart_release_id %}
 <link rel="stylesheet" href="{% static 'monitor/single-brand-chart.css' %}">
-<script src="{% static 'vendor/chartjs/chart.umd-4.4.0.min.js' %}" defer></script>
 <script src="{% static 'monitor/single-brand-chart.js' %}" defer></script>
 {% endif %}
 {% endblock %}
@@ -17,31 +18,61 @@
   {% include 'monitor/_single_brand_chart.html' with locale=active_locale %}
 </section>
 {% endif %}
-<div class="release-list">
+{% if entries %}
+<div id="pulse-grid" class="release-list pulse-grid" data-chart-url="{% url 'general_chart' %}" data-locale="{{ active_locale }}">
 {% for entry in entries %}
-<article class="release-card" data-pulse-event="{{ entry.id }}">
-  <div class="release-top"><span class="category">{{ entry.category_label }}</span><span class="state">{{ entry.novelty_label }} · {{ entry.state_label }}</span></div>
-  <h2>{% if entry.name %}{{ entry.name }}{% else %}{% if entry.has_pulse_finding %}{% trans 'Classifier finding with no product name' %}{% elif entry.review_id %}{% trans 'Reviewed release with no product name' %}{% else %}{% trans 'Release candidate with no linked product name' %}{% endif %}{% endif %}</h2>
-  <p class="ownership">{% if entry.brand %}{{ entry.brand.name }}{% else %}{% trans 'Brand pending' %}{% endif %}{% if entry.family %}<span aria-hidden="true"> · </span>{{ entry.family.name }}{% endif %}<span aria-hidden="true"> · </span>{% for company in entry.companies %}{{ company.name }}{% if not forloop.last %} / {% endif %}{% empty %}{% trans 'Company pending' %}{% endfor %}{% if entry.companies_more %} · {% trans 'Additional ownership records' %}{% endif %}</p>
-  {% if entry.product_identity_state == 'reported' %}<p class="muted">{% trans 'Reported product identity — awaiting review' %}</p>{% elif entry.product_identity_state == 'pending' %}<p class="muted">{% trans 'Product identity pending' %}</p>{% endif %}
-  {% if entry.pending_release_note %}<p class="muted" data-pulse-pending-note>{{ entry.pending_release_note }}</p>{% endif %}
-  {% if not entry.provider_mapping_present %}<p class="muted">{% trans 'Provider identity pending' %}</p>{% endif %}
-  {% if entry.identity_conflict %}<p class="notice">{% trans 'Sources refer to competing identities.' %}</p>{% endif %}
-  {% if entry.category_conflict %}<p class="notice">{{ entry.category_conflict_label }}</p>{% endif %}
-  {% if entry.category_evidence_incomplete %}<p class="muted">{% trans 'Category evidence is incomplete.' %}</p>{% endif %}
-  <dl class="release-dates">{% if entry.timeline_date %}<div><dt>{% trans 'Supported date' %}</dt><dd>{{ entry.timeline_date|date:'Y-m-d' }}{% if entry.timeline_kind_label %} · {{ entry.timeline_kind_label }}{% endif %}</dd></div>{% endif %}<div><dt>{% trans 'Discovered' %}</dt><dd>{{ entry.discovered_label }}</dd></div>
-  {% for claim in entry.release_dates %}<div><dt>{{ claim.kind_label }}</dt><dd>{{ claim.display_value }} <span class="muted">· {{ claim.disposition_label }}</span>{% if claim.url %} <a href="{{ claim.url }}" rel="noopener noreferrer" target="_blank">{% trans 'Source' %} ↗</a>{% endif %}</dd></div>{% empty %}<div><dt>{% trans 'Release date' %}</dt><dd class="muted">{% trans 'Date pending' %}</dd></div>{% endfor %}
-  </dl>
-  {% if entry.dates_more %}<p class="muted">{% trans 'More dated evidence is saved with this discovery.' %}</p>{% endif %}
-  {% for source in entry.sources %}{% if source.post_id %}
-  <blockquote><a href="{% url 'post_detail' source.post_id %}?locale={{ active_locale }}">{{ source.label }}</a>
-    {% if source.excerpt %}<p>{{ source.excerpt }}</p>{% endif %}
-    <small>{% if source.last_finding_count != None %}{% trans 'Latest saved P1 release count for this post' %} · {{ source.last_finding_count }}{% elif source.has_attached_finding %}{% trans 'Saved release finding attached to this candidate' %}{% elif source.invalid_answer %}{% trans 'P1 ran, but its answer failed validation' %}{% else %}{% trans 'No saved P1 decision for this post' %}{% endif %}</small>
-  </blockquote>{% endif %}{% endfor %}
-  <div class="release-sources">{% if entry.can_open_chart %}<a href="{% querystring release=entry.id locale=active_locale %}#release-chart">{% trans 'View chart' %} →</a> {% endif %}<a href="{% url 'pulse_sources' entry.id %}?locale={{ active_locale }}">{% trans 'Related sources' %} <span class="count">{{ entry.sources_count }}</span> →</a></div>
+<article class="pulse-card" data-pulse-event="{{ entry.id }}">
+  <div class="card-top-meta"><span class="category">{{ entry.category_label }}</span><span class="state">{{ entry.novelty_label }} · {{ entry.state_label }}</span></div>
+  <a class="card-header-link" href="{% url 'pulse_detail' entry.id %}?locale={{ active_locale }}">
+    <div class="card-title-row">
+      <div class="card-title-group">
+        <h2 class="card-title">{% if entry.name %}{{ entry.name }}{% else %}{% if entry.has_pulse_finding %}{% trans 'Classifier finding with no product name' %}{% elif entry.review_id %}{% trans 'Reviewed release with no product name' %}{% else %}{% trans 'Release candidate with no linked product name' %}{% endif %}{% endif %}</h2>
+        {% if entry.brand_logo_url %}<img class="card-brand-logo" src="{{ entry.brand_logo_url }}" alt="{{ entry.brand.name }}" title="{{ entry.brand.name }}" loading="lazy">{% endif %}
+      </div>
+      <span class="card-open-cue" aria-hidden="true">{% trans 'Open' %} →</span>
+    </div>
+    <div class="card-identity">{% if entry.family %}<span class="id-family">{{ entry.family.name }}</span><span class="id-sep" aria-hidden="true">·</span>{% endif %}{% if entry.brand %}<span class="brand-pill">{{ entry.brand.name }}</span>{% else %}<span class="id-pending">{% trans 'Brand pending' %}</span>{% endif %}<span class="id-sep" aria-hidden="true">·</span>{% if entry.companies %}<span class="id-company">{% for company in entry.companies %}{{ company.name }}{% if not forloop.last %} / {% endif %}{% endfor %}{% if entry.companies_more %} · {% trans 'Additional ownership records' %}{% endif %}</span>{% else %}<span class="id-pending">{% trans 'Company pending' %}</span>{% endif %}</div>
+    <div class="card-dates">
+      <span class="date-chip"><span class="date-k">{% trans 'Discovered' %}</span><span class="date-v">{{ entry.discovered_label }}</span></span>
+      {% if entry.timeline_date %}<span class="date-chip"><span class="date-k">{% trans 'Supported date' %}</span><span class="date-v">{{ entry.timeline_date|date:'Y-m-d' }}{% if entry.timeline_kind_label %} · {{ entry.timeline_kind_label }}{% endif %}</span></span>{% elif entry.release_dates %}<span class="date-chip"><span class="date-k">{{ entry.release_dates.0.kind_label }}</span><span class="date-v">{{ entry.release_dates.0.display_value }}</span></span>{% else %}<span class="date-chip"><span class="date-k">{% trans 'Release date' %}</span><span class="date-v is-pending">{% trans 'Date pending' %}</span></span>{% endif %}
+    </div>
+  </a>
+  {% if entry.product_identity_state == 'reported' or entry.product_identity_state == 'pending' or not entry.provider_mapping_present or entry.identity_conflict or entry.category_conflict or entry.category_evidence_incomplete or entry.can_open_chart and entry.pending_release_note %}
+  <div class="card-flags">
+    {% if entry.product_identity_state == 'reported' %}<p class="muted">{% trans 'Reported product identity — awaiting review' %}</p>{% elif entry.product_identity_state == 'pending' %}<p class="muted">{% trans 'Product identity pending' %}</p>{% endif %}
+    {% if entry.can_open_chart and entry.pending_release_note %}<p class="muted" data-pulse-pending-note>{{ entry.pending_release_note }}</p>{% endif %}
+    {% if not entry.provider_mapping_present %}<p class="muted">{% trans 'Provider identity pending' %}</p>{% endif %}
+    {% if entry.identity_conflict %}<p class="notice">{% trans 'Sources refer to competing identities.' %}</p>{% endif %}
+    {% if entry.category_conflict %}<p class="notice">{{ entry.category_conflict_label }}</p>{% endif %}
+    {% if entry.category_evidence_incomplete %}<p class="muted">{% trans 'Category evidence is incomplete.' %}</p>{% endif %}
+  </div>
+  {% endif %}
+  {% if entry.can_open_chart %}
+  <div class="card-chart-wrap" data-chart-release="{{ entry.id }}" data-detail-url="{% url 'pulse_detail' entry.id %}?locale={{ active_locale }}">
+    <div class="card-chart-top"><span class="card-chart-axis"></span><span class="card-chart-stat"></span></div>
+    <div class="card-chart-frame">
+      <canvas role="img" aria-label="{% trans 'Observed metrics chart' %}"></canvas>
+      <div class="card-chart-loading">{% trans 'Loading chart…' %}</div>
+    </div>
+    <div class="card-legend" aria-label="{% trans 'Metric visibility' %}"></div>
+  </div>
+  {% else %}
+  <div class="card-chart-wrap">
+    <a class="card-chart-pending" href="{% url 'pulse_detail' entry.id %}?locale={{ active_locale }}">
+      <span class="pending-tag">{% trans 'Tracking pending' %}</span>
+      <strong>{% trans 'No chart series yet' %}</strong>
+      <p{% if entry.pending_release_note %} data-pulse-pending-note{% endif %}>{% if entry.pending_release_note %}{{ entry.pending_release_note }}{% else %}{% trans 'Official release date and metric sources are pending and will appear here once captured.' %}{% endif %}</p>
+    </a>
+  </div>
+  {% endif %}
+  <div class="card-footer-links">{% if entry.can_open_chart %}<a href="{% querystring release=entry.id locale=active_locale %}#release-chart">{% trans 'View chart' %} →</a>{% endif %}<a href="{% url 'pulse_sources' entry.id %}?locale={{ active_locale }}">{% trans 'Related sources' %} <span class="count">{{ entry.sources_count }}</span> →</a></div>
 </article>
-{% empty %}<section class="empty"><h2>{% trans 'No release discoveries yet' %}</h2><p class="muted">{% trans 'Saved release discoveries will appear here.' %}</p></section>{% endfor %}
+{% endfor %}
 </div>
+<span id="pulse-card-labels" hidden data-axis-pct="{% trans 'Change from reference (%)' %}" data-line-singular="{% trans 'line' %}" data-line-plural="{% trans 'lines' %}" data-no-observations="{% trans 'No observations yet' %}" data-unavailable="{% trans 'Chart unavailable' %}"></span>
+{% else %}
+<section class="empty"><h2>{% trans 'No release discoveries yet' %}</h2><p class="muted">{% trans 'Saved release discoveries will appear here.' %}</p></section>
+{% endif %}
 {% if next_url %}<nav class="pagination"><a href="{{ next_url }}" data-pulse-next>{% trans 'Older discoveries' %} →</a></nav>{% endif %}
 {% endif %}
 {% endblock %}
