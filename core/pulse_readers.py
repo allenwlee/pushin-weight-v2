@@ -1082,23 +1082,25 @@ def _evaluate_timeline_batch(cursor, *, batch_ids, ceiling):
     if not batch_ids:
         return {}
     cursor.execute("""
-      WITH dossiers AS (
-          SELECT d.id, r.id AS review_id, r.review_state, r.recorded_at AS reviewed_at,
-                 EXISTS (SELECT 1 FROM event_dossier_review_claims a
-                         JOIN event_dossier_claims c ON c.id=a.claim_id
-                         WHERE a.review_id=r.id AND a.disposition='accepted'
-                           AND starts_with(c.scope_key,'pulse-finding-v1:')) AS approved_finding
-          FROM event_dossiers d
-          LEFT JOIN LATERAL (
-              SELECT id, recorded_at, review_state FROM event_dossier_reviews
-              WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s AND __BINDING_REVIEW_SQL__
-              ORDER BY revision DESC LIMIT 1
-          ) r ON true
-          WHERE d.id = ANY(%(batch_ids)s::uuid[])
-      )
-      SELECT d.id, chosen.day, chosen.code, chosen.qualified_product
-      FROM dossiers d
-      __DATES_LATERAL_SQL__
+      SELECT id, day, code, qualified_product FROM (
+        WITH dossiers AS (
+            SELECT d.id, r.id AS review_id, r.review_state, r.recorded_at AS reviewed_at,
+                   EXISTS (SELECT 1 FROM event_dossier_review_claims a
+                           JOIN event_dossier_claims c ON c.id=a.claim_id
+                           WHERE a.review_id=r.id AND a.disposition='accepted'
+                             AND starts_with(c.scope_key,'pulse-finding-v1:')) AS approved_finding
+            FROM event_dossiers d
+            LEFT JOIN LATERAL (
+                SELECT id, recorded_at, review_state FROM event_dossier_reviews
+                WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s AND __BINDING_REVIEW_SQL__
+                ORDER BY revision DESC LIMIT 1
+            ) r ON true
+            WHERE d.id = ANY(%(batch_ids)s::uuid[])
+        )
+        SELECT d.id, chosen.day, chosen.code, chosen.qualified_product
+        FROM dossiers d
+        __DATES_LATERAL_SQL__
+      ) batch
     """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
         .replace("__DATES_LATERAL_SQL__", _TIMELINE_DATES_LATERAL_SQL),
         {"ceiling": ceiling, "batch_ids": list(batch_ids)})
@@ -1144,15 +1146,45 @@ def _timeline_page(
     with connection.cursor() as cursor:
         # Phase 1: Dated rows (only needed on page 1 or while cursor is still in dated section).
         if after is None or dated is True:
+            # Exact superset pre-filter: a dossier can only qualify chosen.day IS NOT NULL
+            # via (1) a pulse-event-identity-v1 member claim, (2) a confirmed review, or
+            # (3) a legacy non-finding/non-assertion dated claim. Excluding unreviewed
+            # classified dossiers that lack pulse-event-identity-v1 avoids scanning
+            # thousands of guaranteed-NULL dossiers before reaching the 26th dated row.
             cursor.execute("""
               SELECT id, max_day FROM (
+                WITH qualifiable AS MATERIALIZED (
+                  SELECT DISTINCT s.event_dossier_id AS id
+                  FROM event_dossier_claims c
+                  JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+                  WHERE c.extraction_version = 'pulse-event-identity-v1'
+                    AND c.recorded_at <= %(ceiling)s
+                    AND s.linked_at <= %(ceiling)s
+                  UNION
+                  SELECT DISTINCT r.event_dossier_id AS id
+                  FROM event_dossier_reviews r
+                  WHERE r.review_state = 'confirmed'
+                    AND r.recorded_at <= %(ceiling)s
+                  UNION
+                  SELECT DISTINCT s.event_dossier_id AS id
+                  FROM event_dossier_claims c
+                  JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+                  JOIN event_claim_kinds k ON k.id = c.claim_kind_id
+                  WHERE c.effective_precision IN ('day', 'datetime')
+                    AND k.code IN ('source_stated_release', 'announcement', 'release_report')
+                    AND NOT starts_with(c.scope_key, 'pulse-finding-v1:')
+                    AND NOT starts_with(c.scope_key, 'pulse-assertion-v1:')
+                    AND c.recorded_at <= %(ceiling)s
+                    AND s.linked_at <= %(ceiling)s
+                )
                 SELECT i.id,
                        MAX(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date)) AS max_day__NOVELTY_SELECT__
-                FROM event_dossier_claims c
-                JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
-                JOIN event_claim_kinds k ON k.id = c.claim_kind_id
-                JOIN event_dossiers i ON i.id = s.event_dossier_id
+                FROM qualifiable q
+                JOIN event_dossiers i ON i.id = q.id
                 JOIN event_kinds kind ON kind.id = i.event_kind_id
+                JOIN event_dossier_sources s ON s.event_dossier_id = i.id
+                JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
+                JOIN event_claim_kinds k ON k.id = c.claim_kind_id
                 WHERE c.effective_precision IN ('day', 'datetime')
                   AND k.code IN ('source_stated_release', 'announcement', 'release_report')
                   AND c.recorded_at <= %(ceiling)s
