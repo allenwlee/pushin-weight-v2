@@ -199,6 +199,11 @@ PRODUCT_REVIEW_OWNER_EMAILS = frozenset(
     for email in env.list("PRODUCT_REVIEW_OWNER_EMAILS", default=[])
     if email.strip()
 )
+OWNER_ALLOWED_EMAILS = frozenset(
+    email.strip().casefold()
+    for email in env.list("OWNER_ALLOWED_EMAILS", default=[])
+    if email.strip()
+) or PRODUCT_REVIEW_OWNER_EMAILS
 # ============================================================================
 # django-allauth — Google OAuth
 # ============================================================================

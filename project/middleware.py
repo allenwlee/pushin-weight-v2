@@ -9,12 +9,13 @@ from django.shortcuts import redirect
 
 
 class LaunchAccessMiddleware:
-    """Fail-closed public launch boundary.
+    """Fail-closed public launch boundary with owner-email enforcement.
 
-    Only public launch surfaces (/, /general/, /pulse, /chatter/, /posts/, /stories/,
-    and required public sub-APIs/auth/static paths) are accessible without login.
-    Everything else (/market/, /dashboard/..., /admin, /internal/, /feed/, /chart/,
-    /brands/, /api/v2/...) requires authentication via Google OAuth (/accounts/login/).
+    Public launch surfaces (/, /general/, /pulse, /chatter/, /market/, /posts/,
+    /stories/, and required public feed/chart/brand/auth/static paths) are open.
+    Everything else (/dashboard/..., /admin, /internal/, /spend.html, /benchmarks/,
+    /api/v2/...) requires authentication AND an email listed in
+    settings.OWNER_ALLOWED_EMAILS (403 Forbidden for non-owner accounts).
     """
 
     _PUBLIC_EXACT = frozenset(
@@ -26,6 +27,9 @@ class LaunchAccessMiddleware:
             "/pulse/",
             "/chatter",
             "/chatter/",
+            "/market",
+            "/market/",
+            "/chart.html",
             "/stories",
             "/stories/",
             "/favicon.ico",
@@ -38,6 +42,11 @@ class LaunchAccessMiddleware:
         "/general/",
         "/pulse/",
         "/chatter/",
+        "/market/",
+        "/feed/",
+        "/chart/",
+        "/brands/",
+        "/brand-chart/",
         "/posts/",
         "/stories/",
         "/locale/",
@@ -58,13 +67,19 @@ class LaunchAccessMiddleware:
         return norm.startswith(self._PUBLIC_PREFIXES)
 
     def __call__(self, request):
-        if request.user.is_authenticated or self._is_public(request.path):
+        if self._is_public(request.path):
             return self.get_response(request)
-        full_path = request.get_full_path()
-        if full_path.startswith("//"):
-            return redirect(settings.LOGIN_URL)
-        login_url = f"{settings.LOGIN_URL}?{urlencode({'next': full_path})}"
-        return redirect(login_url)
+        if not request.user.is_authenticated:
+            full_path = request.get_full_path()
+            if full_path.startswith("//"):
+                return redirect(settings.LOGIN_URL)
+            login_url = f"{settings.LOGIN_URL}?{urlencode({'next': full_path})}"
+            return redirect(login_url)
+        email = (request.user.email or "").strip().casefold()
+        allowed = getattr(settings, "OWNER_ALLOWED_EMAILS", frozenset())
+        if not allowed or email not in allowed:
+            return HttpResponseForbidden("This area is restricted to the site owner.")
+        return self.get_response(request)
 
 
 class StagingOwnerOnlyMiddleware:
