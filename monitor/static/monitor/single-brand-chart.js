@@ -18,6 +18,25 @@
   const reducedMotion = Boolean(
     window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
   );
+  const ARL_TOOLTIP = 'Reputable lab; licensing rights in process.';
+  function labelFragment(text) {
+    const frag = document.createDocumentFragment();
+    const raw = String(text || '');
+    const marker = 'AI Ranking Lab*';
+    const idx = raw.indexOf(marker);
+    if (idx < 0) { frag.append(document.createTextNode(raw)); return frag; }
+    if (idx > 0) frag.append(document.createTextNode(raw.slice(0, idx)));
+    frag.append(document.createTextNode('AI Ranking Lab'));
+    const star = document.createElement('span');
+    star.className = 'arl-note-star';
+    star.textContent = '*';
+    star.dataset.tooltip = ARL_TOOLTIP;
+    star.setAttribute('aria-label', ARL_TOOLTIP);
+    frag.append(star);
+    const rest = raw.slice(idx + marker.length);
+    if (rest) frag.append(document.createTextNode(rest));
+    return frag;
+  }
   function sourceLogoNode(source) {
     const wrap = document.createElement('span');
     wrap.style.display = 'inline-flex';
@@ -226,7 +245,7 @@
       button.setAttribute('aria-pressed', String(!hidden.has(line.key)));
       if (!visiblePoints(line).some(p => pointValue(line, p) !== null)) button.classList.add('ce-unavailable');
       const dot = document.createElement('i'); dot.style.background = lineColor(line, index);
-      button.append(dot, sourceLogoNode(line.source), document.createTextNode(`${line.label}${line.observed_dates ? '' : ` · ${lineStatus(line)}`}`));
+      button.append(dot, sourceLogoNode(line.source), labelFragment(`${line.label}${line.observed_dates ? '' : ` · ${lineStatus(line)}`}`));
       button.addEventListener('click', () => { hidden.has(line.key) ? hidden.delete(line.key) : hidden.add(line.key); draw(); });
       button.addEventListener('focus', () => { focusKey = line.key; referenceText(); });
       button.addEventListener('mouseenter', () => { focusKey = line.key; referenceText(); });

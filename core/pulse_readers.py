@@ -93,7 +93,7 @@ def _limit(value):
     return value
 
 
-def _cursor(cursor, *, kind, event_id=None):
+def _cursor(cursor, *, kind, event_id=None, feed_kind=None):
     if cursor is None:
         return None
     try:
@@ -102,11 +102,14 @@ def _cursor(cursor, *, kind, event_id=None):
         value = signing.loads(cursor, salt=_CURSOR_SALT)
         if (
             not isinstance(value, dict)
-            or set(value) - {"kind", "event_id", "ceiling", "after", "dated"}
+            or set(value) - {"kind", "event_id", "ceiling", "after", "dated", "feed_kind"}
             or ("dated" in value and (kind != "releases" or type(value["dated"]) is not bool))
             or value["kind"] != kind
             or value["event_id"] != event_id
         ):
+            raise ValueError
+        cursor_feed_kind = value.get("feed_kind", "all")
+        if kind == "releases" and feed_kind is not None and cursor_feed_kind != feed_kind:
             raise ValueError
         value["ceiling"] = datetime.fromisoformat(value["ceiling"])
         clock, identifier = value["after"]
@@ -128,7 +131,7 @@ def _cursor(cursor, *, kind, event_id=None):
         raise ValueError("Invalid Pulse cursor") from error
 
 
-def _next_cursor(*, kind, event_id, ceiling, clock, identifier, dated=None):
+def _next_cursor(*, kind, event_id, ceiling, clock, identifier, dated=None, feed_kind=None):
     return signing.dumps(
         {
             "kind": kind,
@@ -136,6 +139,7 @@ def _next_cursor(*, kind, event_id, ceiling, clock, identifier, dated=None):
             "ceiling": ceiling.isoformat(),
             "after": [clock.isoformat(), str(identifier)],
             **({"dated": dated} if dated is not None else {}),
+            **({"feed_kind": feed_kind} if feed_kind and feed_kind != "all" else {}),
         },
         salt=_CURSOR_SALT,
     )
@@ -861,7 +865,7 @@ def _identities(rows, *, cutoff):
     return products, brands, owners, companies
 
 
-def _timeline_page(*, ceiling, after, limit, dated=None):
+def _timeline_page(*, ceiling, after, limit, dated=None, feed_kind="all"):
     """Page IDs first, then load the expensive card details only for that page."""
     from django.db import connection
 
@@ -869,6 +873,39 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
     # launch onto another page. Its P2 scope follows release_chart_handoff:
     # current finding and manifest, exact Product/version, then its own assertions
     # or an independently verified history claim. Never select the archive body.
+    novelty_select = ""
+    novelty_where = ""
+    if feed_kind == "update":
+        novelty_select = """,
+                   (
+                       SELECT left(c.assertion_text, 32)
+                       FROM event_dossier_sources s
+                       JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
+                       WHERE s.event_dossier_id = i.id
+                         AND starts_with(c.scope_key, 'pulse-novelty-v1:')
+                         AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
+                         AND c.recorded_at <= %(ceiling)s
+                         AND s.linked_at <= %(ceiling)s
+                       ORDER BY c.recorded_at DESC, c.id DESC
+                       LIMIT 1
+                   ) AS latest_novelty"""
+        novelty_where = " AND latest_novelty = 'availability_update'"
+    elif feed_kind == "new":
+        novelty_select = """,
+                   (
+                       SELECT left(c.assertion_text, 32)
+                       FROM event_dossier_sources s
+                       JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
+                       WHERE s.event_dossier_id = i.id
+                         AND starts_with(c.scope_key, 'pulse-novelty-v1:')
+                         AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
+                         AND c.recorded_at <= %(ceiling)s
+                         AND s.linked_at <= %(ceiling)s
+                       ORDER BY c.recorded_at DESC, c.id DESC
+                       LIMIT 1
+                   ) AS latest_novelty"""
+        novelty_where = " AND (latest_novelty IS NULL OR latest_novelty != 'availability_update')"
+
     with connection.cursor() as cursor:
         cursor.execute("""
           SELECT id, day, code, clock, qualified_product FROM (
@@ -1034,13 +1071,17 @@ def _timeline_page(*, ceiling, after, limit, dated=None):
             )
             SELECT i.id, day, code, qualified_product,
                    CASE WHEN %(legacy)s THEN created_at ELSE coalesce(day::timestamp AT TIME ZONE 'UTC',created_at) END AS clock,
-                   (day IS NOT NULL AND NOT %(legacy)s) AS dated FROM inventory i LEFT JOIN dates ON dates.id=i.id
+                   (day IS NOT NULL AND NOT %(legacy)s) AS dated__NOVELTY_SELECT__
+            FROM inventory i LEFT JOIN dates ON dates.id=i.id
           ) timeline
-          WHERE (%(clock)s::timestamptz IS NULL OR (dated,clock,id) < (%(dated)s,%(clock)s,%(id)s::uuid))
+          WHERE (%(clock)s::timestamptz IS NULL OR (dated,clock,id) < (%(dated)s,%(clock)s,%(id)s::uuid))__NOVELTY_WHERE__
           ORDER BY dated DESC, clock DESC, id DESC LIMIT %(limit)s
-        """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews")), {"ceiling": ceiling, "clock": after[0] if after else None,
-              "id": after[1] if after else None, "limit": limit, "dated": bool(dated),
-              "legacy": after is not None and dated is None})
+        """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
+            .replace("__NOVELTY_SELECT__", novelty_select)
+            .replace("__NOVELTY_WHERE__", novelty_where),
+            {"ceiling": ceiling, "clock": after[0] if after else None,
+             "id": after[1] if after else None, "limit": limit, "dated": bool(dated),
+             "legacy": after is not None and dated is None})
         return cursor.fetchall()
 
 
@@ -1084,15 +1125,17 @@ def _access_channels(event_ids, ceiling):
     return by_event
 
 
-def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=False, include_anchor=False):
+def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=False, include_anchor=False, kind="all"):
     """One bounded canonical-discovery page; absent identity never drops a row."""
+    if kind not in {"all", "new", "update"}:
+        raise ValueError("Invalid Pulse feed filter")
     limit = _limit(limit)
-    marker = _cursor(cursor, kind="releases")
+    marker = _cursor(cursor, kind="releases", feed_kind=kind)
     ceiling = marker["ceiling"] if marker else timezone.now()
     timeline = _timeline_page(ceiling=ceiling, after=marker["after"] if marker else None, limit=limit + 1,
-                              dated=marker.get("dated") if marker else None)
+                              dated=marker.get("dated") if marker else None, feed_kind=kind)
     has_next = len(timeline) > limit
-    days = {pk: (day, kind, product) for pk, day, kind, _, product in timeline[:limit]}
+    days = {pk: (day, day_kind, product) for pk, day, day_kind, _, product in timeline[:limit]}
     rows_by_id = {
         row["id"]: row for row in _events(ceiling).filter(pk__in=days).values(
             "id",
@@ -1242,6 +1285,7 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
                 clock=clock,
                 identifier=last_id,
                 dated=dated,
+                feed_kind=kind,
             )
     result = {"entries": entries, "next_cursor": next_cursor}
     if include_anchor:

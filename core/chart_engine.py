@@ -1904,8 +1904,8 @@ def _artificial_analysis_lines(
             )
 
     specs = (
-        ("intelligence_index", "AI Ranking Lab Intelligence Index", "index"),
-        ("media_elo", "AI Ranking Lab Arena ELO", "elo"),
+        ("intelligence_index", "AI Ranking Lab* Intelligence Index", "index"),
+        ("media_elo", "AI Ranking Lab* Arena ELO", "elo"),
     )
     output = []
     for key, label, unit in specs:
@@ -2308,7 +2308,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
         "Hugging Face downloads represent the source's rolling 30-day count.",
     ]
     if aa_lines:
-        notes.append("Data: AI Ranking Lab, collected daily.")
+        notes.append("Data: AI Ranking Lab* (Reputable lab; licensing rights in process.), collected daily.")
     return {
         **({"latest_observations": latest_observations} if is_pulse else {}),
         **(

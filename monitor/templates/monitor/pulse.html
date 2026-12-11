@@ -9,7 +9,22 @@
 {% endif %}
 {% endblock %}
 {% block content %}
-<div class="page-heading"><p class="eyebrow">PULSE</p><h1>{% trans 'Release discoveries' %}</h1><p class="muted">{% trans 'Saved discoveries, newest first. Pending details remain visible.' %}</p></div>
+<div class="page-heading">
+  <p class="eyebrow">PULSE</p>
+  <div class="pulse-heading-row">
+    <div>
+      <h1>{% trans 'Release discoveries' %}</h1>
+      <p class="muted">{% trans 'Saved discoveries, newest first. Pending details remain visible.' %}</p>
+    </div>
+    {% if filter_tabs %}
+    <nav class="pulse-filter-bar" aria-label="{% trans 'Filter discoveries' %}" data-pulse-filter>
+      {% for tab in filter_tabs %}
+      <a class="pulse-filter-tab{% if tab.active %} is-active{% endif %}" href="{{ tab.url }}" data-filter-kind="{{ tab.key }}"{% if tab.active %} aria-current="page"{% endif %}>{{ tab.label }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+</div>
 {% if read_error %}<section class="notice" role="alert"><p>{{ error_message }}</p><a href="{% url 'pulse' %}?locale={{ active_locale }}">{% trans 'Latest discoveries' %}</a></section>
 {% else %}
 {% if chart_release_id %}

@@ -43,6 +43,34 @@ MEDIA_CATEGORIES = (
 )
 _PAREN_SUFFIX_RE = re.compile(r"\s*\([^)]*\)\s*$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_EDITION_SUFFIX_RE = re.compile(
+    r"(?:\s+|[-_])(?:instruct|preview|reasoning|non[\s\-]*reasoning|high|medium|low|minimal|adaptive|thinking)$",
+    re.IGNORECASE,
+)
+CREATOR_BRAND_MAP: dict[str, tuple[str, ...]] = {
+    "alibaba": ("qwen", "alibaba"),
+    "alibabacloud": ("qwen", "alibaba"),
+    "tencent": ("hunyuan", "tencent"),
+    "baidu": ("ernie", "baidu"),
+    "meta": ("llama", "meta"),
+    "bytedance": ("doubao", "bytedance"),
+    "bytedanceseed": ("doubao", "bytedance"),
+    "zhipu": ("glm", "zhipu"),
+    "zhipuai": ("glm", "zhipu"),
+    "zai": ("glm", "zhipu"),
+    "moonshot": ("moonshot_kimi", "moonshot"),
+    "moonshotai": ("moonshot_kimi", "moonshot"),
+    "minimax": ("minimax",),
+    "deepseek": ("deepseek",),
+    "google": ("google", "gemini", "gemma"),
+    "openai": ("openai",),
+    "anthropic": ("anthropic", "claude"),
+    "xai": ("xai", "grok"),
+    "mistral": ("mistral",),
+    "stepfun": ("stepfun",),
+    "meituan": ("meituan", "longcat"),
+    "xiaomi": ("xiaomi", "mimo"),
+}
 
 
 def _compact_token(value: str) -> str:
@@ -205,7 +233,13 @@ def match_product_id(
     stripped_name = _PAREN_SUFFIX_RE.sub("", name).strip()
 
     candidate_keys = []
-    for raw in (name, stripped_name, slug, slug.replace("-", " ")):
+    raw_forms = [name, stripped_name, slug, slug.replace("-", " ")]
+    for base in (stripped_name, slug.replace("-", " ")):
+        if base:
+            trimmed = _EDITION_SUFFIX_RE.sub("", base).strip(" -_/")
+            if trimmed and trimmed != base:
+                raw_forms.append(trimmed)
+    for raw in raw_forms:
         if not raw:
             continue
         norm = normalize_alias(raw)
@@ -215,25 +249,94 @@ def match_product_id(
         if compact and f"compact:{compact}" not in candidate_keys:
             candidate_keys.append(f"compact:{compact}")
 
+    creator_brands = set(CREATOR_BRAND_MAP.get(creator_compact, ()))
+    if creator_compact:
+        creator_brands.add(creator_compact)
+
+    all_known_brands = {b for brands in CREATOR_BRAND_MAP.values() for b in brands}
+
+    def _creator_compatible(pid: int, *, strict: bool) -> bool:
+        if len(creator_compact) < 3:
+            return True
+        p_brand = brand_by_product.get(pid, "")
+        p_brand_compact = _compact_token(p_brand)
+        if len(p_brand_compact) < 3:
+            return True
+        if (
+            p_brand in creator_brands
+            or p_brand_compact in creator_brands
+            or creator_compact in p_brand_compact
+            or p_brand_compact in creator_compact
+        ):
+            return True
+        if not strict:
+            # For a unique single hit, only reject when BOTH creator and product brand
+            # are known distinct vendors in CREATOR_BRAND_MAP (e.g. OpenAI vs DeepSeek).
+            return not (creator_compact in CREATOR_BRAND_MAP and p_brand in all_known_brands)
+        return False
+
     for key in candidate_keys:
         hits = by_norm.get(key)
         if not hits:
             continue
         if len(hits) == 1:
-            return next(iter(hits))
+            sole = next(iter(hits))
+            if _creator_compatible(sole, strict=False):
+                return sole
+            continue
         if len(creator_compact) >= 3:
-            narrowed = {
-                pid
-                for pid in hits
-                if len(_compact_token(brand_by_product.get(pid, ""))) >= 3
-                and (
-                    creator_compact in _compact_token(brand_by_product.get(pid, ""))
-                    or _compact_token(brand_by_product.get(pid, "")) in creator_compact
-                )
-            }
+            narrowed = {pid for pid in hits if _creator_compatible(pid, strict=True)}
             if len(narrowed) == 1:
                 return next(iter(narrowed))
     return None
+
+
+def backfill_unlinked_observations(
+    *,
+    source_ids: tuple[str, ...] = ("artificial_analysis", "opencode"),
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Match and backfill product_id on unlinked CollectionObservation rows."""
+    by_norm, brand_by_product = _build_product_lookup()
+    distinct_identifiers = list(
+        CollectionObservation.objects.filter(
+            run__job__source_id__in=source_ids,
+            product_id__isnull=True,
+        )
+        .values_list("run__job__source_id", "source_identifier")
+        .distinct()
+    )
+    identifiers_matched = 0
+    rows_updated = 0
+    for src_id, identifier in distinct_identifiers:
+        if not identifier:
+            continue
+        creator_hint = ""
+        tail = identifier
+        if "/" in identifier:
+            creator_hint, tail = identifier.split("/", 1)
+        pid = match_product_id(
+            {"name": tail, "slug": tail, "creator": creator_hint},
+            by_norm,
+            brand_by_product,
+        )
+        if pid is None:
+            continue
+        identifiers_matched += 1
+        qs = CollectionObservation.objects.filter(
+            run__job__source_id=src_id,
+            source_identifier=identifier,
+            product_id__isnull=True,
+        )
+        if dry_run:
+            rows_updated += qs.count()
+        else:
+            rows_updated += qs.update(product_id=pid)
+    return {
+        "distinct_unlinked_checked": len(distinct_identifiers),
+        "identifiers_matched": identifiers_matched,
+        "rows_updated": rows_updated,
+    }
 
 
 POLL_INTERVAL_SECONDS = 6 * 3600  # 4 sweeps/day = 40 req/day (free limit: 100/day)
@@ -310,6 +413,7 @@ def collect_artificial_analysis_snapshot(
     claim = claim_job(job.pk, typed=True, now=current)
 
     observations_written = 0
+    observations_refreshed = 0
     metric_values_written = 0
     matched_products = 0
     request_count = 0
@@ -324,12 +428,13 @@ def collect_artificial_analysis_snapshot(
         by_norm, brand_by_product = _build_product_lookup()
 
         with fenced_run(claim, now=current) as (_, run):
-            existing_by_key = dict(
-                CollectionObservation.objects.filter(
+            existing_by_key = {
+                obs_key: (obs_id, prod_id)
+                for obs_key, obs_id, prod_id in CollectionObservation.objects.filter(
                     run__job__source_id="artificial_analysis",
                     published_date=snapshot_date,
-                ).values_list("observation_key", "id")
-            )
+                ).values_list("observation_key", "id", "product_id")
+            }
             with transaction.atomic():
                 for record in records:
                     source_id_token = record["slug"] or record["aa_id"] or record["name"]
@@ -348,8 +453,17 @@ def collect_artificial_analysis_snapshot(
                             "utf-8"
                         )
                     ).hexdigest()
-                    existing_obs_id = existing_by_key.get(obs_key)
-                    if existing_obs_id is not None:
+                    existing_entry = existing_by_key.get(obs_key)
+                    if existing_entry is not None:
+                        existing_obs_id, existing_prod_id = existing_entry
+                        if existing_prod_id is None:
+                            matched_pid = match_product_id(record, by_norm, brand_by_product)
+                            if matched_pid is not None:
+                                CollectionObservation.objects.filter(
+                                    pk=existing_obs_id, product_id__isnull=True
+                                ).update(product_id=matched_pid)
+                                existing_by_key[obs_key] = (existing_obs_id, matched_pid)
+                                matched_products += 1
                         for metric_key, value in valid_metrics.items():
                             sm = metrics_by_key[metric_key]
                             MetricValue.objects.update_or_create(
@@ -360,6 +474,8 @@ def collect_artificial_analysis_snapshot(
                                     "float_value": float(value),
                                 },
                             )
+                            metric_values_written += 1
+                        observations_refreshed += 1
                         continue
 
                     matched_pid = match_product_id(record, by_norm, brand_by_product)
@@ -381,7 +497,7 @@ def collect_artificial_analysis_snapshot(
                         category_key=record["category"],
                         observation_key=obs_key,
                     )
-                    existing_by_key[obs_key] = obs.pk
+                    existing_by_key[obs_key] = (obs.pk, matched_pid)
                     observations_written += 1
 
                     for metric_key, value in valid_metrics.items():
@@ -398,7 +514,7 @@ def collect_artificial_analysis_snapshot(
             status="success",
             request_count=request_count,
             selected_count=len(records),
-            success_count=observations_written,
+            success_count=observations_written + observations_refreshed,
             typed=True,
             physical_accounting_complete=True,
             now=current,
@@ -409,7 +525,7 @@ def collect_artificial_analysis_snapshot(
             status="failed",
             request_count=request_count,
             selected_count=0,
-            success_count=observations_written,
+            success_count=0,
             error_code=type(exc).__name__,
             typed=True,
             physical_accounting_complete=True,
@@ -423,6 +539,7 @@ def collect_artificial_analysis_snapshot(
         "requests": request_count,
         "records_fetched": len(records),
         "observations_written": observations_written,
+        "observations_refreshed": observations_refreshed,
         "metric_values_written": metric_values_written,
         "matched_products": matched_products,
         "media_errors": media_errors,

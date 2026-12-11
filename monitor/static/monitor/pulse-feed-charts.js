@@ -39,6 +39,30 @@
   );
   const lineColor = (line, index) => line.color || COLORS[index % COLORS.length];
 
+  const ARL_TOOLTIP = 'Reputable lab; licensing rights in process.';
+
+  function labelFragment(text) {
+    const frag = document.createDocumentFragment();
+    const raw = String(text || '');
+    const marker = 'AI Ranking Lab*';
+    const idx = raw.indexOf(marker);
+    if (idx < 0) {
+      frag.append(document.createTextNode(raw));
+      return frag;
+    }
+    if (idx > 0) frag.append(document.createTextNode(raw.slice(0, idx)));
+    frag.append(document.createTextNode('AI Ranking Lab'));
+    const star = document.createElement('span');
+    star.className = 'arl-note-star';
+    star.textContent = '*';
+    star.dataset.tooltip = ARL_TOOLTIP;
+    star.setAttribute('aria-label', ARL_TOOLTIP);
+    frag.append(star);
+    const rest = raw.slice(idx + marker.length);
+    if (rest) frag.append(document.createTextNode(rest));
+    return frag;
+  }
+
   function sourceLogoNode(source) {
     const wrap = document.createElement('span');
     wrap.style.display = 'inline-flex';
@@ -295,7 +319,7 @@
         btn.setAttribute('aria-pressed', String(!hiddenSet.has(line.key)));
         const dot = document.createElement('i');
         dot.style.background = lineColor(line, origIdx);
-        btn.append(dot, sourceLogoNode(line.source), document.createTextNode(line.label));
+        btn.append(dot, sourceLogoNode(line.source), labelFragment(line.label));
         btn.addEventListener('click', event => {
           event.stopPropagation();
           if (hiddenSet.has(line.key)) hiddenSet.delete(line.key);

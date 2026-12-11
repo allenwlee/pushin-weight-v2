@@ -49,6 +49,23 @@ SIBLING_WINDOW = timedelta(hours=6)
 RECHECK_DELAY = timedelta(days=3)
 # Tokens such as M4, H3, V4.1, R1: a version-like shorthand that never names a Product alone.
 _BARE_TOKEN = re.compile(r"[A-Za-z]{1,2}[- ]?\d+(?:\.\d+)*[A-Za-z]?")
+# Hosted inference speed-tier suffixes (e.g. "DeepSeek V4.1 Flash Ultra Fast") that denote a
+# faster hosted serving tier of an existing base model rather than a distinct weights release.
+_HOSTED_SPEED_SUFFIX_RE = re.compile(
+    r"(?:\s+|[-_])(?:ultra[\s\-]*fast|super[\s\-]*fast|fast[\s\-]*mode|speed[\s\-]*mode)$",
+    re.IGNORECASE,
+)
+
+
+def strip_hosted_speed_suffix(name: str | None) -> str | None:
+    """Return the base offering name if ``name`` ends with a hosted speed-tier suffix, else None."""
+    cleaned = " ".join((name or "").split())
+    if not cleaned:
+        return None
+    stripped = _HOSTED_SPEED_SUFFIX_RE.sub("", cleaned).strip(" -_/")
+    if stripped and stripped.casefold() != cleaned.casefold() and len(stripped) >= 3:
+        return stripped
+    return None
 
 STAGES = ("identify", "search", "connect")
 GAP_STATES = ("filled", "fillable", "not_applicable", "blocked", "unknown")
@@ -498,6 +515,11 @@ def identify_product(
         for qual in _suffix_brand_candidates(name, brand_id=brand_id, post=post, finding=finding):
             if qual not in candidates:
                 candidates.append(qual)
+        if not finding.get("candidate_repo_id"):
+            speed_base = strip_hosted_speed_suffix(name)
+            if speed_base and speed_base not in candidates:
+                candidates.append(speed_base)
+                evidence.append(f"stripped hosted speed-tier suffix from {name!r} to {speed_base!r}")
     for candidate in candidates:
         found = lookup_identifier(
             "product",
@@ -638,14 +660,21 @@ def identify_product(
     )
 
 
-def _dossier_is_compatible(dossier, finding, brand_id):
+def _dossier_is_compatible(dossier, finding, brand_id, *, post=None):
     """True when ``dossier`` carries no conflicting version, variant, category, or company brand."""
+    from django.utils import timezone
+
     from core.models import EventDossierClaim, ProductReleaseDetail
     from core.product_release_dossiers import _read_pulse_packet
 
     wanted_version = (finding.get("version") or "").strip().casefold()
     wanted_variant = (finding.get("variant") or "").strip().casefold()
     wanted_category = finding.get("category") or None
+    wanted_novelty = finding.get("novelty") or None
+    if wanted_novelty == "availability_update" and dossier.first_seen_at is not None:
+        ref_time = getattr(post, "created_at", None) or timezone.now()
+        if abs((ref_time - dossier.first_seen_at).total_seconds()) > 72 * 3600:
+            return False
 
     if dossier.current_review_id:
         det = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).select_related("product").first()
@@ -676,6 +705,11 @@ def _dossier_is_compatible(dossier, finding, brand_id):
         other_var = (other.get("variant") or "").strip().casefold()
         other_cat = other.get("category") or None
         other_brand = other.get("brand_id") or anc.reported_brand_id or None
+        other_novelty = other.get("novelty") or None
+        if wanted_novelty == "availability_update" and other_novelty in {"new_release", "historical_release"}:
+            return False
+        if wanted_novelty in {"new_release", "historical_release"} and other_novelty == "availability_update":
+            return False
         if wanted_version and other_ver and wanted_version != other_ver:
             return False
         if wanted_variant and other_var and wanted_variant != other_var:
@@ -786,7 +820,7 @@ def find_existing_release_dossier(
                 .select_related("current_review")
                 .distinct()[:25]
             )
-            compatible = [d for d in cand_dossiers if _dossier_is_compatible(d, finding, eff_brand)]
+            compatible = [d for d in cand_dossiers if _dossier_is_compatible(d, finding, eff_brand, post=post)]
             if compatible:
                 return _pick_canonical_dossier(compatible)
 
@@ -815,7 +849,7 @@ def find_existing_release_dossier(
     from core.models import EventDossierClaim, ProductReleaseDetail
 
     for dossier in name_dossiers:
-        if not _dossier_is_compatible(dossier, finding, eff_brand):
+        if not _dossier_is_compatible(dossier, finding, eff_brand, post=post):
             continue
         names_seen = set(
             EventDossierClaim.objects.filter(

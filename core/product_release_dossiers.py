@@ -776,6 +776,7 @@ def persist_classified_release_findings(
         passages = reported_relationship_passages(post)
     keys = set()
     saved = []
+    used_in_call = set()
     revision = f"pulse-classified-findings-v1:{revision_id}"
     existing_dossiers, prior = _prior_post_findings(source, revision, findings)
     for finding in findings:
@@ -951,6 +952,30 @@ def persist_classified_release_findings(
             finding["lineage_evidence"] = sorted(
                 lineage, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             )
+        first = _pulse_assertion(assertions[0])
+        resolved_brand_id = _source_brand_id(
+            post, finding, first, multi_finding=len(findings) > 1
+        )
+        # Hosted speed-tier variants (e.g. "DeepSeek V4.1 Flash Ultra Fast") with no separate
+        # weights repo are availability updates on the existing base Product, not new products.
+        # Normalize BEFORE serializing/archiving `packet` so archive and pulse-novelty-v1 agree.
+        if (
+            finding["novelty"] == "new_release"
+            and not finding.get("candidate_repo_id")
+            and finding.get("observed_name")
+        ):
+            from core.smart_matcher import identify_product, strip_hosted_speed_suffix
+
+            speed_base = strip_hosted_speed_suffix(finding["observed_name"])
+            if speed_base:
+                base_match = identify_product(
+                    speed_base,
+                    finding={**finding, "brand_id": resolved_brand_id},
+                    post=post,
+                    allow_existing_dossier_match=True,
+                )
+                if base_match.status == "matched" and base_match.product_id is not None:
+                    finding = {**finding, "novelty": "availability_update"}
         packet = {
             "schema": "pulse-release-intake-v1",
             "source": source,
@@ -971,10 +996,6 @@ def persist_classified_release_findings(
             encoding="selected-json-canonical-v1",
             capture_kind="product_release_intake",
         )
-        first = _pulse_assertion(assertions[0])
-        resolved_brand_id = _source_brand_id(
-            post, finding, first, multi_finding=len(findings) > 1
-        )
         matches = {
             dossier_id for dossier_id, previous in prior.get(_offering_label(finding), ())
             if _compatible_source_finding(previous, finding)
@@ -985,15 +1006,17 @@ def persist_classified_release_findings(
             dossier_id, = matches
         else:
             matched_dossier_id = None
-            if finding["novelty"] == "unresolved" and finding.get("observed_name"):
-                # Non-release / secondary mentions exhaustively search existing DB records
-                # via Smart-Matcher BEFORE creating a new EventDossier.
+            if finding.get("observed_name"):
+                # Search existing active compatible EventDossiers via Smart-Matcher
+                # BEFORE minting a new EventDossier so repeated posts about the same
+                # release or availability update attach as additional sources instead
+                # of spawning duplicate dossiers.
                 from core.smart_matcher import find_existing_release_dossier
 
                 matched_dossier_id = find_existing_release_dossier(
                     finding, post=post, brand_id=resolved_brand_id,
                 )
-            if matched_dossier_id is not None:
+            if matched_dossier_id is not None and matched_dossier_id not in used_in_call:
                 dossier_id = matched_dossier_id
             else:
                 dossier_id = create_dossier(
@@ -1004,6 +1027,7 @@ def persist_classified_release_findings(
                     ),
                     first_seen_at=first_seen,
                 ).pk
+        used_in_call.add(dossier_id)
         # Merges retain historical rows and copy claims to the canonical dossier.
         from core.product_release_pipeline import canonical_dossier
 

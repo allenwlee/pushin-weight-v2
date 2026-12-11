@@ -56,7 +56,7 @@ SOURCES = {
         "exact-v1",
     ),
     "artificial_analysis": (
-        "AI Ranking Lab",
+        "AI Ranking Lab*",
         "benchmark",
         "https://artificialanalysis.ai",
         "artificial-analysis-v2",

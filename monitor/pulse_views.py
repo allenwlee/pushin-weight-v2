@@ -63,8 +63,13 @@ def _shell_context(request):
     }
 
 
-def _next_url(path, cursor, locale):
-    return path + "?" + urlencode({"cursor": cursor, "locale": locale}) if cursor else ""
+def _next_url(path, cursor, locale, *, kind="all"):
+    if not cursor:
+        return ""
+    params = {"cursor": cursor, "locale": locale}
+    if kind in {"new", "update"}:
+        params["kind"] = kind
+    return path + "?" + urlencode(params)
 
 
 def _instant(value):
@@ -182,12 +187,41 @@ def _prepared_pulse_page():
 def pulse(request):
     context = _shell_context(request)
     locale = context["active_locale"]
-    context.update(entries=[], read_error=False, next_url="")
+    raw_kind = (request.GET.get("kind") or "all").strip().lower()
+    feed_kind = raw_kind if raw_kind in {"all", "new", "update"} else "all"
+    pulse_path = reverse("pulse")
+    filter_tabs = [
+        {
+            "key": "all",
+            "label": _("All"),
+            "url": f"{pulse_path}?{urlencode({'locale': locale})}",
+            "active": feed_kind == "all",
+        },
+        {
+            "key": "new",
+            "label": _("New releases"),
+            "url": f"{pulse_path}?{urlencode({'kind': 'new', 'locale': locale})}",
+            "active": feed_kind == "new",
+        },
+        {
+            "key": "update",
+            "label": _("Updates"),
+            "url": f"{pulse_path}?{urlencode({'kind': 'update', 'locale': locale})}",
+            "active": feed_kind == "update",
+        },
+    ]
+    context.update(
+        entries=[],
+        read_error=False,
+        next_url="",
+        active_kind=feed_kind,
+        filter_tabs=filter_tabs,
+    )
     cursor = request.GET.get("cursor")
-    page = _prepared_pulse_page() if not cursor else None
+    page = _prepared_pulse_page() if (not cursor and feed_kind == "all") else None
     if page is None:
         try:
-            page = release_page(cursor=cursor)
+            page = release_page(cursor=cursor, kind=feed_kind)
         except ValueError:
             context.update(read_error=True, error_message=_("This page link is invalid. Open the latest discoveries."))
             return render(request, "monitor/pulse.html", context, status=400)
@@ -197,7 +231,7 @@ def pulse(request):
     context["chart_release_id"] = request.GET.get("release", "")[:64]
     logo_urls = brand_logo_urls()
     context.update(entries=[_card(row, logo_urls=logo_urls) for row in page["entries"]],
-                   next_url=_next_url(reverse("pulse"), page["next_cursor"], locale))
+                   next_url=_next_url(pulse_path, page["next_cursor"], locale, kind=feed_kind))
     return render(request, "monitor/pulse.html", context)
 
 

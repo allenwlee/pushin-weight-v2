@@ -10,6 +10,71 @@ from core.account_identity import upsert_account
 from core.models import Account, Brand, BrandCompany, CompanyAccount, Role
 from core.smart_identifier import brand_label_candidates, lookup_identifier
 
+# Parent company names (English & Chinese) that should resolve to their primary tracked
+# Brand via BrandCompany instead of minting 0-post shadow Brand rows.
+_COMPANY_NAME_TO_PRIMARY_BRAND = {
+    "alibaba": ("alibaba", "qwen"),
+    "alibabacloud": ("alibaba", "qwen"),
+    "aliyun": ("alibaba", "qwen"),
+    "阿里": ("alibaba", "qwen"),
+    "阿里巴巴": ("alibaba", "qwen"),
+    "阿里云": ("alibaba", "qwen"),
+    "tencent": ("tencent", "hunyuan"),
+    "腾讯": ("tencent", "hunyuan"),
+    "baidu": ("baidu", "ernie"),
+    "百度": ("baidu", "ernie"),
+    "meta": ("meta", "llama"),
+    "metaai": ("meta", "llama"),
+    "google": ("google", "google"),
+    "googledeepmind": ("google", "google"),
+    "deepmind": ("google", "google"),
+    "谷歌": ("google", "google"),
+    "bytedance": ("bytedance", "doubao"),
+    "字节跳动": ("bytedance", "doubao"),
+    "字节": ("bytedance", "doubao"),
+    "zhipu": ("zhipu", "glm"),
+    "zhipuai": ("zhipu", "glm"),
+    "智谱": ("zhipu", "glm"),
+    "智谱ai": ("zhipu", "glm"),
+    "moonshot": ("moonshot", "moonshot_kimi"),
+    "moonshotai": ("moonshot", "moonshot_kimi"),
+    "月之暗面": ("moonshot", "moonshot_kimi"),
+    "deepseek": ("deepseek", "deepseek"),
+    "深度求索": ("deepseek", "deepseek"),
+    "minimax": ("minimax", "minimax"),
+    "稀宇": ("minimax", "minimax"),
+    "稀宇科技": ("minimax", "minimax"),
+}
+
+
+def resolve_company_brand_alias(name: str | None) -> str | None:
+    """Resolve a parent company name or Chinese alias to an existing non-sentinel Brand pk."""
+    if not name or not isinstance(name, str):
+        return None
+    compact = "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if c.isalnum())
+    if not compact:
+        return None
+    mapping = _COMPANY_NAME_TO_PRIMARY_BRAND.get(compact)
+    if mapping:
+        company_key, preferred_brand = mapping
+        if Brand.objects.filter(pk=preferred_brand, is_sentinel=False).exists():
+            return preferred_brand
+        linked = list(
+            BrandCompany.objects.filter(
+                company_id=company_key, brand__is_sentinel=False
+            ).values_list("brand_id", flat=True)[:2]
+        )
+        if len(linked) == 1:
+            return linked[0]
+    linked = list(
+        BrandCompany.objects.filter(
+            company__nickname__iexact=compact, brand__is_sentinel=False
+        ).values_list("brand_id", flat=True)[:2]
+    )
+    if len(linked) == 1:
+        return linked[0]
+    return None
+
 
 def saved_self_replies(post, *, through=None):
     """Return a small direct thread from one native X author, in posting order."""
@@ -366,7 +431,7 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
     if not (account and attested and name and str(account.author_id or "").isdecimal()):
         if name and (finding.get("observed_name") or "").casefold() == name.casefold():
             return None
-        return known
+        return known or resolve_company_brand_alias(name)
     company_link = companies[0] if companies and companies[0].ownership_confirmed else None
     if not known and company_link:
         linked = list(BrandCompany.objects.filter(company_id=company_link.company_id)
@@ -374,6 +439,8 @@ def resolve_release_publisher(*, post, finding, verified_account=None):
         if len(linked) > 1:
             return None
         known = linked[0] if linked else None
+    if not known and name:
+        known = resolve_company_brand_alias(name)
     created = False
     if known:
         brand = Brand.objects.select_for_update().get(pk=known)
