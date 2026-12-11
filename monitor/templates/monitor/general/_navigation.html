@@ -5,7 +5,7 @@
   <nav>
     <a href="/general/?lang={{ locale }}" title="{% translate 'General' %}"><svg class="icon" aria-hidden="true"><use href="#mark-quiet"></use></svg><span class="nav-label">{% translate "General" %}</span></a>
     {% for key, panel in panels.items %}<a href="#{{ key }}" title="{{ panel.title }}"><svg class="icon" aria-hidden="true"><use href="#{{ panel.glyph }}"></use></svg><span class="nav-label">{{ panel.title }}</span></a>{% endfor %}
-    <a href="/?locale={{ locale }}" title="Pro"><span class="rail-letter" aria-hidden="true">P</span><span class="nav-label">Pro</span></a>
+    <a href="{% url 'market' %}?locale={{ locale }}" title="Pro"><span class="rail-letter" aria-hidden="true">P</span><span class="nav-label">Pro</span></a>
   </nav>
   <div class="nav-bottom">
     <details id="general-settings"><summary title="{% translate 'Settings' %}"><span class="rail-letter" aria-hidden="true">⚙</span><span class="nav-label">{% translate "Settings" %}</span></summary><div class="settings-drawer">

@@ -446,7 +446,7 @@ def general(request):
             "editorial": editorial,
             "locale": locale,
             "preferences_namespace": _home_preferences_namespace(request),
-            "settings_links": _settings_links(state, request),
+            "settings_links": _settings_links(state, request, path=request.path),
             "return_path": request.get_full_path(),
             "initial_data": {
                 "state": state,

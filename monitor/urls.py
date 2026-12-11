@@ -36,7 +36,8 @@ urlpatterns = [
     path("stories/<uuid:story_id>/assets/<uuid:picture_id>/<str:variant>/", editorial_views.asset, name="editorial_asset"),
     path("api/v2/editorial-stories/", editorial_views.stories_api, name="editorial_stories_api"),
     # Pages
-    path("", views.home, name="home"),
+    path("", general_views.general, name="home"),
+    path("market/", views.home, name="market"),
     path("dashboard/each", views.dashboard_each, name="dashboard_each"),
     path("dashboard/each/chart/", views.dashboard_each_chart_json, name="dashboard_each_chart"),
     path("api/v2/dashboard/each/headline/", views.dashboard_each_headline_json, name="dashboard_each_headline"),

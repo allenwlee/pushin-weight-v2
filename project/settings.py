@@ -117,6 +117,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "project.analytics.PostHogMiddleware",
     "project.middleware.StagingOwnerOnlyMiddleware",
+    "project.middleware.LaunchAccessMiddleware",
     "project.revision.BridgewrightRevisionMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     # django-allauth

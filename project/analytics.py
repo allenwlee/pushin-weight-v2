@@ -140,7 +140,7 @@ class PostHogMiddleware:
         if (
             not configuration
             or not match
-            or match.url_name not in {"home", "brand_home"}
+            or match.url_name not in {"home", "general", "market", "brand_home"}
             or request.method != "GET"
             or response.status_code != 200
             or response.streaming
