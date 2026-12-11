@@ -76,6 +76,8 @@ def _client_get_as_probe(client: Client, path: str) -> tuple[HttpProbeResponse, 
 @pytest.fixture
 def dirty_state_chart_env():
     now = datetime.now(UTC).replace(minute=30, second=0, microsecond=0)
+    utc_midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_created_at = max(now - timedelta(hours=2), utc_midnight + timedelta(minutes=10))
     brand, _ = Brand.objects.update_or_create(
         nickname="llama",
         defaults={
@@ -97,18 +99,18 @@ def dirty_state_chart_env():
     ProductLabelKey.objects.get_or_create(key="product_request")
 
     # Seed posts across 1d, 7d, 30d, and 365d horizons.
-    ages = (
-        ("2h", timedelta(hours=2)),
-        ("2d", timedelta(days=2)),
-        ("14d", timedelta(days=14)),
-        ("25d", timedelta(days=25)),
-        ("180d", timedelta(days=180)),
+    created_by_label = (
+        ("2h", today_created_at),
+        ("2d", now - timedelta(days=2)),
+        ("14d", now - timedelta(days=14)),
+        ("25d", now - timedelta(days=25)),
+        ("180d", now - timedelta(days=180)),
     )
     posts: dict[str, Post] = {}
-    for label, age in ages:
+    for label, created_at in created_by_label:
         post = Post.objects.create(
             tweet_id=f"dirty-net-{label}",
-            created_at=now - age,
+            created_at=created_at,
             text=f"Llama update {label}",
             lang="en",
             lang_detected="en",
@@ -154,6 +156,7 @@ def dirty_state_chart_env():
     with (
         override_settings(
             OLLIJA_STAGING_MODE=False,
+            SECURE_SSL_REDIRECT=False,
             PREPARED_READER_HOME_ENABLED=False,
             PREPARED_READER_EACH_ENABLED=False,
             STORAGES={
@@ -197,6 +200,8 @@ def test_home_counts_dirty_bucket_overlay_matches_exact_counts_for_flags_and_del
 ):
     _, brand, posts = dirty_state_chart_env
     now = datetime.now(UTC).replace(minute=30, second=0, microsecond=0)
+    utc_midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_created_at = max(now - timedelta(hours=2), utc_midnight + timedelta(minutes=10))
     start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=364)
 
     # Also add an unsanctioned flag on the 25d post and verify both flags + all-posts parity.
@@ -376,19 +381,69 @@ def test_home_chart_and_feed_survive_historical_dirty_touch_with_monotonic_total
 
 
 def test_each_chart_windows_and_sibling_tabs_survive_historical_dirty_touch(
-    dirty_state_chart_env,
+    dirty_state_chart_env, settings
 ):
+    from django.contrib.auth import get_user_model
+    from scripts.probes.public_surface_canary import CanaryCheck
+
     client, _, _ = dirty_state_chart_env
+    settings.OWNER_ALLOWED_EMAILS = frozenset({"allen@quantma.com"})
+    owner = get_user_model().objects.create_user(
+        username="each_owner_probe", email="allen@quantma.com", password="pw"
+    )
+    client.force_login(owner)
     sentiment_totals: dict[int, int] = {}
 
-    for check_name in (
-        "each_chart_sentiment_7d",
-        "each_chart_sentiment_30d",
-        "each_chart_sentiment_365d",
-        "each_chart_post_types_7d",
-        "each_chart_product_labels_7d",
-    ):
-        check = _canary_by_name(check_name)
+    each_checks = (
+        CanaryCheck(
+            name="each_chart_sentiment_7d",
+            route_name="dashboard_each_chart",
+            path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=7&locale=en&tz=Asia%2FTokyo",
+            kind="json",
+            max_ms=12000,
+            required_json_keys=("brand", "days", "entries", "granularity"),
+            forbidden_json_keys=("error",),
+        ),
+        CanaryCheck(
+            name="each_chart_sentiment_30d",
+            route_name="dashboard_each_chart",
+            path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=30&locale=en&tz=Asia%2FTokyo",
+            kind="json",
+            max_ms=12000,
+            required_json_keys=("brand", "days", "entries", "granularity"),
+            forbidden_json_keys=("error",),
+        ),
+        CanaryCheck(
+            name="each_chart_sentiment_365d",
+            route_name="dashboard_each_chart",
+            path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=365&locale=en&tz=Asia%2FTokyo",
+            kind="json",
+            max_ms=12000,
+            required_json_keys=("brand", "days", "entries", "granularity"),
+            forbidden_json_keys=("error",),
+        ),
+        CanaryCheck(
+            name="each_chart_post_types_7d",
+            route_name="dashboard_each_chart",
+            path="/dashboard/each/chart/?brand=llama&tab=post_types&window=7&locale=en&tz=Asia%2FTokyo",
+            kind="json",
+            max_ms=12000,
+            required_json_keys=("brand", "days", "entries", "granularity"),
+            forbidden_json_keys=("error",),
+        ),
+        CanaryCheck(
+            name="each_chart_product_labels_7d",
+            route_name="dashboard_each_chart",
+            path="/dashboard/each/chart/?brand=llama&tab=product_labels&window=7&locale=en&tz=Asia%2FTokyo",
+            kind="json",
+            max_ms=12000,
+            required_json_keys=("brand", "days", "entries", "granularity"),
+            forbidden_json_keys=("error",),
+        ),
+    )
+
+    for check in each_checks:
+        check_name = check.name
         probe, query_count = _client_get_as_probe(client, check.path)
         result = evaluate_response(check, probe)
         assert result.ok, f"{check.name} failed: {result.reason}"
@@ -418,3 +473,75 @@ def test_each_chart_windows_and_sibling_tabs_survive_historical_dirty_touch(
     assert sentiment_totals[365] >= 5, (
         f"Expected >=5 posts in Each 365d sentiment total, got {sentiment_totals}"
     )
+
+
+def test_each_sentiment_covering_index_and_autovacuum_tuning(dirty_state_chart_env):
+    """Verify migration 0258 covering index enables Index Only Scan and sets autovacuum."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT i.indisvalid, i.indisready, i.indislive, pg_get_indexdef(c.oid)
+            FROM pg_class c
+            JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = 'each_brand_post_facts_sentiment_cover'
+            """
+        )
+        row = cursor.fetchone()
+        assert row is not None, "each_brand_post_facts_sentiment_cover index missing"
+        assert row[:3] == (True, True, True), f"covering index not valid/ready/live: {row[:3]}"
+        indexdef = row[3]
+        for col in (
+            "brand_id",
+            "created_at",
+            "post_id",
+            "state_present",
+            "state_brand_id",
+            "state_contract_version",
+            "state_taxonomy_version",
+            "state_outcome",
+            "state_sentiment",
+            "legacy_sentiment_brand_ids",
+            "legacy_sentiment_values",
+        ):
+            assert col in indexdef, f"Column {col!r} missing from covering index: {indexdef}"
+
+        cursor.execute(
+            """
+            SELECT relname, reloptions
+            FROM pg_class
+            WHERE relname IN ('posts', 'each_brand_post_facts')
+            ORDER BY relname
+            """
+        )
+        options_by_rel = {name: set(opts or ()) for name, opts in cursor.fetchall()}
+        assert "autovacuum_vacuum_scale_factor=0.01" in options_by_rel["posts"]
+        assert "autovacuum_vacuum_threshold=2000" in options_by_rel["posts"]
+        assert "autovacuum_vacuum_scale_factor=0.02" in options_by_rel["each_brand_post_facts"]
+
+        # Verify the planner satisfies the saved-prefix sentiment scan via Index Only Scan
+        # once visibility map + stats are populated (matching production after vacuum).
+        from django.db import transaction
+
+        cursor.execute("VACUUM ANALYZE each_brand_post_facts")
+        with transaction.atomic():
+            cursor.execute("SET LOCAL enable_seqscan = off")
+            cursor.execute("SET LOCAL enable_bitmapscan = off")
+            cursor.execute(
+                """
+                EXPLAIN
+                SELECT created_at, state_present, state_brand_id,
+                       state_contract_version, state_taxonomy_version,
+                       state_outcome, state_sentiment,
+                       legacy_sentiment_brand_ids, legacy_sentiment_values
+                FROM each_brand_post_facts
+                WHERE brand_id = 'llama'
+                  AND created_at >= now() - interval '365 days'
+                  AND created_at < now()
+                  AND NOT (post_id COLLATE "C" = ANY(ARRAY['0']::text[] COLLATE "C"))
+                """
+            )
+            plan = "\n".join(r[0] for r in cursor.fetchall())
+        assert "Index Only Scan" in plan, f"Expected Index Only Scan in plan:\n{plan}"
+        assert "each_brand_post_facts_sentiment_cover" in plan, (
+            f"Expected covering index in plan:\n{plan}"
+        )

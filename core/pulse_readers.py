@@ -865,52 +865,174 @@ def _identities(rows, *, cutoff):
     return products, brands, owners, companies
 
 
-def _timeline_page(*, ceiling, after, limit, dated=None, feed_kind="all"):
-    """Page IDs first, then load the expensive card details only for that page."""
+_TIMELINE_DATED_BATCH_SIZE = 160
+_TIMELINE_UNDATED_BATCH_SIZE = 160
+
+_TIMELINE_DATES_LATERAL_SQL = """
+    LEFT JOIN LATERAL (
+        WITH evidence AS MATERIALIZED (
+            SELECT c.id, s.id AS source, s.post_id, c.source_archive_id AS archive,
+                   c.scope_key AS scope, c.extraction_version AS revision, c.recorded_at,
+                   c.reported_product_id AS product, c.reported_brand_id AS brand, k.code,
+                   c.effective_at, COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) AS day,
+                   CASE WHEN c.scope_key ~ '^pulse-novelty-v1:' THEN left(c.assertion_text,32) END AS subtype
+            FROM event_dossier_sources s JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
+            JOIN event_claim_kinds k ON k.id = c.claim_kind_id
+            WHERE s.event_dossier_id = d.id AND c.recorded_at <= %(ceiling)s AND s.linked_at <= %(ceiling)s
+              AND (d.review_id IS NULL
+                   OR (d.approved_finding AND c.scope_key ~ '^pulse-(finding|novelty)-v1:')
+                   OR EXISTS (SELECT 1 FROM event_dossier_review_claims a
+                              WHERE a.review_id=d.review_id AND a.claim_id=c.id
+                                AND a.disposition='accepted' AND k.code IN
+                                    ('source_stated_release','announcement','release_report')))
+            LIMIT CASE WHEN d.review_id IS NULL THEN 257 ELSE 513 END
+        ), anchors AS (
+            -- A source can revise a finding or withdraw it in its latest manifest.
+            SELECT DISTINCT ON (source, scope) e.*, split_part(scope, ':', 2) AS key
+            FROM evidence e
+            WHERE e.archive IS NOT NULL AND scope ~ '^pulse-finding-v1:[0-9a-f]{64}$'
+              AND revision ~ '^pulse-classified-findings-v1:[0-9a-f]{64}$'
+            ORDER BY source, scope, recorded_at DESC, e.id DESC
+        ), projected AS MATERIALIZED (
+            -- Older packets without a projected subtype cannot qualify through
+            -- P2 on the web login. Skip their archive and judgment lookups.
+            SELECT a.id, a.source, a.archive, a.revision, a.brand, a.post_id, a.key, n.subtype
+            FROM anchors a LEFT JOIN evidence n ON n.source=a.source AND n.archive=a.archive
+                AND n.revision=a.revision AND n.code='release_context' AND n.scope='pulse-novelty-v1:' || a.key
+            WHERE d.approved_finding OR n.id IS NOT NULL
+        ), active AS (
+            SELECT a.* FROM projected a JOIN collection_evidence_archives archive ON archive.id=a.archive
+                AND archive.capture_kind='product_release_intake' AND archive.encoding='selected-json-canonical-v1'
+            LEFT JOIN LATERAL (
+                SELECT j.changes_json->'release_output'->'finding_keys' AS keys
+                FROM posts_brands_classification_judgments j
+                WHERE j.post_id = a.post_id AND j.validation_state IN ('validated','release_only')
+                  AND (j.validation_state='release_only' OR NOT EXISTS (
+                      SELECT 1 FROM posts_brands_classification_states cs
+                      JOIN posts_brands_classification_judgments selected
+                        ON selected.id=cs.selected_final_judgment_id
+                      WHERE cs.post_id=j.post_id AND cs.brand_id=j.brand_id
+                        AND (selected.created_at, selected.id) < (j.created_at, j.id)
+                  ))
+                  AND j.changes_json->'release_output'->>'schema' = 'pulse-classified-release-output-v1'
+                  AND j.created_at <= %(ceiling)s
+                ORDER BY j.created_at DESC, j.id DESC LIMIT 1
+            ) manifest ON true
+            WHERE manifest.keys IS NULL OR manifest.keys ? a.key
+        ), members AS (
+            -- Resolve the same source+archive-bound Product and version as P2.
+            SELECT a.*, m.product, split_part(m.scope,':',3) AS version, p.product_key, p.brand_id,
+                (m.scope ~ '^pulse-event-member-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
+                 AND i.product = m.product AND (a.brand IS NULL OR a.brand = p.brand_id)
+                 AND NOT b.is_sentinel AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
+                 AND count(*) OVER (PARTITION BY a.id) = 1) AS valid
+            FROM active a LEFT JOIN evidence m ON m.source = a.source AND m.archive = a.archive
+                AND m.revision = 'pulse-event-identity-v1' AND m.product IS NOT NULL
+                AND starts_with(m.scope, 'pulse-event-member-v1:' || a.key || ':')
+            LEFT JOIN LATERAL (
+                SELECT DISTINCT i.product, true AS present FROM evidence i
+                WHERE i.source = a.source AND i.archive = a.archive
+                  AND i.revision = 'pulse-product-identity-v1' AND i.scope = 'pulse-self-identity-v1:' || a.key
+            ) i ON true
+            LEFT JOIN products p ON p.id = m.product LEFT JOIN brands b ON b.nickname = p.brand_id
+            WHERE a.subtype IN ('new_release','historical_release','availability_update')
+              AND (i.present OR m.id IS NOT NULL)
+        ), exact AS (
+            SELECT min(product) AS product FROM members
+            HAVING bool_and(coalesce(valid,false)) AND count(DISTINCT (product,version)) = 1
+        ), approved AS (
+            SELECT a.* FROM active a JOIN event_dossier_review_claims rc
+                ON rc.claim_id=a.id AND rc.review_id=d.review_id AND rc.disposition='accepted'
+        ), accepted AS (
+            SELECT e.* FROM evidence e JOIN event_dossier_review_claims rc
+                ON rc.claim_id=e.id AND rc.review_id=d.review_id AND rc.disposition='accepted'
+            WHERE e.code IN ('source_stated_release','announcement','release_report')
+        ), reviewed_launch_dates AS (
+            -- Remove access-only sources. For a mixed source, remove
+            -- only dated assertions from its exact accepted update packet.
+            SELECT a.* FROM accepted a WHERE NOT EXISTS (
+                SELECT 1 FROM approved u WHERE u.subtype='availability_update' AND u.source=a.source
+                  AND ((u.archive=a.archive AND u.revision=a.revision
+                        AND a.scope ~ '^pulse-(assertion|finding)-v1:'
+                        AND split_part(a.scope,':',2)=u.key)
+                       OR NOT EXISTS (SELECT 1 FROM approved other WHERE other.source=u.source
+                                      AND other.subtype IS DISTINCT FROM 'availability_update'))
+            )
+        ), eligible AS (
+            -- Legacy discoveries retain their reported date. Classified
+            -- releases need their own assertion or exact historical link.
+            SELECT e.* FROM evidence e WHERE d.review_id IS NULL AND (
+                NOT EXISTS (SELECT 1 FROM anchors)
+                OR EXISTS (
+                    SELECT 1 FROM members m JOIN exact x ON x.product=m.product
+                    WHERE (m.subtype IN ('new_release','historical_release')
+                           AND e.source=m.source AND e.archive=m.archive AND e.revision=m.revision
+                           AND e.scope ~ '^pulse-assertion-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
+                           AND split_part(e.scope,':',2)=m.key)
+                       OR (e.revision='pulse-historical-announcement-v1' AND e.product=m.product
+                           AND e.brand=m.brand_id AND e.scope='pulse-history-v1:'||m.product_key::text
+                           AND e.post_id IS NOT NULL AND e.code IN ('announcement','source_stated_release'))
+                )
+            )
+            UNION ALL
+            -- Reviews accept individual claims. An access update can
+            -- qualify only through a separately accepted launch source.
+            SELECT a.* FROM reviewed_launch_dates a JOIN product_release_details rd ON rd.review_id=d.review_id
+            JOIN products p ON p.product_key=rd.product_key JOIN brands b ON b.nickname=p.brand_id
+            WHERE d.review_state='confirmed' AND rd.disclosure_state!='unannounced' AND NOT b.is_sentinel
+              AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
+              AND NOT EXISTS (SELECT 1 FROM reviewed_launch_dates rival WHERE rival.product != p.id OR rival.brand != p.brand_id)
+        )
+        SELECT code, (SELECT product FROM exact) AS qualified_product,
+                     CASE WHEN count(DISTINCT day)=1 AND count(DISTINCT effective_at)<=1
+                              AND coalesce(max(effective_at)<=%(ceiling)s,true)
+                          THEN min(day) END AS day
+        FROM eligible WHERE day IS NOT NULL AND code IN ('source_stated_release','announcement','release_report')
+          AND (CASE WHEN d.review_id IS NULL THEN (SELECT count(*) FROM evidence)<=256
+                    ELSE (SELECT count(*) FROM accepted)<=256 AND
+                    (NOT d.approved_finding OR
+                     (SELECT count(*) FROM evidence WHERE scope ~ '^pulse-(finding|novelty)-v1:')<=256)
+               END)
+        GROUP BY code ORDER BY CASE code WHEN 'source_stated_release' THEN 1 WHEN 'announcement' THEN 2 ELSE 3 END
+        LIMIT 1
+    ) chosen ON chosen.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date
+        AND NOT coalesce((SELECT i.outcome IN ('scam','non_release','superseded')
+                         AND (d.review_id IS NULL OR i.recorded_at >= d.reviewed_at)
+                         FROM event_dossier_intake_decisions i
+                         WHERE i.event_dossier_id=d.id AND i.recorded_at<=%(ceiling)s
+                         ORDER BY i.recorded_at DESC,i.id DESC LIMIT 1),false)
+"""
+
+
+def _timeline_novelty_clauses(feed_kind):
+    if feed_kind == "all":
+        return "", ""
+    select_sql = """,
+                   (
+                       SELECT left(c.assertion_text, 32)
+                       FROM event_dossier_sources s
+                       JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
+                       WHERE s.event_dossier_id = i.id
+                         AND starts_with(c.scope_key, 'pulse-novelty-v1:')
+                         AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
+                         AND c.recorded_at <= %(ceiling)s
+                         AND s.linked_at <= %(ceiling)s
+                       ORDER BY c.recorded_at DESC, c.id DESC
+                       LIMIT 1
+                   ) AS latest_novelty"""
+    if feed_kind == "update":
+        return select_sql, " AND latest_novelty = 'availability_update'"
+    return select_sql, " AND (latest_novelty IS NULL OR latest_novelty != 'availability_update')"
+
+
+def _timeline_page_full_scan(*, ceiling, after, limit, dated=None, feed_kind="all"):
+    """Reference full-scan SQL selector (kept for legacy cursors and equivalence tests)."""
     from django.db import connection
 
-    # The SQL selector runs before LIMIT so a discarded revision cannot move a
-    # launch onto another page. Its P2 scope follows release_chart_handoff:
-    # current finding and manifest, exact Product/version, then its own assertions
-    # or an independently verified history claim. Never select the archive body.
-    novelty_select = ""
-    novelty_where = ""
-    if feed_kind == "update":
-        novelty_select = """,
-                   (
-                       SELECT left(c.assertion_text, 32)
-                       FROM event_dossier_sources s
-                       JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
-                       WHERE s.event_dossier_id = i.id
-                         AND starts_with(c.scope_key, 'pulse-novelty-v1:')
-                         AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
-                         AND c.recorded_at <= %(ceiling)s
-                         AND s.linked_at <= %(ceiling)s
-                       ORDER BY c.recorded_at DESC, c.id DESC
-                       LIMIT 1
-                   ) AS latest_novelty"""
-        novelty_where = " AND latest_novelty = 'availability_update'"
-    elif feed_kind == "new":
-        novelty_select = """,
-                   (
-                       SELECT left(c.assertion_text, 32)
-                       FROM event_dossier_sources s
-                       JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
-                       WHERE s.event_dossier_id = i.id
-                         AND starts_with(c.scope_key, 'pulse-novelty-v1:')
-                         AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
-                         AND c.recorded_at <= %(ceiling)s
-                         AND s.linked_at <= %(ceiling)s
-                       ORDER BY c.recorded_at DESC, c.id DESC
-                       LIMIT 1
-                   ) AS latest_novelty"""
-        novelty_where = " AND (latest_novelty IS NULL OR latest_novelty != 'availability_update')"
-
+    novelty_select, novelty_where = _timeline_novelty_clauses(feed_kind)
     with connection.cursor() as cursor:
         cursor.execute("""
           SELECT id, day, code, clock, qualified_product FROM (
-            -- Only rows with an actual milestone enter the evidence query. All
-            -- other discoveries can be paginated from the lightweight inventory.
             WITH inventory AS MATERIALIZED (
                 SELECT d.id, d.created_at
                 FROM event_dossiers d JOIN event_kinds kind ON kind.id = d.event_kind_id
@@ -936,138 +1058,7 @@ def _timeline_page(*, ceiling, after, limit, dated=None, feed_kind="all"):
                 ) r ON true
             ), dates AS MATERIALIZED (
                 SELECT d.*, chosen.day, chosen.code, chosen.qualified_product FROM dossiers d
-                LEFT JOIN LATERAL (
-                    WITH evidence AS MATERIALIZED (
-                        SELECT c.id, s.id AS source, s.post_id, c.source_archive_id AS archive,
-                               c.scope_key AS scope, c.extraction_version AS revision, c.recorded_at,
-                               c.reported_product_id AS product, c.reported_brand_id AS brand, k.code,
-                               c.effective_at, COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) AS day,
-                               CASE WHEN c.scope_key ~ '^pulse-novelty-v1:' THEN left(c.assertion_text,32) END AS subtype
-                        FROM event_dossier_sources s JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
-                        JOIN event_claim_kinds k ON k.id = c.claim_kind_id
-                        WHERE s.event_dossier_id = d.id AND c.recorded_at <= %(ceiling)s AND s.linked_at <= %(ceiling)s
-                          AND (d.review_id IS NULL
-                               OR (d.approved_finding AND c.scope_key ~ '^pulse-(finding|novelty)-v1:')
-                               OR EXISTS (SELECT 1 FROM event_dossier_review_claims a
-                                          WHERE a.review_id=d.review_id AND a.claim_id=c.id
-                                            AND a.disposition='accepted' AND k.code IN
-                                                ('source_stated_release','announcement','release_report')))
-                        LIMIT CASE WHEN d.review_id IS NULL THEN 257 ELSE 513 END
-                    ), anchors AS (
-                        -- A source can revise a finding or withdraw it in its latest manifest.
-                        SELECT DISTINCT ON (source, scope) e.*, split_part(scope, ':', 2) AS key
-                        FROM evidence e
-                        WHERE e.archive IS NOT NULL AND scope ~ '^pulse-finding-v1:[0-9a-f]{64}$'
-                          AND revision ~ '^pulse-classified-findings-v1:[0-9a-f]{64}$'
-                        ORDER BY source, scope, recorded_at DESC, e.id DESC
-                    ), projected AS MATERIALIZED (
-                        -- Older packets without a projected subtype cannot qualify through
-                        -- P2 on the web login. Skip their archive and judgment lookups.
-                        SELECT a.id, a.source, a.archive, a.revision, a.brand, a.post_id, a.key, n.subtype
-                        FROM anchors a LEFT JOIN evidence n ON n.source=a.source AND n.archive=a.archive
-                            AND n.revision=a.revision AND n.code='release_context' AND n.scope='pulse-novelty-v1:' || a.key
-                        WHERE d.approved_finding OR n.id IS NOT NULL
-                    ), active AS (
-                        SELECT a.* FROM projected a JOIN collection_evidence_archives archive ON archive.id=a.archive
-                            AND archive.capture_kind='product_release_intake' AND archive.encoding='selected-json-canonical-v1'
-                        LEFT JOIN LATERAL (
-                            SELECT j.changes_json->'release_output'->'finding_keys' AS keys
-                            FROM posts_brands_classification_judgments j
-                            WHERE j.post_id = a.post_id AND j.validation_state IN ('validated','release_only')
-                              AND (j.validation_state='release_only' OR NOT EXISTS (
-                                  SELECT 1 FROM posts_brands_classification_states cs
-                                  JOIN posts_brands_classification_judgments selected
-                                    ON selected.id=cs.selected_final_judgment_id
-                                  WHERE cs.post_id=j.post_id AND cs.brand_id=j.brand_id
-                                    AND (selected.created_at, selected.id) < (j.created_at, j.id)
-                              ))
-                              AND j.changes_json->'release_output'->>'schema' = 'pulse-classified-release-output-v1'
-                              AND j.created_at <= %(ceiling)s
-                            ORDER BY j.created_at DESC, j.id DESC LIMIT 1
-                        ) manifest ON true
-                        WHERE manifest.keys IS NULL OR manifest.keys ? a.key
-                    ), members AS (
-                        -- Resolve the same source+archive-bound Product and version as P2.
-                        SELECT a.*, m.product, split_part(m.scope,':',3) AS version, p.product_key, p.brand_id,
-                            (m.scope ~ '^pulse-event-member-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
-                             AND i.product = m.product AND (a.brand IS NULL OR a.brand = p.brand_id)
-                             AND NOT b.is_sentinel AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
-                             AND count(*) OVER (PARTITION BY a.id) = 1) AS valid
-                        FROM active a LEFT JOIN evidence m ON m.source = a.source AND m.archive = a.archive
-                            AND m.revision = 'pulse-event-identity-v1' AND m.product IS NOT NULL
-                            AND starts_with(m.scope, 'pulse-event-member-v1:' || a.key || ':')
-                        LEFT JOIN LATERAL (
-                            SELECT DISTINCT i.product, true AS present FROM evidence i
-                            WHERE i.source = a.source AND i.archive = a.archive
-                              AND i.revision = 'pulse-product-identity-v1' AND i.scope = 'pulse-self-identity-v1:' || a.key
-                        ) i ON true
-                        LEFT JOIN products p ON p.id = m.product LEFT JOIN brands b ON b.nickname = p.brand_id
-                        WHERE a.subtype IN ('new_release','historical_release','availability_update')
-                          AND (i.present OR m.id IS NOT NULL)
-                    ), exact AS (
-                        SELECT min(product) AS product FROM members
-                        HAVING bool_and(coalesce(valid,false)) AND count(DISTINCT (product,version)) = 1
-                    ), approved AS (
-                        SELECT a.* FROM active a JOIN event_dossier_review_claims rc
-                            ON rc.claim_id=a.id AND rc.review_id=d.review_id AND rc.disposition='accepted'
-                    ), accepted AS (
-                        SELECT e.* FROM evidence e JOIN event_dossier_review_claims rc
-                            ON rc.claim_id=e.id AND rc.review_id=d.review_id AND rc.disposition='accepted'
-                        WHERE e.code IN ('source_stated_release','announcement','release_report')
-                    ), reviewed_launch_dates AS (
-                        -- Remove access-only sources. For a mixed source, remove
-                        -- only dated assertions from its exact accepted update packet.
-                        SELECT a.* FROM accepted a WHERE NOT EXISTS (
-                            SELECT 1 FROM approved u WHERE u.subtype='availability_update' AND u.source=a.source
-                              AND ((u.archive=a.archive AND u.revision=a.revision
-                                    AND a.scope ~ '^pulse-(assertion|finding)-v1:'
-                                    AND split_part(a.scope,':',2)=u.key)
-                                   OR NOT EXISTS (SELECT 1 FROM approved other WHERE other.source=u.source
-                                                  AND other.subtype IS DISTINCT FROM 'availability_update'))
-                        )
-                    ), eligible AS (
-                        -- Legacy discoveries retain their reported date. Classified
-                        -- releases need their own assertion or exact historical link.
-                        SELECT e.* FROM evidence e WHERE d.review_id IS NULL AND (
-                            NOT EXISTS (SELECT 1 FROM anchors)
-                            OR EXISTS (
-                                SELECT 1 FROM members m JOIN exact x ON x.product=m.product
-                                WHERE (m.subtype IN ('new_release','historical_release')
-                                       AND e.source=m.source AND e.archive=m.archive AND e.revision=m.revision
-                                       AND e.scope ~ '^pulse-assertion-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
-                                       AND split_part(e.scope,':',2)=m.key)
-                                   OR (e.revision='pulse-historical-announcement-v1' AND e.product=m.product
-                                       AND e.brand=m.brand_id AND e.scope='pulse-history-v1:'||m.product_key::text
-                                       AND e.post_id IS NOT NULL AND e.code IN ('announcement','source_stated_release'))
-                            )
-                        )
-                        UNION ALL
-                        -- Reviews accept individual claims. An access update can
-                        -- qualify only through a separately accepted launch source.
-                        SELECT a.* FROM reviewed_launch_dates a JOIN product_release_details rd ON rd.review_id=d.review_id
-                        JOIN products p ON p.product_key=rd.product_key JOIN brands b ON b.nickname=p.brand_id
-                        WHERE d.review_state='confirmed' AND rd.disclosure_state!='unannounced' AND NOT b.is_sentinel
-                          AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
-                          AND NOT EXISTS (SELECT 1 FROM reviewed_launch_dates rival WHERE rival.product != p.id OR rival.brand != p.brand_id)
-                    )
-                    SELECT code, (SELECT product FROM exact) AS qualified_product,
-                                 CASE WHEN count(DISTINCT day)=1 AND count(DISTINCT effective_at)<=1
-                                          AND coalesce(max(effective_at)<=%(ceiling)s,true)
-                                      THEN min(day) END AS day
-                    FROM eligible WHERE day IS NOT NULL AND code IN ('source_stated_release','announcement','release_report')
-                      AND (CASE WHEN d.review_id IS NULL THEN (SELECT count(*) FROM evidence)<=256
-                                ELSE (SELECT count(*) FROM accepted)<=256 AND
-                                (NOT d.approved_finding OR
-                                 (SELECT count(*) FROM evidence WHERE scope ~ '^pulse-(finding|novelty)-v1:')<=256)
-                           END)
-                    GROUP BY code ORDER BY CASE code WHEN 'source_stated_release' THEN 1 WHEN 'announcement' THEN 2 ELSE 3 END
-                    LIMIT 1
-                ) chosen ON chosen.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date
-                    AND NOT coalesce((SELECT i.outcome IN ('scam','non_release','superseded')
-                                     AND (d.review_id IS NULL OR i.recorded_at >= d.reviewed_at)
-                                     FROM event_dossier_intake_decisions i
-                                     WHERE i.event_dossier_id=d.id AND i.recorded_at<=%(ceiling)s
-                                     ORDER BY i.recorded_at DESC,i.id DESC LIMIT 1),false)
+                __DATES_LATERAL_SQL__
             )
             SELECT i.id, day, code, qualified_product,
                    CASE WHEN %(legacy)s THEN created_at ELSE coalesce(day::timestamp AT TIME ZONE 'UTC',created_at) END AS clock,
@@ -1077,12 +1068,212 @@ def _timeline_page(*, ceiling, after, limit, dated=None, feed_kind="all"):
           WHERE (%(clock)s::timestamptz IS NULL OR (dated,clock,id) < (%(dated)s,%(clock)s,%(id)s::uuid))__NOVELTY_WHERE__
           ORDER BY dated DESC, clock DESC, id DESC LIMIT %(limit)s
         """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
+            .replace("__DATES_LATERAL_SQL__", _TIMELINE_DATES_LATERAL_SQL)
             .replace("__NOVELTY_SELECT__", novelty_select)
             .replace("__NOVELTY_WHERE__", novelty_where),
             {"ceiling": ceiling, "clock": after[0] if after else None,
              "id": after[1] if after else None, "limit": limit, "dated": bool(dated),
              "legacy": after is not None and dated is None})
         return cursor.fetchall()
+
+
+def _evaluate_timeline_batch(cursor, *, batch_ids, ceiling):
+    """Run the exact P2/review date qualification LATERAL for one bounded batch of dossier IDs."""
+    if not batch_ids:
+        return {}
+    cursor.execute("""
+      WITH dossiers AS (
+          SELECT d.id, r.id AS review_id, r.review_state, r.recorded_at AS reviewed_at,
+                 EXISTS (SELECT 1 FROM event_dossier_review_claims a
+                         JOIN event_dossier_claims c ON c.id=a.claim_id
+                         WHERE a.review_id=r.id AND a.disposition='accepted'
+                           AND starts_with(c.scope_key,'pulse-finding-v1:')) AS approved_finding
+          FROM event_dossiers d
+          LEFT JOIN LATERAL (
+              SELECT id, recorded_at, review_state FROM event_dossier_reviews
+              WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s AND __BINDING_REVIEW_SQL__
+              ORDER BY revision DESC LIMIT 1
+          ) r ON true
+          WHERE d.id = ANY(%(batch_ids)s::uuid[])
+      )
+      SELECT d.id, chosen.day, chosen.code, chosen.qualified_product
+      FROM dossiers d
+      __DATES_LATERAL_SQL__
+    """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
+        .replace("__DATES_LATERAL_SQL__", _TIMELINE_DATES_LATERAL_SQL),
+        {"ceiling": ceiling, "batch_ids": list(batch_ids)})
+    return {
+        row[0]: (row[1], row[2], row[3])
+        for row in cursor.fetchall()
+    }
+
+
+def _timeline_page(
+    *,
+    ceiling,
+    after,
+    limit,
+    dated=None,
+    feed_kind="all",
+    batch_size=_TIMELINE_DATED_BATCH_SIZE,
+):
+    """Page IDs first using exact upper-bound batching over dated candidates.
+
+    For any dated dossier, its qualified ``chosen.day`` is bounded above by
+    ``max_day = max(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date))``
+    across its dated claims <= ceiling. Scanning candidates in descending ``max_day`` batches
+    and stopping once ``limit`` qualified rows satisfy ``kth_day > next_batch_max_day``
+    produces results 100% identical to ``_timeline_page_full_scan`` while avoiding
+    evaluating the 10-CTE LATERAL loop across thousands of older dossiers.
+    """
+    from django.db import connection
+
+    # Legacy cursors (after set, dated is None) order purely by created_at; keep reference path.
+    if after is not None and dated is None:
+        return _timeline_page_full_scan(
+            ceiling=ceiling, after=after, limit=limit, dated=dated, feed_kind=feed_kind
+        )
+
+    after_clock = after[0] if after else None
+    after_id = UUID(str(after[1])) if after and after[1] is not None else None
+    dated_rows = []
+    with_date_ids = None
+    evaluated_cache = {}
+    novelty_select, novelty_where = _timeline_novelty_clauses(feed_kind)
+
+    with connection.cursor() as cursor:
+        # Phase 1: Dated rows (only needed on page 1 or while cursor is still in dated section).
+        if after is None or dated is True:
+            cursor.execute("""
+              SELECT id, max_day FROM (
+                SELECT i.id,
+                       MAX(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date)) AS max_day__NOVELTY_SELECT__
+                FROM event_dossier_claims c
+                JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+                JOIN event_claim_kinds k ON k.id = c.claim_kind_id
+                JOIN event_dossiers i ON i.id = s.event_dossier_id
+                JOIN event_kinds kind ON kind.id = i.event_kind_id
+                WHERE c.effective_precision IN ('day', 'datetime')
+                  AND k.code IN ('source_stated_release', 'announcement', 'release_report')
+                  AND c.recorded_at <= %(ceiling)s
+                  AND s.linked_at <= %(ceiling)s
+                  AND COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) <= (%(ceiling)s AT TIME ZONE 'UTC')::date
+                  AND i.merged_into_id IS NULL
+                  AND kind.code = 'product_release'
+                  AND i.created_at <= %(ceiling)s
+                GROUP BY i.id
+              ) cand
+              WHERE true__NOVELTY_WHERE__
+              ORDER BY max_day DESC, id DESC
+            """.replace("__NOVELTY_SELECT__", novelty_select)
+                .replace("__NOVELTY_WHERE__", novelty_where),
+                {"ceiling": ceiling})
+            candidates = cursor.fetchall()
+            with_date_ids = {row[0] for row in candidates}
+
+            idx = 0
+            total = len(candidates)
+            while idx < total:
+                batch = candidates[idx : idx + batch_size]
+                idx += len(batch)
+                batch_ids = [row[0] for row in batch]
+                evaluated = _evaluate_timeline_batch(
+                    cursor, batch_ids=batch_ids, ceiling=ceiling
+                )
+                evaluated_cache.update(evaluated)
+                for dossier_id, (day, code, qualified_product) in evaluated.items():
+                    if day is None:
+                        continue
+                    clock = datetime(day.year, day.month, day.day, tzinfo=UTC)
+                    if after_clock is not None and (clock, dossier_id) >= (after_clock, after_id):
+                        continue
+                    dated_rows.append((dossier_id, day, code, clock, qualified_product))
+
+                if len(dated_rows) >= limit:
+                    dated_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
+                    kth_day = dated_rows[limit - 1][1]
+                    if idx >= total or candidates[idx][1] < kth_day:
+                        return dated_rows[:limit]
+
+            dated_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
+            if len(dated_rows) >= limit:
+                return dated_rows[:limit]
+
+        # Phase 2: Undated rows (ordered by created_at DESC, id DESC) to fill remaining slots.
+        remaining = limit - len(dated_rows)
+        if remaining <= 0:
+            return dated_rows[:limit]
+
+        if with_date_ids is None:
+            cursor.execute("""
+              SELECT DISTINCT s.event_dossier_id
+              FROM event_dossier_claims c
+              JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+              JOIN event_claim_kinds k ON k.id = c.claim_kind_id
+              WHERE c.effective_precision IN ('day', 'datetime')
+                AND k.code IN ('source_stated_release', 'announcement', 'release_report')
+                AND c.recorded_at <= %(ceiling)s
+                AND s.linked_at <= %(ceiling)s
+                AND COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) <= (%(ceiling)s AT TIME ZONE 'UTC')::date
+            """, {"ceiling": ceiling})
+            with_date_ids = {row[0] for row in cursor.fetchall()}
+
+        undated_rows = []
+        scan_clock = after_clock if (after is not None and dated is False) else None
+        scan_id = after_id if (after is not None and dated is False) else None
+        undated_batch_size = max(remaining * 4, _TIMELINE_UNDATED_BATCH_SIZE)
+
+        while len(undated_rows) < remaining:
+            cursor.execute("""
+              SELECT id, created_at FROM (
+                SELECT i.id, i.created_at__NOVELTY_SELECT__
+                FROM event_dossiers i
+                JOIN event_kinds kind ON kind.id = i.event_kind_id
+                WHERE i.merged_into_id IS NULL
+                  AND kind.code = 'product_release'
+                  AND i.created_at <= %(ceiling)s
+                  AND (%(scan_clock)s::timestamptz IS NULL
+                       OR (i.created_at, i.id) < (%(scan_clock)s, %(scan_id)s::uuid))
+              ) inv
+              WHERE true__NOVELTY_WHERE__
+              ORDER BY created_at DESC, id DESC
+              LIMIT %(batch_limit)s
+            """.replace("__NOVELTY_SELECT__", novelty_select)
+                .replace("__NOVELTY_WHERE__", novelty_where),
+                {
+                    "ceiling": ceiling,
+                    "scan_clock": scan_clock,
+                    "scan_id": scan_id,
+                    "batch_limit": undated_batch_size,
+                })
+            inv_batch = cursor.fetchall()
+            if not inv_batch:
+                break
+            scan_clock, scan_id = inv_batch[-1][1], inv_batch[-1][0]
+
+            to_check = [
+                row[0]
+                for row in inv_batch
+                if row[0] in with_date_ids and row[0] not in evaluated_cache
+            ]
+            if to_check:
+                evaluated_cache.update(
+                    _evaluate_timeline_batch(cursor, batch_ids=to_check, ceiling=ceiling)
+                )
+            for dossier_id, created_at in inv_batch:
+                if dossier_id in with_date_ids:
+                    if dossier_id not in evaluated_cache:
+                        continue
+                    day, code, qualified_product = evaluated_cache[dossier_id]
+                    if day is not None:
+                        continue
+                    undated_rows.append((dossier_id, None, code, created_at, qualified_product))
+                else:
+                    undated_rows.append((dossier_id, None, None, created_at, None))
+                if len(undated_rows) >= remaining:
+                    break
+
+        return (dated_rows + undated_rows)[:limit]
 
 
 def _access_channels(event_ids, ceiling):

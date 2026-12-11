@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from django.urls import URLPattern
 
 from monitor import urls as monitor_urls
@@ -61,7 +62,6 @@ def test_canary_check_names_are_unique_and_cover_long_chart_windows():
 
     home_html_paths = {c.path for c in CANARY_CHECKS if c.route_name == "chart_html"}
     home_json_paths = {c.path for c in CANARY_CHECKS if c.route_name == "chart"}
-    each_paths = {c.path for c in CANARY_CHECKS if c.route_name == "dashboard_each_chart"}
 
     for window in (1, 7, 30, 365):
         assert any(f"window={window}&" in p for p in home_html_paths), (
@@ -70,11 +70,70 @@ def test_canary_check_names_are_unique_and_cover_long_chart_windows():
         assert any(f"window={window}&" in p for p in home_json_paths), (
             f"chart JSON canary missing window={window}"
         )
-    for window in (7, 30, 365):
-        assert any(f"window={window}&" in p for p in each_paths), (
-            f"dashboard_each_chart canary missing window={window}"
-        )
-    for tab in ("sentiment", "post_types", "product_labels"):
-        assert any(f"tab={tab}&" in p for p in each_paths), (
-            f"dashboard_each_chart canary missing sibling tab={tab}"
-        )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.requires_postgres
+def test_all_html_canary_checks_render_matching_markers(monkeypatch):
+    """Render every HTML canary route via Django Client and validate with evaluate_response().
+
+    Catches template class/ID renames (like pulse.html changing release-list) in CI
+    before merge instead of waking the on-call canary after deploy.
+    """
+    from datetime import UTC, datetime
+
+    from django.test import Client, override_settings
+
+    from core.models import Brand, EventDossier, EventKind
+    from scripts.probes.public_surface_canary import HttpProbeResponse, evaluate_response
+
+    monkeypatch.setenv("EDITORIAL_PUBLIC_ENABLED", "true")
+
+    Brand.objects.update_or_create(
+        nickname="llama",
+        defaults={
+            "display_name": "Llama",
+            "display_name_en": "Llama",
+            "display_name_zh_cn": "Llama",
+            "accent_color": "#0089f4",
+        },
+    )
+    release_kind, _ = EventKind.objects.get_or_create(
+        code="product_release",
+        defaults={"display_name": "Product Release"},
+    )
+    EventDossier.objects.create(
+        event_kind_reference=release_kind,
+        identity_key="a" * 64,
+        first_seen_at=datetime.now(UTC),
+    )
+
+    html_checks = [check for check in CANARY_CHECKS if check.kind == "html"]
+    assert html_checks, "Expected at least one HTML canary check"
+
+    with override_settings(
+        ALLOWED_HOSTS=["testserver", "localhost", "127.0.0.1"],
+        SECURE_SSL_REDIRECT=False,
+        OLLIJA_STAGING_MODE=False,
+        PREPARED_READER_HOME_ENABLED=False,
+        PREPARED_READER_EACH_ENABLED=False,
+        STORAGES={
+            "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+            "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+        },
+    ):
+        for check in html_checks:
+            response = Client().get(check.path, follow=True)
+            final_path = response.redirect_chain[-1][0] if response.redirect_chain else check.path
+            probe = HttpProbeResponse(
+                status=response.status_code,
+                elapsed_ms=50,
+                content_type=response.headers.get("Content-Type", ""),
+                final_url=f"http://127.0.0.1{final_path}",
+                body=response.content.decode("utf-8", "replace"),
+            )
+            result = evaluate_response(check, probe)
+            assert result.ok, (
+                f"HTML canary check {check.name!r} ({check.path}) failed against live Django "
+                f"template rendering: {result.reason}. Update either the template or CANARY_CHECKS."
+            )

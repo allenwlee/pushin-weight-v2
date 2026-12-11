@@ -60,18 +60,12 @@ class RouteCoverageEntry:
 # newly added public route can silently escape canary monitoring.
 ROUTE_COVERAGE_REGISTRY: dict[str, RouteCoverageEntry] = {
     # --- Actively probed anonymous public routes ---
-    "home": RouteCoverageEntry("home", "canary", "Public homepage shell"),
-    "chart_html": RouteCoverageEntry("chart_html", "canary", "Homepage chart HTML partial (1/7/30/365d)"),
-    "chart": RouteCoverageEntry("chart", "canary", "Homepage chart JSON API (1/7/30/365d)"),
-    "feed": RouteCoverageEntry("feed", "canary", "Homepage feed JSON API (365d)"),
-    "dashboard_each": RouteCoverageEntry("dashboard_each", "canary", "Public Each dashboard shell"),
-    "dashboard_each_chart": RouteCoverageEntry(
-        "dashboard_each_chart", "canary", "Each chart JSON API across 7/30/365d and sibling tabs"
-    ),
-    "dashboard_each_headline": RouteCoverageEntry(
-        "dashboard_each_headline", "canary", "Each headline JSON API"
-    ),
-    "general": RouteCoverageEntry("general", "canary", "Public General page shell"),
+    "home": RouteCoverageEntry("home", "canary", "Public homepage shell (General)"),
+    "market": RouteCoverageEntry("market", "canary", "Public Market multi-brand shell"),
+    "chart_html": RouteCoverageEntry("chart_html", "canary", "Market chart HTML partial (1/7/30/365d)"),
+    "chart": RouteCoverageEntry("chart", "canary", "Market chart JSON API (1/7/30/365d)"),
+    "feed": RouteCoverageEntry("feed", "canary", "Market feed JSON API (365d)"),
+    "general": RouteCoverageEntry("general", "canary", "Public General page shell alias"),
     "general_feed": RouteCoverageEntry("general_feed", "canary", "General section feed JSON API"),
     "general_chart_products": RouteCoverageEntry(
         "general_chart_products", "canary", "General chart product search JSON API"
@@ -79,11 +73,21 @@ ROUTE_COVERAGE_REGISTRY: dict[str, RouteCoverageEntry] = {
     "chatter": RouteCoverageEntry("chatter", "canary", "Public Chatter page"),
     "pulse": RouteCoverageEntry("pulse", "canary", "Public Pulse release discoveries page"),
     "editorial_archive": RouteCoverageEntry("editorial_archive", "canary", "Public Stories archive HTML"),
-    "editorial_stories_api": RouteCoverageEntry(
-        "editorial_stories_api", "canary", "Public Stories archive JSON API"
+    # --- Explicitly documented exemptions (owner-locked, POST-only, dynamic ID, redirect) ---
+    "dashboard_each": RouteCoverageEntry(
+        "dashboard_each", "exempt", "Owner-only Each dashboard shell (OWNER_ALLOWED_EMAILS)"
     ),
-    # --- Explicitly documented exemptions (auth-gated, POST-only, dynamic ID, redirect) ---
+    "dashboard_each_chart": RouteCoverageEntry(
+        "dashboard_each_chart", "exempt", "Owner-only Each chart JSON API (OWNER_ALLOWED_EMAILS)"
+    ),
+    "dashboard_each_headline": RouteCoverageEntry(
+        "dashboard_each_headline", "exempt", "Owner-only Each headline JSON API (OWNER_ALLOWED_EMAILS)"
+    ),
+    "editorial_stories_api": RouteCoverageEntry(
+        "editorial_stories_api", "exempt", "Owner-only Stories archive JSON API (OWNER_ALLOWED_EMAILS)"
+    ),
     "pulse/": RouteCoverageEntry("pulse/", "exempt", "Legacy slash redirect to /pulse"),
+    "pulse_detail": RouteCoverageEntry("pulse_detail", "exempt", "Dynamic dossier UUID detail route"),
     "pulse_sources": RouteCoverageEntry("pulse_sources", "exempt", "Dynamic dossier UUID detail route"),
     "pulse_control": RouteCoverageEntry("pulse_control", "exempt", "Admin-only POST mutation"),
     "general_chart": RouteCoverageEntry(
@@ -152,6 +156,15 @@ CANARY_CHECKS: tuple[CanaryCheck, ...] = (
         name="home_shell",
         route_name="home",
         path="/",
+        kind="html",
+        max_ms=8000,
+        required_substrings=("data-audience", "data-nav"),
+        forbidden_substrings=(),
+    ),
+    CanaryCheck(
+        name="market_shell",
+        route_name="market",
+        path="/market/",
         kind="html",
         max_ms=8000,
         required_substrings=('data-pw-shell="v20"', "data-pw-chart"),
@@ -258,69 +271,6 @@ CANARY_CHECKS: tuple[CanaryCheck, ...] = (
         forbidden_json_keys=("error",),
     ),
     CanaryCheck(
-        name="each_shell",
-        route_name="dashboard_each",
-        path="/dashboard/each",
-        kind="html",
-        max_ms=8000,
-        required_substrings=("data-pw-shell", "<canvas"),
-        forbidden_substrings=("chart_timeout",),
-    ),
-    CanaryCheck(
-        name="each_chart_sentiment_7d",
-        route_name="dashboard_each_chart",
-        path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=7&locale=en&tz=Asia%2FTokyo",
-        kind="json",
-        max_ms=12000,
-        required_json_keys=("brand", "days", "entries", "granularity"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
-        name="each_chart_sentiment_30d",
-        route_name="dashboard_each_chart",
-        path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=30&locale=en&tz=Asia%2FTokyo",
-        kind="json",
-        max_ms=12000,
-        required_json_keys=("brand", "days", "entries", "granularity"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
-        name="each_chart_sentiment_365d",
-        route_name="dashboard_each_chart",
-        path="/dashboard/each/chart/?brand=llama&tab=sentiment&window=365&locale=en&tz=Asia%2FTokyo",
-        kind="json",
-        max_ms=12000,
-        required_json_keys=("brand", "days", "entries", "granularity"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
-        name="each_chart_post_types_7d",
-        route_name="dashboard_each_chart",
-        path="/dashboard/each/chart/?brand=llama&tab=post_types&window=7&locale=en&tz=Asia%2FTokyo",
-        kind="json",
-        max_ms=12000,
-        required_json_keys=("brand", "days", "entries", "granularity"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
-        name="each_chart_product_labels_7d",
-        route_name="dashboard_each_chart",
-        path="/dashboard/each/chart/?brand=llama&tab=product_labels&window=7&locale=en&tz=Asia%2FTokyo",
-        kind="json",
-        max_ms=12000,
-        required_json_keys=("brand", "days", "entries", "granularity"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
-        name="each_headline_7d",
-        route_name="dashboard_each_headline",
-        path="/api/v2/dashboard/each/headline/?brand=llama&window=7&locale=en",
-        kind="json",
-        max_ms=5000,
-        required_json_keys=("brand", "window_days", "html"),
-        forbidden_json_keys=("error",),
-    ),
-    CanaryCheck(
         name="general_shell",
         route_name="general",
         path="/general/",
@@ -364,7 +314,7 @@ CANARY_CHECKS: tuple[CanaryCheck, ...] = (
         path="/pulse",
         kind="html",
         max_ms=8000,
-        required_substrings=('class="release-list"',),
+        required_substrings=('id="pulse-grid"',),
         forbidden_substrings=('role="alert"',),
     ),
     CanaryCheck(
@@ -375,15 +325,6 @@ CANARY_CHECKS: tuple[CanaryCheck, ...] = (
         max_ms=8000,
         required_substrings=("editorial-page", "archive-list"),
         forbidden_substrings=(),
-    ),
-    CanaryCheck(
-        name="editorial_stories_api",
-        route_name="editorial_stories_api",
-        path="/api/v2/editorial-stories/?limit=5",
-        kind="json",
-        max_ms=5000,
-        required_json_keys=("items", "track", "locale"),
-        forbidden_json_keys=("error",),
     ),
 )
 
@@ -969,12 +910,64 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Hours between reminder alerts while an incident stays open (default: 4.0).",
     )
     parser.add_argument(
+        "--triage-on-alert",
+        action="store_true",
+        help="Run read-only canary_triage when an incident opens (GREEN -> RED) and attach summary to Discord.",
+    )
+    parser.add_argument(
+        "--incidents-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for canary_triage Markdown incident packets.",
+    )
+    parser.add_argument(
+        "--repo-dir",
+        type=Path,
+        default=None,
+        help="Optional git repo path for canary_triage recent-commit inspection.",
+    )
+    parser.add_argument(
         "--send-test-alert",
         action="store_true",
         help="Send one [TEST] message to Discord to verify webhook setup and exit.",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON summary.")
     return parser.parse_args(argv)
+
+
+def _attach_triage_to_alert(
+    content: str,
+    failing: Sequence[CanaryCheckResult],
+    *,
+    base_url: str,
+    now_utc: datetime,
+    incidents_dir: Path | None = None,
+    repo_dir: Path | None = None,
+) -> tuple[str, Path | None]:
+    """Attach a bounded read-only triage summary to a Discord open-incident alert."""
+    try:
+        try:
+            from scripts.probes import canary_triage  # noqa: PLC0415
+        except ImportError:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import canary_triage  # type: ignore[no-redef]  # noqa: PLC0415
+
+        kwargs: dict[str, Any] = {"base_url": base_url, "now_utc": now_utc}
+        if incidents_dir is not None:
+            kwargs["incidents_dir"] = incidents_dir
+        if repo_dir is not None:
+            kwargs["repo_dir"] = repo_dir
+        report = canary_triage.run_triage(failing, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        fallback = f"{content}\nAuto-triage skipped ({type(exc).__name__})."
+        return fallback[:1950], None
+
+    snippet = report.discord_snippet
+    budget_for_base = max(200, 1950 - len(snippet) - 1)
+    trimmed_base = content[:budget_for_base].rstrip()
+    return f"{trimmed_base}\n{snippet}"[:1950], report.packet_path
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1024,6 +1017,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_threshold=args.fail_threshold,
             reminder_hours=args.reminder_hours,
         )
+        alert_packet: Path | None = None
         if event is not None:
             webhook_url = resolve_discord_webhook_url(secrets_file=args.secrets_file)
             if not webhook_url:
@@ -1032,7 +1026,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            send_discord_webhook(webhook_url, event.content)
+            content = event.content
+            if args.triage_on_alert and event.kind == "open":
+                failing_results = [r for r in results if not r.ok]
+                content, alert_packet = _attach_triage_to_alert(
+                    content,
+                    failing_results,
+                    base_url=args.base_url,
+                    now_utc=now_utc,
+                    incidents_dir=args.incidents_dir,
+                    repo_dir=args.repo_dir,
+                )
+            send_discord_webhook(webhook_url, content)
             alert_kind = event.kind
         save_state(args.state_file, new_state)
 
