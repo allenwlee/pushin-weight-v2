@@ -74,6 +74,7 @@ ADMIN_PANEL_REGISTRY: tuple[AdminPanelSpec, ...] = (
 
 ADMIN_MENU_SECTIONS: tuple[tuple[str, str], ...] = (
     ("product-release", "product-release"),
+    ("pulse-control", "pulse-control"),
     ("official-accounts", "official-accounts"),
     ("canary", "canary"),
 )

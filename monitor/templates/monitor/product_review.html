@@ -57,6 +57,25 @@
     .pulse-audit-table td.nowrap { white-space: nowrap; }
     .pulse-audit-table td.desc-col { min-width: 220px; max-width: 340px; white-space: normal; }
     .pulse-flags { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.78rem; color: #f6b26b; }
+    .pulse-dash-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+    .pulse-dash-header h2 { margin: 0 0 4px; }
+    .pulse-dash-header p { margin: 0; }
+    .pulse-pill { display: inline-block; padding: 6px 12px; border-radius: 999px; font-weight: 600; font-size: 0.85rem; border: 1px solid #3a4658; background: #182232; }
+    .pulse-pill.is-running { border-color: #34a86e; background: #0e2a1c; color: #7ae5ad; }
+    .pulse-pill.is-stopped { border-color: #d95c68; background: #2d1116; color: #ff9ba3; }
+    .pulse-pill.is-unavailable { border-color: #d99b43; background: #2c2110; color: #f6c97a; }
+    .pulse-alert-box { padding: 12px 14px; border: 1px solid #6b4b1f; border-radius: 8px; background: #1e170d; color: #f6c97a; margin-bottom: 16px; display: grid; gap: 6px; }
+    .pulse-dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .pulse-kpi { border: 1px solid #293342; border-radius: 8px; background: #0c111a; padding: 12px 14px; }
+    .pulse-kpi-label { display: block; font-size: 0.78rem; color: #9eacbd; margin-bottom: 4px; }
+    .pulse-kpi strong { font-size: 1.05rem; }
+    .pulse-control-form { border-top: 1px solid #293342; padding-top: 12px; margin-bottom: 22px; max-width: 680px; }
+    .pulse-control-form textarea { min-height: 60px; }
+    .pulse-diag-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin: 18px 0 10px; }
+    .pulse-diag-header h3 { margin: 0; }
+    .pulse-diag-scroll { max-height: 60vh; overflow: auto; border: 1px solid #293342; border-radius: 6px; }
+    .inline-details { display: inline-block; margin: 0; }
+    .inline-details pre { margin-top: 6px; font-size: 0.75rem; max-width: 360px; }
     @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } dl { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -71,6 +90,8 @@
 
   {% if admin_section == 'canary' %}
     {% include 'monitor/_canary_admin.html' %}
+  {% elif admin_section == 'pulse-control' %}
+    {% include 'monitor/_pulse_admin.html' %}
   {% elif admin_section == 'official-accounts' %}
     {% if qualification_rerun %}<p><a data-frozen-run-link href="{% url 'frozen_account_run' %}?locale={{ active_locale }}">{{ frozen_run_label }} →</a></p>{% endif %}
     <nav class="admin-tabs" aria-label="{{ admin_copy.accounts }}">
@@ -92,7 +113,6 @@
       {% include 'monitor/_official_candidates_admin.html' %}
     {% endif %}
   {% else %}
-    {% include 'monitor/_pulse_admin.html' %}
     {% include 'monitor/_pulse_audit_table.html' %}
   {% endif %}
   {% if proposal %}

@@ -342,7 +342,12 @@ def control(request):
     except ValueError:
         message, status = _("Choose a valid action and enter a reason."), 400
     else:
-        return redirect(reverse("product_review") + "?" + urlencode({"locale": locale}) + "#pulse-control")
+        return redirect(
+            reverse("product_review")
+            + "?"
+            + urlencode({"section": "pulse-control", "locale": locale})
+            + "#pulse-control"
+        )
     context = _shell_context(request)
     context["error_message"] = message
     return render(request, "monitor/pulse_control_error.html", context, status=status)

@@ -209,9 +209,11 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     html = response.content.decode("utf-8")
     assert 'data-admin-menu' in html
     assert 'data-admin-section="product-release"' in html
+    assert 'data-admin-section="pulse-control"' in html
     assert 'data-admin-section="canary"' in html
     assert 'data-pulse-audit' in html
     assert 'pulse-audit-scroll' in html
+    assert 'id="pulse-control"' not in html
     assert 'data-pulse-health-strip' in html
     assert "DeepSeek V4.1 Flash" in html
     assert "deepseek_ai" in html
@@ -258,6 +260,23 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert 'data-admin-canary' in canary_html
     assert "product_verification_proposals" in canary_html
     assert "pulse_dossiers" in canary_html
+
+    # Verify /admin?section=pulse-control renders the dashboard-styled Pulse Control & Diagnostics.
+    with override_settings(
+        ALLOWED_HOSTS=["testserver", "localhost", "127.0.0.1"],
+        SECURE_SSL_REDIRECT=False,
+        OLLIJA_STAGING_MODE=False,
+        OWNER_ALLOWED_EMAILS=frozenset({"owner@example.com"}),
+        STORAGES={
+            "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+            "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+        },
+    ):
+        pc_resp = client.get("/admin?section=pulse-control")
+    assert pc_resp.status_code == 200
+    pc_html = pc_resp.content.decode("utf-8")
+    assert 'data-pulse-control-dashboard' in pc_html
+    assert 'data-pulse-control-status=' in pc_html
 
     # Anti-OOM CI contract: zero queries to product_verification_proposals on /admin,
     # and every SELECT on event_dossiers must be bounded (LIMIT or IN/PK).
