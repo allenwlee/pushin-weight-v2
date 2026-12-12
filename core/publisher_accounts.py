@@ -44,7 +44,41 @@ _COMPANY_NAME_TO_PRIMARY_BRAND = {
     "minimax": ("minimax", "minimax"),
     "稀宇": ("minimax", "minimax"),
     "稀宇科技": ("minimax", "minimax"),
+    "anthropic": ("anthropic", "claude"),
 }
+
+# Symmetric parent-company <-> primary-brand equivalence pairs (beyond _COMPANY_NAME_TO_PRIMARY_BRAND)
+# for matching immutable claim reported_brand_id against repointed or sibling-named Products.
+_EXTRA_COMPATIBLE_BRAND_PAIRS: tuple[tuple[str, str], ...] = (
+    ("anthropic", "claude"),
+    ("openai", "gpt"),
+    ("xai", "grok"),
+    ("google", "gemini"),
+    ("stepfun", "step"),
+)
+
+
+def _compatible_brand_pairs() -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+
+    def _compact(value: str) -> str:
+        return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
+
+    def _add(left: str, right: str) -> None:
+        left_l = left.casefold()
+        right_l = right.casefold()
+        if left_l == right_l:
+            return
+        pairs.add((left_l, right_l))
+        pairs.add((left_l, _compact(right_l)))
+        pairs.add((right_l, left_l))
+        pairs.add((right_l, _compact(left_l)))
+
+    for alias, (_, primary) in _COMPANY_NAME_TO_PRIMARY_BRAND.items():
+        _add(primary, alias)
+    for left, right in _EXTRA_COMPATIBLE_BRAND_PAIRS:
+        _add(left, right)
+    return pairs
 
 
 def resolve_company_brand_alias(name: str | None) -> str | None:
@@ -64,7 +98,9 @@ def resolve_company_brand_alias(name: str | None) -> str | None:
                 company_id=company_key, brand__is_sentinel=False
             ).values_list("brand_id", flat=True)[:2]
         )
-        if len(linked) == 1:
+        if len(linked) == 1 and not BrandCompany.objects.filter(brand_id=linked[0]).exclude(
+            company_id=company_key
+        ).exists():
             return linked[0]
     linked = list(
         BrandCompany.objects.filter(
@@ -72,8 +108,87 @@ def resolve_company_brand_alias(name: str | None) -> str | None:
         ).values_list("brand_id", flat=True)[:2]
     )
     if len(linked) == 1:
-        return linked[0]
+        # Never resolve a company to a brand that is also claimed by another company
+        # (guards against ambiguous/dirty multi-company rows such as mimo <-> meituan).
+        if not BrandCompany.objects.filter(brand_id=linked[0]).exclude(
+            company__nickname__iexact=compact
+        ).exists():
+            return linked[0]
     return None
+
+
+def claim_brand_matches_product(
+    reported_brand_id: str | None,
+    product_brand_id: str | None,
+    *,
+    allow_null: bool = True,
+) -> bool:
+    """True when an immutable claim's reported_brand_id matches product.brand_id
+    directly or via symmetric parent-company / Chinese shadow-brand equivalence."""
+    if reported_brand_id is None:
+        return allow_null
+    if not product_brand_id:
+        return False
+    left = reported_brand_id.casefold()
+    right = product_brand_id.casefold()
+    if left == right:
+        return True
+    pairs = _compatible_brand_pairs()
+    left_compact = "".join(c for c in unicodedata.normalize("NFKC", left) if c.isalnum())
+    right_compact = "".join(c for c in unicodedata.normalize("NFKC", right) if c.isalnum())
+    if (right, left_compact) in pairs or (right_compact, left_compact) in pairs:
+        return True
+    resolved_nick = resolve_company_brand_alias(reported_brand_id)
+    if resolved_nick and resolved_nick.casefold() == right:
+        return True
+    display_name = (
+        Brand.objects.filter(pk=reported_brand_id, is_sentinel=False)
+        .values_list("display_name", flat=True)
+        .first()
+    )
+    if display_name:
+        disp_compact = "".join(c for c in unicodedata.normalize("NFKC", display_name).casefold() if c.isalnum())
+        if (right, disp_compact) in pairs or (right_compact, disp_compact) in pairs:
+            return True
+        resolved_display = resolve_company_brand_alias(display_name)
+        if resolved_display and resolved_display.casefold() == right:
+            return True
+    return False
+
+
+def shadow_brand_match_sql(claim_brand_expr: str, product_brand_expr: str) -> str:
+    """SQL boolean predicate matching a repointed parent-company or Chinese shadow brand.
+
+    Generated directly from _compatible_brand_pairs() plus 1:1 BrandCompany fallback so
+    SQL and Python stay in sync. Uses COLLATE "C" + translate() because brands.nickname
+    uses a nondeterministic ICU collation.
+    """
+    pairs = ", ".join(
+        f"('{left}', '{right}')"
+        for left, right in sorted(_compatible_brand_pairs())
+    )
+    nick_norm = "translate(lower(_sb.nickname::text COLLATE \"C\"), ' -_.,/()\t\n', '')"
+    disp_norm = "translate(lower(coalesce(_sb.display_name, '') COLLATE \"C\"), ' -_.,/()\t\n', '')"
+    return (
+        f"EXISTS (SELECT 1 FROM brands _sb WHERE _sb.nickname = {claim_brand_expr} "
+        f"AND NOT _sb.is_sentinel AND ("
+        f"(lower({product_brand_expr}::text COLLATE \"C\"), {nick_norm}) IN (VALUES {pairs}) "
+        f"OR (lower({product_brand_expr}::text COLLATE \"C\"), {disp_norm}) IN (VALUES {pairs}) "
+        f"OR EXISTS ("
+        f"SELECT 1 FROM brands_companies _bc1 "
+        f"WHERE _bc1.brand_id = {product_brand_expr} "
+        f"AND lower(_bc1.company_id::text COLLATE \"C\") IN ({nick_norm}, {disp_norm}) "
+        f"AND NOT EXISTS ("
+        f"SELECT 1 FROM brands_companies _bc2 JOIN brands _b2 ON _b2.nickname = _bc2.brand_id "
+        f"WHERE _bc2.company_id = _bc1.company_id AND NOT _b2.is_sentinel AND _bc2.brand_id <> _bc1.brand_id"
+        f") "
+        f"AND NOT EXISTS ("
+        f"SELECT 1 FROM brands_companies _bc3 "
+        f"WHERE _bc3.brand_id = _bc1.brand_id AND _bc3.company_id <> _bc1.company_id"
+        f")"
+        f")"
+        f"))"
+    )
 
 
 def saved_self_replies(post, *, through=None):

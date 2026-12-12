@@ -36,6 +36,7 @@ from django.utils import timezone
 
 from core.collection_capture import read_document
 from core.event_dossiers import binding_review_fields_q, binding_review_sql
+from core.publisher_accounts import shadow_brand_match_sql
 from core.models import (
     Brand,
     BrandCompany,
@@ -865,8 +866,33 @@ def _identities(rows, *, cutoff):
     return products, brands, owners, companies
 
 
-_TIMELINE_DATED_BATCH_SIZE = 160
+_TIMELINE_DATED_BATCH_SIZE = 64
 _TIMELINE_UNDATED_BATCH_SIZE = 160
+
+_TIMELINE_QUALIFIABLE_CTE_SQL = """
+    SELECT DISTINCT s.event_dossier_id AS id
+    FROM event_dossier_claims c
+    JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+    WHERE c.extraction_version = 'pulse-event-identity-v1'
+      AND c.recorded_at <= %(ceiling)s
+      AND s.linked_at <= %(ceiling)s
+    UNION
+    SELECT DISTINCT r.event_dossier_id AS id
+    FROM event_dossier_reviews r
+    WHERE r.review_state = 'confirmed'
+      AND r.recorded_at <= %(ceiling)s
+    UNION
+    SELECT DISTINCT s.event_dossier_id AS id
+    FROM event_dossier_claims c
+    JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+    JOIN event_claim_kinds k ON k.id = c.claim_kind_id
+    WHERE c.effective_precision IN ('day', 'datetime')
+      AND k.code IN ('source_stated_release', 'announcement', 'release_report')
+      AND NOT starts_with(c.scope_key, 'pulse-finding-v1:')
+      AND NOT starts_with(c.scope_key, 'pulse-assertion-v1:')
+      AND c.recorded_at <= %(ceiling)s
+      AND s.linked_at <= %(ceiling)s
+"""
 
 _TIMELINE_DATES_LATERAL_SQL = """
     LEFT JOIN LATERAL (
@@ -923,8 +949,9 @@ _TIMELINE_DATES_LATERAL_SQL = """
             -- Resolve the same source+archive-bound Product and version as P2.
             SELECT a.*, m.product, split_part(m.scope,':',3) AS version, p.product_key, p.brand_id,
                 (m.scope ~ '^pulse-event-member-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
-                 AND i.product = m.product AND (a.brand IS NULL OR a.brand = p.brand_id)
-                 AND NOT b.is_sentinel AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
+                 AND i.product = m.product
+                 AND (a.brand IS NULL OR a.brand = p.brand_id OR __SHADOW_BRAND_A_SQL__)
+                 AND NOT coalesce(b.is_sentinel,false) AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
                  AND count(*) OVER (PARTITION BY a.id) = 1) AS valid
             FROM active a LEFT JOIN evidence m ON m.source = a.source AND m.archive = a.archive
                 AND m.revision = 'pulse-event-identity-v1' AND m.product IS NOT NULL
@@ -940,6 +967,9 @@ _TIMELINE_DATES_LATERAL_SQL = """
         ), exact AS (
             SELECT min(product) AS product FROM members
             HAVING bool_and(coalesce(valid,false)) AND count(DISTINCT (product,version)) = 1
+        ), exact_safe AS (
+            SELECT product FROM exact
+            WHERE d.review_id IS NULL AND (SELECT count(*) FROM evidence) <= 256
         ), approved AS (
             SELECT a.* FROM active a JOIN event_dossier_review_claims rc
                 ON rc.claim_id=a.id AND rc.review_id=d.review_id AND rc.disposition='accepted'
@@ -970,7 +1000,8 @@ _TIMELINE_DATES_LATERAL_SQL = """
                            AND e.scope ~ '^pulse-assertion-v1:[0-9a-f]{64}:[0-9a-f]{64}$'
                            AND split_part(e.scope,':',2)=m.key)
                        OR (e.revision='pulse-historical-announcement-v1' AND e.product=m.product
-                           AND e.brand=m.brand_id AND e.scope='pulse-history-v1:'||m.product_key::text
+                           AND (e.brand=m.brand_id OR __SHADOW_BRAND_E_SQL__)
+                           AND e.scope='pulse-history-v1:'||m.product_key::text
                            AND e.post_id IS NOT NULL AND e.code IN ('announcement','source_stated_release'))
                 )
             )
@@ -978,30 +1009,64 @@ _TIMELINE_DATES_LATERAL_SQL = """
             -- Reviews accept individual claims. An access update can
             -- qualify only through a separately accepted launch source.
             SELECT a.* FROM reviewed_launch_dates a JOIN product_release_details rd ON rd.review_id=d.review_id
-            JOIN products p ON p.product_key=rd.product_key JOIN brands b ON b.nickname=p.brand_id
-            WHERE d.review_state='confirmed' AND rd.disclosure_state!='unannounced' AND NOT b.is_sentinel
+            JOIN products p ON p.product_key=rd.product_key LEFT JOIN brands b ON b.nickname=p.brand_id
+            WHERE d.review_state='confirmed' AND rd.disclosure_state!='unannounced' AND NOT coalesce(b.is_sentinel,false)
               AND NOT coalesce(p.private,false) AND NOT coalesce(p.disabled,false)
-              AND NOT EXISTS (SELECT 1 FROM reviewed_launch_dates rival WHERE rival.product != p.id OR rival.brand != p.brand_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM reviewed_launch_dates rival
+                  WHERE rival.product != p.id
+                     OR (rival.brand IS NOT NULL AND rival.brand IS DISTINCT FROM p.brand_id AND NOT __SHADOW_BRAND_RIVAL_SQL__)
+              )
         )
-        SELECT code, (SELECT product FROM exact) AS qualified_product,
-                     CASE WHEN count(DISTINCT day)=1 AND count(DISTINCT effective_at)<=1
-                              AND coalesce(max(effective_at)<=%(ceiling)s,true)
-                          THEN min(day) END AS day
-        FROM eligible WHERE day IS NOT NULL AND code IN ('source_stated_release','announcement','release_report')
-          AND (CASE WHEN d.review_id IS NULL THEN (SELECT count(*) FROM evidence)<=256
-                    ELSE (SELECT count(*) FROM accepted)<=256 AND
-                    (NOT d.approved_finding OR
-                     (SELECT count(*) FROM evidence WHERE scope ~ '^pulse-(finding|novelty)-v1:')<=256)
-               END)
-        GROUP BY code ORDER BY CASE code WHEN 'source_stated_release' THEN 1 WHEN 'announcement' THEN 2 ELSE 3 END
-        LIMIT 1
-    ) chosen ON chosen.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date
+        SELECT
+            CASE WHEN day_res.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date THEN day_res.code END AS code,
+            COALESCE(day_res.qualified_product, (SELECT product FROM exact_safe)) AS qualified_product,
+            CASE WHEN day_res.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date THEN day_res.day END AS day,
+            (
+                (day_res.day IS NOT NULL AND day_res.day <= (%(ceiling)s AT TIME ZONE 'UTC')::date)
+                OR (SELECT product FROM exact_safe) IS NOT NULL
+                OR (d.review_id IS NOT NULL AND d.review_state = 'confirmed' AND EXISTS (
+                    SELECT 1 FROM product_release_details rd
+                    JOIN products p ON p.product_key = rd.product_key
+                    LEFT JOIN brands b ON b.nickname = p.brand_id
+                    WHERE rd.review_id = d.review_id
+                      AND rd.disclosure_state != 'unannounced'
+                      AND NOT coalesce(b.is_sentinel, false)
+                      AND NOT coalesce(p.private, false)
+                      AND NOT coalesce(p.disabled, false)
+                ))
+            ) AS featured
+        FROM (SELECT 1) _single
+        LEFT JOIN (
+            SELECT code, (SELECT product FROM exact) AS qualified_product,
+                         CASE WHEN count(DISTINCT day)=1 AND count(DISTINCT effective_at)<=1
+                                  AND coalesce(max(effective_at)<=%(ceiling)s,true)
+                              THEN min(day) END AS day
+            FROM eligible WHERE day IS NOT NULL AND code IN ('source_stated_release','announcement','release_report')
+              AND (CASE WHEN d.review_id IS NULL THEN (SELECT count(*) FROM evidence)<=256
+                        ELSE (SELECT count(*) FROM accepted)<=256 AND
+                        (NOT d.approved_finding OR
+                         (SELECT count(*) FROM evidence WHERE scope ~ '^pulse-(finding|novelty)-v1:')<=256)
+                   END)
+            GROUP BY code ORDER BY CASE code WHEN 'source_stated_release' THEN 1 WHEN 'announcement' THEN 2 ELSE 3 END
+            LIMIT 1
+        ) day_res ON true
+    ) chosen ON chosen.featured
         AND NOT coalesce((SELECT i.outcome IN ('scam','non_release','superseded')
                          AND (d.review_id IS NULL OR i.recorded_at >= d.reviewed_at)
                          FROM event_dossier_intake_decisions i
                          WHERE i.event_dossier_id=d.id AND i.recorded_at<=%(ceiling)s
                          ORDER BY i.recorded_at DESC,i.id DESC LIMIT 1),false)
 """
+
+
+def _timeline_lateral_sql():
+    return (
+        _TIMELINE_DATES_LATERAL_SQL
+        .replace("__SHADOW_BRAND_A_SQL__", shadow_brand_match_sql("a.brand", "p.brand_id"))
+        .replace("__SHADOW_BRAND_E_SQL__", shadow_brand_match_sql("e.brand", "m.brand_id"))
+        .replace("__SHADOW_BRAND_RIVAL_SQL__", shadow_brand_match_sql("rival.brand", "p.brand_id"))
+    )
 
 
 def _timeline_novelty_clauses(feed_kind):
@@ -1032,43 +1097,44 @@ def _timeline_page_full_scan(*, ceiling, after, limit, dated=None, feed_kind="al
     novelty_select, novelty_where = _timeline_novelty_clauses(feed_kind)
     with connection.cursor() as cursor:
         cursor.execute("""
-          SELECT id, day, code, clock, qualified_product FROM (
+          SELECT id, day, code, clock, qualified_product, dated FROM (
             WITH inventory AS MATERIALIZED (
-                SELECT d.id, d.created_at
+                SELECT d.id, d.created_at, d.first_seen_at
                 FROM event_dossiers d JOIN event_kinds kind ON kind.id = d.event_kind_id
                 WHERE d.merged_into_id IS NULL AND kind.code = 'product_release' AND d.created_at <= %(ceiling)s
-            ), with_date AS MATERIALIZED (
-                SELECT DISTINCT s.event_dossier_id FROM event_dossier_claims c
-                JOIN event_dossier_sources s ON s.id=c.event_dossier_source_id
-                JOIN event_claim_kinds k ON k.id=c.claim_kind_id
-                WHERE c.effective_precision IN ('day','datetime')
-                  AND k.code IN ('source_stated_release','announcement','release_report')
-                  AND c.recorded_at<=%(ceiling)s AND s.linked_at<=%(ceiling)s
+            ), qualifiable AS MATERIALIZED (
+                __QUALIFIABLE_CTE_SQL__
             ), dossiers AS (
                 SELECT d.id, r.id AS review_id, r.review_state, r.recorded_at AS reviewed_at,
                        EXISTS (SELECT 1 FROM event_dossier_review_claims a
                                JOIN event_dossier_claims c ON c.id=a.claim_id
                                WHERE a.review_id=r.id AND a.disposition='accepted'
                                  AND starts_with(c.scope_key,'pulse-finding-v1:')) AS approved_finding
-                FROM with_date JOIN inventory d ON d.id=with_date.event_dossier_id
+                FROM qualifiable q JOIN inventory d ON d.id=q.id
                 LEFT JOIN LATERAL (
                     SELECT id, recorded_at, review_state FROM event_dossier_reviews
                     WHERE event_dossier_id = d.id AND recorded_at <= %(ceiling)s AND __BINDING_REVIEW_SQL__
                     ORDER BY revision DESC LIMIT 1
                 ) r ON true
             ), dates AS MATERIALIZED (
-                SELECT d.*, chosen.day, chosen.code, chosen.qualified_product FROM dossiers d
+                SELECT d.*, chosen.day, chosen.code, chosen.qualified_product, chosen.featured FROM dossiers d
                 __DATES_LATERAL_SQL__
             )
-            SELECT i.id, day, code, qualified_product,
-                   CASE WHEN %(legacy)s THEN created_at ELSE coalesce(day::timestamp AT TIME ZONE 'UTC',created_at) END AS clock,
-                   (day IS NOT NULL AND NOT %(legacy)s) AS dated__NOVELTY_SELECT__
+            SELECT i.id, dates.day, dates.code, dates.qualified_product,
+                   CASE
+                       WHEN %(legacy)s THEN i.created_at
+                       WHEN coalesce(dates.featured, false)
+                           THEN coalesce(dates.day::timestamp AT TIME ZONE 'UTC', LEAST(i.first_seen_at, i.created_at))
+                       ELSE i.created_at
+                   END AS clock,
+                   (coalesce(dates.featured, false) AND NOT %(legacy)s) AS dated__NOVELTY_SELECT__
             FROM inventory i LEFT JOIN dates ON dates.id=i.id
           ) timeline
           WHERE (%(clock)s::timestamptz IS NULL OR (dated,clock,id) < (%(dated)s,%(clock)s,%(id)s::uuid))__NOVELTY_WHERE__
           ORDER BY dated DESC, clock DESC, id DESC LIMIT %(limit)s
-        """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
-            .replace("__DATES_LATERAL_SQL__", _TIMELINE_DATES_LATERAL_SQL)
+        """.replace("__QUALIFIABLE_CTE_SQL__", _TIMELINE_QUALIFIABLE_CTE_SQL)
+            .replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
+            .replace("__DATES_LATERAL_SQL__", _timeline_lateral_sql())
             .replace("__NOVELTY_SELECT__", novelty_select)
             .replace("__NOVELTY_WHERE__", novelty_where),
             {"ceiling": ceiling, "clock": after[0] if after else None,
@@ -1078,11 +1144,11 @@ def _timeline_page_full_scan(*, ceiling, after, limit, dated=None, feed_kind="al
 
 
 def _evaluate_timeline_batch(cursor, *, batch_ids, ceiling):
-    """Run the exact P2/review date qualification LATERAL for one bounded batch of dossier IDs."""
+    """Run the exact P2/review qualification LATERAL for one bounded batch of dossier IDs."""
     if not batch_ids:
         return {}
     cursor.execute("""
-      SELECT id, day, code, qualified_product FROM (
+      SELECT id, day, code, qualified_product, featured FROM (
         WITH dossiers AS (
             SELECT d.id, r.id AS review_id, r.review_state, r.recorded_at AS reviewed_at,
                    EXISTS (SELECT 1 FROM event_dossier_review_claims a
@@ -1097,15 +1163,15 @@ def _evaluate_timeline_batch(cursor, *, batch_ids, ceiling):
             ) r ON true
             WHERE d.id = ANY(%(batch_ids)s::uuid[])
         )
-        SELECT d.id, chosen.day, chosen.code, chosen.qualified_product
+        SELECT d.id, chosen.day, chosen.code, chosen.qualified_product, coalesce(chosen.featured, false) AS featured
         FROM dossiers d
         __DATES_LATERAL_SQL__
       ) batch
     """.replace("__BINDING_REVIEW_SQL__", binding_review_sql("event_dossier_reviews"))
-        .replace("__DATES_LATERAL_SQL__", _TIMELINE_DATES_LATERAL_SQL),
+        .replace("__DATES_LATERAL_SQL__", _timeline_lateral_sql()),
         {"ceiling": ceiling, "batch_ids": list(batch_ids)})
     return {
-        row[0]: (row[1], row[2], row[3])
+        row[0]: (row[1], row[2], row[3], bool(row[4]))
         for row in cursor.fetchall()
     }
 
@@ -1119,14 +1185,17 @@ def _timeline_page(
     feed_kind="all",
     batch_size=_TIMELINE_DATED_BATCH_SIZE,
 ):
-    """Page IDs first using exact upper-bound batching over dated candidates.
+    """Page IDs first using exact upper-bound batching over Tier 1 (featured) candidates.
 
-    For any dated dossier, its qualified ``chosen.day`` is bounded above by
-    ``max_day = max(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date))``
-    across its dated claims <= ceiling. Scanning candidates in descending ``max_day`` batches
-    and stopping once ``limit`` qualified rows satisfy ``kth_day > next_batch_max_day``
-    produces results 100% identical to ``_timeline_page_full_scan`` while avoiding
-    evaluating the 10-CTE LATERAL loop across thousands of older dossiers.
+    Tier 1 (featured = True) includes every non-rejected dossier that has either a
+    qualified launch day (chosen.day IS NOT NULL) OR a verified P2 / confirmed-review
+    Product identity, ordered by unified recency
+    ``clock = COALESCE(day::timestamp AT TIME ZONE 'UTC', LEAST(first_seen_at, created_at))``.
+    For every Tier 1 candidate, ``clock <= upper_clock = GREATEST(discovery_clock, max_day_ts)``.
+    Scanning candidates in descending ``(upper_clock, id)`` batches and stopping once ``limit``
+    qualified rows satisfy ``(next_upper_clock, next_id) < (kth_clock, kth_id)`` produces
+    results 100% identical to ``_timeline_page_full_scan`` while keeping Page 1 uncached
+    latency near ~1s.
     """
     from django.db import connection
 
@@ -1138,70 +1207,54 @@ def _timeline_page(
 
     after_clock = after[0] if after else None
     after_id = UUID(str(after[1])) if after and after[1] is not None else None
-    dated_rows = []
-    with_date_ids = None
+    featured_rows = []
+    qualifiable_ids = None
     evaluated_cache = {}
     novelty_select, novelty_where = _timeline_novelty_clauses(feed_kind)
 
     with connection.cursor() as cursor:
-        # Phase 1: Dated rows (only needed on page 1 or while cursor is still in dated section).
+        # Phase 1: Tier 1 featured rows (dated launches + product-identified releases).
         if after is None or dated is True:
-            # Exact superset pre-filter: a dossier can only qualify chosen.day IS NOT NULL
-            # via (1) a pulse-event-identity-v1 member claim, (2) a confirmed review, or
-            # (3) a legacy non-finding/non-assertion dated claim. Excluding unreviewed
-            # classified dossiers that lack pulse-event-identity-v1 avoids scanning
-            # thousands of guaranteed-NULL dossiers before reaching the 26th dated row.
             cursor.execute("""
-              SELECT id, max_day FROM (
+              SELECT id, upper_clock, discovery_clock FROM (
                 WITH qualifiable AS MATERIALIZED (
-                  SELECT DISTINCT s.event_dossier_id AS id
-                  FROM event_dossier_claims c
-                  JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
-                  WHERE c.extraction_version = 'pulse-event-identity-v1'
-                    AND c.recorded_at <= %(ceiling)s
-                    AND s.linked_at <= %(ceiling)s
-                  UNION
-                  SELECT DISTINCT r.event_dossier_id AS id
-                  FROM event_dossier_reviews r
-                  WHERE r.review_state = 'confirmed'
-                    AND r.recorded_at <= %(ceiling)s
-                  UNION
-                  SELECT DISTINCT s.event_dossier_id AS id
-                  FROM event_dossier_claims c
-                  JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
+                  __QUALIFIABLE_CTE_SQL__
+                ), max_days AS (
+                  SELECT s.event_dossier_id AS id,
+                         MAX(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date)) AS max_day
+                  FROM qualifiable q
+                  JOIN event_dossier_sources s ON s.event_dossier_id = q.id
+                  JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
                   JOIN event_claim_kinds k ON k.id = c.claim_kind_id
                   WHERE c.effective_precision IN ('day', 'datetime')
                     AND k.code IN ('source_stated_release', 'announcement', 'release_report')
-                    AND NOT starts_with(c.scope_key, 'pulse-finding-v1:')
-                    AND NOT starts_with(c.scope_key, 'pulse-assertion-v1:')
                     AND c.recorded_at <= %(ceiling)s
                     AND s.linked_at <= %(ceiling)s
+                    AND COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) <= (%(ceiling)s AT TIME ZONE 'UTC')::date
+                  GROUP BY s.event_dossier_id
                 )
                 SELECT i.id,
-                       MAX(COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date)) AS max_day__NOVELTY_SELECT__
+                       GREATEST(
+                           LEAST(i.first_seen_at, i.created_at),
+                           COALESCE(md.max_day::timestamp AT TIME ZONE 'UTC', LEAST(i.first_seen_at, i.created_at))
+                       ) AS upper_clock,
+                       LEAST(i.first_seen_at, i.created_at) AS discovery_clock__NOVELTY_SELECT__
                 FROM qualifiable q
                 JOIN event_dossiers i ON i.id = q.id
                 JOIN event_kinds kind ON kind.id = i.event_kind_id
-                JOIN event_dossier_sources s ON s.event_dossier_id = i.id
-                JOIN event_dossier_claims c ON c.event_dossier_source_id = s.id
-                JOIN event_claim_kinds k ON k.id = c.claim_kind_id
-                WHERE c.effective_precision IN ('day', 'datetime')
-                  AND k.code IN ('source_stated_release', 'announcement', 'release_report')
-                  AND c.recorded_at <= %(ceiling)s
-                  AND s.linked_at <= %(ceiling)s
-                  AND COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) <= (%(ceiling)s AT TIME ZONE 'UTC')::date
-                  AND i.merged_into_id IS NULL
+                LEFT JOIN max_days md ON md.id = i.id
+                WHERE i.merged_into_id IS NULL
                   AND kind.code = 'product_release'
                   AND i.created_at <= %(ceiling)s
-                GROUP BY i.id
               ) cand
               WHERE true__NOVELTY_WHERE__
-              ORDER BY max_day DESC, id DESC
-            """.replace("__NOVELTY_SELECT__", novelty_select)
+              ORDER BY upper_clock DESC, id DESC
+            """.replace("__QUALIFIABLE_CTE_SQL__", _TIMELINE_QUALIFIABLE_CTE_SQL)
+                .replace("__NOVELTY_SELECT__", novelty_select)
                 .replace("__NOVELTY_WHERE__", novelty_where),
                 {"ceiling": ceiling})
             candidates = cursor.fetchall()
-            with_date_ids = {row[0] for row in candidates}
+            qualifiable_ids = {row[0] for row in candidates}
 
             idx = 0
             total = len(candidates)
@@ -1213,49 +1266,50 @@ def _timeline_page(
                     cursor, batch_ids=batch_ids, ceiling=ceiling
                 )
                 evaluated_cache.update(evaluated)
-                for dossier_id, (day, code, qualified_product) in evaluated.items():
-                    if day is None:
+                for dossier_id, _upper_clock, discovery_clock in batch:
+                    result = evaluated.get(dossier_id)
+                    if not result or not result[3]:
                         continue
-                    clock = datetime(day.year, day.month, day.day, tzinfo=UTC)
+                    day, code, qualified_product, _featured = result
+                    clock = (
+                        datetime(day.year, day.month, day.day, tzinfo=UTC)
+                        if day is not None
+                        else discovery_clock
+                    )
                     if after_clock is not None and (clock, dossier_id) >= (after_clock, after_id):
                         continue
-                    dated_rows.append((dossier_id, day, code, clock, qualified_product))
+                    featured_rows.append((dossier_id, day, code, clock, qualified_product, True))
 
-                if len(dated_rows) >= limit:
-                    dated_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
-                    kth_day = dated_rows[limit - 1][1]
-                    if idx >= total or candidates[idx][1] < kth_day:
-                        return dated_rows[:limit]
+                if len(featured_rows) >= limit:
+                    featured_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
+                    kth_clock, kth_id = featured_rows[limit - 1][3], featured_rows[limit - 1][0]
+                    if idx >= total or (candidates[idx][1], candidates[idx][0]) < (kth_clock, kth_id):
+                        return featured_rows[:limit]
 
-            dated_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
-            if len(dated_rows) >= limit:
-                return dated_rows[:limit]
+            featured_rows.sort(key=lambda r: (r[3], r[0]), reverse=True)
+            if len(featured_rows) >= limit:
+                return featured_rows[:limit]
 
-        # Phase 2: Undated rows (ordered by created_at DESC, id DESC) to fill remaining slots.
-        remaining = limit - len(dated_rows)
+        # Phase 2: Tier 0 tail rows (ordered by created_at DESC, id DESC) to fill remaining slots.
+        remaining = limit - len(featured_rows)
         if remaining <= 0:
-            return dated_rows[:limit]
+            return featured_rows[:limit]
 
-        if with_date_ids is None:
+        if qualifiable_ids is None:
             cursor.execute("""
-              SELECT DISTINCT s.event_dossier_id
-              FROM event_dossier_claims c
-              JOIN event_dossier_sources s ON s.id = c.event_dossier_source_id
-              JOIN event_claim_kinds k ON k.id = c.claim_kind_id
-              WHERE c.effective_precision IN ('day', 'datetime')
-                AND k.code IN ('source_stated_release', 'announcement', 'release_report')
-                AND c.recorded_at <= %(ceiling)s
-                AND s.linked_at <= %(ceiling)s
-                AND COALESCE(c.effective_date, (c.effective_at AT TIME ZONE 'UTC')::date) <= (%(ceiling)s AT TIME ZONE 'UTC')::date
-            """, {"ceiling": ceiling})
-            with_date_ids = {row[0] for row in cursor.fetchall()}
+              SELECT id FROM (
+                __QUALIFIABLE_CTE_SQL__
+              ) q
+            """.replace("__QUALIFIABLE_CTE_SQL__", _TIMELINE_QUALIFIABLE_CTE_SQL),
+                {"ceiling": ceiling})
+            qualifiable_ids = {row[0] for row in cursor.fetchall()}
 
-        undated_rows = []
+        tail_rows = []
         scan_clock = after_clock if (after is not None and dated is False) else None
         scan_id = after_id if (after is not None and dated is False) else None
         undated_batch_size = max(remaining * 4, _TIMELINE_UNDATED_BATCH_SIZE)
 
-        while len(undated_rows) < remaining:
+        while len(tail_rows) < remaining:
             cursor.execute("""
               SELECT id, created_at FROM (
                 SELECT i.id, i.created_at__NOVELTY_SELECT__
@@ -1286,26 +1340,22 @@ def _timeline_page(
             to_check = [
                 row[0]
                 for row in inv_batch
-                if row[0] in with_date_ids and row[0] not in evaluated_cache
+                if row[0] in qualifiable_ids and row[0] not in evaluated_cache
             ]
             if to_check:
                 evaluated_cache.update(
                     _evaluate_timeline_batch(cursor, batch_ids=to_check, ceiling=ceiling)
                 )
             for dossier_id, created_at in inv_batch:
-                if dossier_id in with_date_ids:
-                    if dossier_id not in evaluated_cache:
+                if dossier_id in qualifiable_ids:
+                    result = evaluated_cache.get(dossier_id)
+                    if result and result[3]:
                         continue
-                    day, code, qualified_product = evaluated_cache[dossier_id]
-                    if day is not None:
-                        continue
-                    undated_rows.append((dossier_id, None, code, created_at, qualified_product))
-                else:
-                    undated_rows.append((dossier_id, None, None, created_at, None))
-                if len(undated_rows) >= remaining:
+                tail_rows.append((dossier_id, None, None, created_at, None, False))
+                if len(tail_rows) >= remaining:
                     break
 
-        return (dated_rows + undated_rows)[:limit]
+        return (featured_rows + tail_rows)[:limit]
 
 
 def _access_channels(event_ids, ceiling):
@@ -1358,7 +1408,7 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
     timeline = _timeline_page(ceiling=ceiling, after=marker["after"] if marker else None, limit=limit + 1,
                               dated=marker.get("dated") if marker else None, feed_kind=kind)
     has_next = len(timeline) > limit
-    days = {pk: (day, day_kind, product) for pk, day, day_kind, _, product in timeline[:limit]}
+    days = {pk: (day, day_kind, product) for pk, day, day_kind, _, product, _ in timeline[:limit]}
     rows_by_id = {
         row["id"]: row for row in _events(ceiling).filter(pk__in=days).values(
             "id",
@@ -1492,8 +1542,8 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
     next_cursor = None
     next_anchor = None
     if has_next:
-        last_id, day, _, clock, _ = timeline[limit - 1]
-        dated = (day is not None) if marker is None or "dated" in marker else None
+        last_id, day, _, clock, _, featured = timeline[limit - 1]
+        dated = bool(featured) if marker is None or "dated" in marker else None
         next_anchor = {
             "ceiling": ceiling.isoformat(),
             "clock": clock.isoformat(),

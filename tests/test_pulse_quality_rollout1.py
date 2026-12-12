@@ -295,3 +295,291 @@ def test_pulse_feed_filter_tabs_and_arl_asterisk(client):
     assert resp_upd.status_code == 200
     assert d_upd in resp_upd.content.decode()
     assert d_new not in resp_upd.content.decode()
+
+
+def test_multi_company_brand_does_not_misresolve_and_repointed_shadow_brand_keeps_chart():
+    """Multi-company BrandCompany guard (meituan != mimo) + repointed alibaba->qwen keeps chart & timeline."""
+    from datetime import date
+
+    from core.event_dossiers import add_claim
+    from core.models import BrandCompany, Company
+    from core.release_chart_handoff import resolve_pulse_chart_release
+
+    qwen, _ = Brand.objects.get_or_create(nickname="qwen", defaults={"display_name": "Qwen"})
+    shadow_ali, _ = Brand.objects.get_or_create(nickname="alibaba", defaults={"display_name": "Alibaba"})
+    mimo, _ = Brand.objects.get_or_create(nickname="mimo", defaults={"display_name": "Xiaomi MiMo"})
+    meituan_brand, _ = Brand.objects.get_or_create(nickname="meituan", defaults={"display_name": "Meituan"})
+    co_meituan, _ = Company.objects.get_or_create(nickname="meituan")
+    co_xiaomi, _ = Company.objects.get_or_create(nickname="xiaomi")
+    BrandCompany.objects.get_or_create(brand=mimo, company=co_meituan)
+    BrandCompany.objects.get_or_create(brand=mimo, company=co_xiaomi)
+    _make_post("9005001", "Qwen post", qwen)
+    _make_post("9005002", "MiMo post", mimo)
+
+    # Dirty multi-company BrandCompany row must NOT map Meituan -> mimo!
+    assert resolve_company_brand_alias("Meituan") is None
+    longcat = Product.objects.create(display_name="LongCat-2.0", brand=meituan_brand)
+
+    # Repointed Qwen-SVG product retains immutable alibaba claims yet stays chart- & timeline-qualified.
+    qwen_svg = Product.objects.create(display_name="Qwen-SVG", brand=shadow_ali)
+    post = _make_post("9005003", "Alibaba released Qwen-SVG on 2026-12-10!", qwen)
+    fkey = _hex64("k-qwen-svg")
+    res = persist_classified_release_findings(
+        source={"kind": "post", "id": post.pk},
+        revision_id=_hex64("rev-qwen-svg"),
+        content_fingerprint=_hex64("fp-qwen-svg"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-qwen-svg", name="Qwen-SVG", brand_id="alibaba", excerpt="Alibaba released Qwen-SVG on 2026-12-10!")],
+    )["findings"][0]
+    ver_hash = _hex64("ver-qwen-svg")
+    add_claim(
+        res["source_id"],
+        claim_kind="release_context",
+        scope_key=f"pulse-self-identity-v1:{fkey}",
+        assertion_text="Smart-Matcher identified Qwen-SVG",
+        source_excerpt="Alibaba released Qwen-SVG on 2026-12-10!",
+        extraction_version="pulse-product-identity-v1",
+        source_archive_id=res["archive_id"],
+        reported_product_id=qwen_svg.pk,
+        reported_brand_id="alibaba",
+    )
+    add_claim(
+        res["source_id"],
+        claim_kind="release_context",
+        scope_key=f"pulse-event-member-v1:{fkey}:{ver_hash}",
+        assertion_text="P2 member",
+        source_excerpt="Alibaba released Qwen-SVG on 2026-12-10!",
+        extraction_version="pulse-event-identity-v1",
+        source_archive_id=res["archive_id"],
+        reported_product_id=qwen_svg.pk,
+    )
+
+    call_command("repoint_pulse_quality")
+    qwen_svg.refresh_from_db()
+    longcat.refresh_from_db()
+    assert qwen_svg.brand_id == "qwen"
+    assert longcat.brand_id == "meituan"
+
+    handoff = resolve_pulse_chart_release(res["dossier_id"])
+    assert handoff.brand_id == "qwen"
+    assert handoff.date == date(2026, 12, 10)
+    entry = next(e for e in release_page()["entries"] if e["id"] == res["dossier_id"])
+    assert entry["brand"]["id"] == "qwen"
+    assert entry["timeline_date"] == date(2026, 12, 10)
+
+
+def test_dedup_category_other_with_deep_history_and_bare_name_waves():
+    """Verify category='other' catalog Products (>25 stale history) and 72h bare-name waves deduplicate cleanly."""
+    from datetime import timedelta
+
+    from core.event_dossiers import add_claim, attach_source, create_dossier, identity_key
+
+    mm, _ = Brand.objects.get_or_create(nickname="minimax", defaults={"display_name": "MiniMax"})
+    apple, _ = Brand.objects.get_or_create(nickname="apple-test", defaults={"display_name": "AppleTest"})
+    mflash = Product.objects.create(display_name="MFlashKV", brand=mm)
+
+    # Seed 28 older incompatible availability_update dossiers for MFlashKV (exceeding the [:25] slice).
+    old_ts = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)
+    stale_ids = set()
+    for i in range(28):
+        p = Post.objects.create(
+            tweet_id=f"90060{i:02d}",
+            text=f"Old MFlashKV update {i}",
+            created_at=old_ts + timedelta(days=i * 4),
+        )
+        Post.objects.filter(pk=p.pk).update(fetched_at=old_ts + timedelta(days=i * 4))
+        p.refresh_from_db()
+        res_old = persist_classified_release_findings(
+            source={"kind": "post", "id": p.pk},
+            revision_id=_hex64(f"rev-stale-{i}"),
+            content_fingerprint=_hex64(f"fp-stale-{i}"),
+            extraction_version="test-v1",
+            findings=[
+                _finding(
+                    key=f"stale-{i}",
+                    name="MFlashKV",
+                    novelty="availability_update",
+                    category="other",
+                    brand_id="minimax",
+                    excerpt=p.text,
+                )
+            ],
+        )["findings"][0]
+        stale_ids.add(res_old["dossier_id"])
+        add_claim(
+            res_old["source_id"],
+            claim_kind="release_context",
+            scope_key=f"pulse-self-identity-v1:{_hex64(f'stale-{i}')}",
+            assertion_text="Old identity",
+            source_excerpt=p.text,
+            extraction_version="pulse-product-identity-v1",
+            source_archive_id=res_old["archive_id"],
+            reported_product_id=mflash.pk,
+            reported_brand_id="minimax",
+        )
+    assert len(stale_ids) == 28
+
+    # Two new category='other' findings with finding.brand_id=None (resolved via PostBrand -> minimax)
+    # must collapse onto one single fresh dossier (not any of the 28 stale incompatible ones)!
+    p1 = _make_post("9006101", "MiniMax open-sourced MFlashKV today!", mm)
+    p2 = _make_post("9006102", "Checking out MiniMax MFlashKV benchmarks!", mm)
+    r1 = persist_classified_release_findings(
+        source={"kind": "post", "id": p1.pk},
+        revision_id=_hex64("rev-mf1"),
+        content_fingerprint=_hex64("fp-mf1"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-mf1", name="MFlashKV", category="other", brand_id=None, excerpt="MiniMax open-sourced MFlashKV today!")],
+    )
+    assert r1["findings"][0]["dossier_id"] not in stale_ids
+    # Attach product identity on r1 (simulating P2 resolution before p2 arrives)
+    add_claim(
+        r1["findings"][0]["source_id"],
+        claim_kind="release_context",
+        scope_key=f"pulse-self-identity-v1:{_hex64('k-mf1')}",
+        assertion_text="Smart-Matcher MFlashKV",
+        source_excerpt="MiniMax open-sourced MFlashKV today!",
+        extraction_version="pulse-product-identity-v1",
+        source_archive_id=r1["findings"][0]["archive_id"],
+        reported_product_id=mflash.pk,
+        reported_brand_id="minimax",
+    )
+    r2 = persist_classified_release_findings(
+        source={"kind": "post", "id": p2.pk},
+        revision_id=_hex64("rev-mf2"),
+        content_fingerprint=_hex64("fp-mf2"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-mf2", name="MFlashKV", category="other", brand_id=None, excerpt="Checking out MiniMax MFlashKV benchmarks!")],
+    )
+    assert r2["findings"][0]["dossier_id"] == r1["findings"][0]["dossier_id"]
+
+    # Bare name wave ("Muse") collapses within 72h via Pass 2b and does NOT merge into a >72h dossier!
+    pm_old = Post.objects.create(
+        tweet_id="9006200",
+        text="Muse mentioned weeks ago!",
+        created_at=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+    )
+    Post.objects.filter(pk=pm_old.pk).update(fetched_at=datetime(2026, 11, 20, 12, 5, tzinfo=UTC))
+    pm_old.refresh_from_db()
+    rm_old = persist_classified_release_findings(
+        source={"kind": "post", "id": pm_old.pk},
+        revision_id=_hex64("rev-muse0"),
+        content_fingerprint=_hex64("fp-muse0"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-muse0", name="Muse", brand_id=None, excerpt="Muse mentioned weeks ago!")],
+    )
+    pm1 = _make_post("9006201", "Muse is launching today!", None)
+    pm2 = _make_post("9006202", "Everyone is talking about Muse!", None)
+    rm1 = persist_classified_release_findings(
+        source={"kind": "post", "id": pm1.pk},
+        revision_id=_hex64("rev-muse1"),
+        content_fingerprint=_hex64("fp-muse1"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-muse1", name="Muse", brand_id=None, excerpt="Muse is launching today!")],
+    )
+    rm2 = persist_classified_release_findings(
+        source={"kind": "post", "id": pm2.pk},
+        revision_id=_hex64("rev-muse2"),
+        content_fingerprint=_hex64("fp-muse2"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-muse2", name="Muse", brand_id=None, excerpt="Everyone is talking about Muse!")],
+    )
+    assert rm1["findings"][0]["dossier_id"] != rm_old["findings"][0]["dossier_id"]
+    assert rm1["findings"][0]["dossier_id"] == rm2["findings"][0]["dossier_id"]
+
+    # Unbranded M4 collapses with unbranded M4, NOT with MiniMax M4 or AppleTest M4, and NOT across >72h!
+    # Also verify branded M4 STILL collapses after a provisional intake review (product_key=None)!
+    from core.event_dossiers import ClaimDecision, ProductReleaseInput, complete_review
+    from django.utils import timezone as dj_tz
+
+    p_m4_a = _make_post("9006301", "M4 just dropped!", None)
+    p_m4_b = _make_post("9006302", "Testing M4 right now!", None)
+    p_m4_mm = _make_post("9006303", "MiniMax M4 just dropped!", mm)
+    p_m4_mm2 = _make_post("9006306", "MiniMax M4 speed test!", mm)
+    p_m4_ap = _make_post("9006304", "AppleTest M4 just dropped!", apple)
+    p_m4_old = Post.objects.create(
+        tweet_id="9006305",
+        text="M4 dropped last week!",
+        created_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+    )
+    Post.objects.filter(pk=p_m4_old.pk).update(fetched_at=datetime(2026, 12, 1, 12, 5, tzinfo=UTC))
+    p_m4_old.refresh_from_db()
+
+    d_m4_a = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_a.pk},
+        revision_id=_hex64("rev-m4a"),
+        content_fingerprint=_hex64("fp-m4a"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4a", name="M4", brand_id=None, excerpt="M4 just dropped!")],
+    )["findings"][0]["dossier_id"]
+    d_m4_b = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_b.pk},
+        revision_id=_hex64("rev-m4b"),
+        content_fingerprint=_hex64("fp-m4b"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4b", name="M4", brand_id=None, excerpt="Testing M4 right now!")],
+    )["findings"][0]["dossier_id"]
+    res_m4_mm = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_mm.pk},
+        revision_id=_hex64("rev-m4mm"),
+        content_fingerprint=_hex64("fp-m4mm"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4mm", name="M4", brand_id="minimax", excerpt="MiniMax M4 just dropped!")],
+    )["findings"][0]
+    d_m4_mm = res_m4_mm["dossier_id"]
+    # Simulate machine provisional intake review (product_key=None) before the second branded post arrives.
+    complete_review(
+        d_m4_mm,
+        expected_current_review_id=None,
+        display_title="M4",
+        review_state="provisional",
+        evidence_cutoff_at=dj_tz.now(),
+        method_version="pulse-intake-review-v1",
+        actor="pulse-intake-review-v1",
+        reason="Machine provisional intake review",
+        claims=[ClaimDecision(res_m4_mm["anchor_claim_id"], "accepted", "Provisional")],
+        product_release=ProductReleaseInput(observed_name="M4", product_key=None),
+    )
+    d_m4_mm2 = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_mm2.pk},
+        revision_id=_hex64("rev-m4mm2"),
+        content_fingerprint=_hex64("fp-m4mm2"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4mm2", name="M4", brand_id="minimax", excerpt="MiniMax M4 speed test!")],
+    )["findings"][0]["dossier_id"]
+    d_m4_ap = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_ap.pk},
+        revision_id=_hex64("rev-m4ap"),
+        content_fingerprint=_hex64("fp-m4ap"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4ap", name="M4", brand_id="apple-test", excerpt="AppleTest M4 just dropped!")],
+    )["findings"][0]["dossier_id"]
+    d_m4_old = persist_classified_release_findings(
+        source={"kind": "post", "id": p_m4_old.pk},
+        revision_id=_hex64("rev-m4old"),
+        content_fingerprint=_hex64("fp-m4old"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-m4old", name="M4", brand_id=None, excerpt="M4 dropped last week!")],
+    )["findings"][0]["dossier_id"]
+
+    assert d_m4_a == d_m4_b
+    assert d_m4_mm == d_m4_mm2
+    assert len({d_m4_a, d_m4_mm, d_m4_ap, d_m4_old}) == 4
+
+    # Generic short lowercase prose descriptions must NEVER collapse in Pass 2b.
+    p_prose1 = _make_post("9006401", "Company unveiled a new AI model today", None)
+    p_prose2 = _make_post("9006402", "Another startup teased a new AI model", None)
+    d_prose1 = persist_classified_release_findings(
+        source={"kind": "post", "id": p_prose1.pk},
+        revision_id=_hex64("rev-pr1"),
+        content_fingerprint=_hex64("fp-pr1"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-pr1", name="new AI model", brand_id=None, excerpt=p_prose1.text)],
+    )["findings"][0]["dossier_id"]
+    d_prose2 = persist_classified_release_findings(
+        source={"kind": "post", "id": p_prose2.pk},
+        revision_id=_hex64("rev-pr2"),
+        content_fingerprint=_hex64("fp-pr2"),
+        extraction_version="test-v1",
+        findings=[_finding(key="k-pr2", name="new AI model", brand_id=None, excerpt=p_prose2.text)],
+    )["findings"][0]["dossier_id"]
+    assert d_prose1 != d_prose2

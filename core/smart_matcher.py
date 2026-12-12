@@ -660,22 +660,30 @@ def identify_product(
     )
 
 
-def _dossier_is_compatible(dossier, finding, brand_id, *, post=None):
+def _dossier_is_compatible(dossier, finding, brand_id, *, post=None, strict_brand=False):
     """True when ``dossier`` carries no conflicting version, variant, category, or company brand."""
     from django.utils import timezone
 
+    from core.event_dossiers import binding_review
     from core.models import EventDossierClaim, ProductReleaseDetail
     from core.product_release_dossiers import _read_pulse_packet
+
+    # Never auto-attach an unreviewed finding directly onto a dossier locked by a binding
+    # human review: resolve_saved_release_finding() skips binding-reviewed dossiers, so
+    # new sources must resolve on their own dossier first before any reconciliation/merge.
+    if binding_review(dossier) is not None:
+        return False
 
     wanted_version = (finding.get("version") or "").strip().casefold()
     wanted_variant = (finding.get("variant") or "").strip().casefold()
     wanted_category = finding.get("category") or None
     wanted_novelty = finding.get("novelty") or None
     if wanted_novelty == "availability_update" and dossier.first_seen_at is not None:
-        ref_time = getattr(post, "created_at", None) or timezone.now()
+        ref_time = getattr(post, "created_at", None) or getattr(post, "fetched_at", None) or timezone.now()
         if abs((ref_time - dossier.first_seen_at).total_seconds()) > 72 * 3600:
             return False
 
+    brand_confirmed = False
     if dossier.current_review_id:
         det = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).select_related("product").first()
         if det:
@@ -683,19 +691,31 @@ def _dossier_is_compatible(dossier, finding, brand_id, *, post=None):
                 return False
             if det.variant and wanted_variant and det.variant.strip().casefold() != wanted_variant:
                 return False
-            if (
-                det.product_id
-                and det.product.brand_id
-                and brand_id
-                and not same_company_brands(det.product.brand_id, brand_id)
-            ):
-                return False
+            # Only treat det_brand as authoritative when the review actually bound a Product
+            # with a brand (provisional intake reviews have product_key=None and det_brand=None).
+            det_brand = det.product.brand_id if det.product_id else None
+            if det_brand is not None:
+                if strict_brand and brand_id is None:
+                    return False
+                if brand_id:
+                    if not same_company_brands(det_brand, brand_id):
+                        return False
+                    brand_confirmed = True
 
-    anchors = EventDossierClaim.objects.filter(
-        event_dossier_source__event_dossier=dossier,
-        scope_key__startswith="pulse-finding-v1:",
-        claim_kind_reference__code__in=("release_report", "release_signal"),
-    ).select_related("source_archive")[:20]
+    anchors = list(
+        EventDossierClaim.objects.filter(
+            event_dossier_source__event_dossier=dossier,
+            scope_key__startswith="pulse-finding-v1:",
+            claim_kind_reference__code__in=("release_report", "release_signal"),
+        ).select_related("source_archive")[:20]
+    )
+    # Never auto-attach an availability_update onto a dossier that has no pulse-finding
+    # availability_update anchor (e.g., a legacy or confirmed launch dossier), since
+    # resolve_saved_release_finding skips binding-reviewed dossiers and updates stay distinct
+    # from launches.
+    if wanted_novelty == "availability_update" and not anchors:
+        return False
+    has_update_anchor = False
     for anc in anchors:
         try:
             other = _read_pulse_packet(anc)["finding"]
@@ -706,18 +726,30 @@ def _dossier_is_compatible(dossier, finding, brand_id, *, post=None):
         other_cat = other.get("category") or None
         other_brand = other.get("brand_id") or anc.reported_brand_id or None
         other_novelty = other.get("novelty") or None
+        if other_novelty == "availability_update":
+            has_update_anchor = True
         if wanted_novelty == "availability_update" and other_novelty in {"new_release", "historical_release"}:
             return False
         if wanted_novelty in {"new_release", "historical_release"} and other_novelty == "availability_update":
             return False
-        if wanted_version and other_ver and wanted_version != other_ver:
+        # Strict (version, variant) equality prevents mixing distinct _event_identity_hash
+        # values onto one dossier (which would invalidate P2 count(DISTINCT (product, version)) = 1).
+        if wanted_version != other_ver:
             return False
-        if wanted_variant and other_var and wanted_variant != other_var:
+        if wanted_variant != other_var:
             return False
         if wanted_category and other_cat and wanted_category != other_cat:
             return False
-        if brand_id and other_brand and not same_company_brands(brand_id, other_brand):
+        if strict_brand and brand_id is None and other_brand is not None:
             return False
+        if brand_id and other_brand:
+            if not same_company_brands(brand_id, other_brand):
+                return False
+            brand_confirmed = True
+    if wanted_novelty == "availability_update" and not has_update_anchor:
+        return False
+    if strict_brand and brand_id is not None and not brand_confirmed:
+        return False
     return True
 
 
@@ -751,30 +783,35 @@ def find_existing_release_dossier(
     brand_id=None,
 ):
     """Exhaustive DB-only Smart-Matcher search for an existing active ``product_release``
-    EventDossier BEFORE creating a new EventDossier for a non-release / secondary finding.
+    EventDossier BEFORE creating a new EventDossier for a release or update finding.
 
     Searches:
     1. Catalog ``Product`` matches (including same-company brands, canonical branded products
-       over community mirrors, unbranded dossied products like ``Kimi K3.1 Pro``, and
-       brand-prefixed suffixes like ``Haiku 5.5`` -> ``Claude Haiku 5.5``), then their active
-       compatible ``EventDossier``s.
+       over community mirrors, unbranded dossied products like ``Kimi K3.1 Pro``,
+       ``category="other"`` tools like ``MFlashKV``/``Qwen Code``, and brand-prefixed suffixes
+       like ``Haiku 5.5`` -> ``Claude Haiku 5.5``), then their active compatible ``EventDossier``s
+       ordered newest-first so >25 historical dossiers cannot hide a recent compatible one.
     2. Active name-matched ``EventDossier``s even when no catalog ``Product`` exists yet
-       (e.g. an esoteric model previously discovered via another post).
+       (exact normalized key across all time for distinctive product names, plus a strict
+       72-hour exact-name + brand-isolated collapse for bare brand/token waves such as
+       ``Muse``, ``M4``, or ``Qwen``).
 
     Returns the canonical existing ``EventDossier`` UUID if conclusively found, or ``None``
     when the finding should intentionally create a new ``EventDossier``. Pure junk posts
     return ``None`` so they are rejected downstream rather than polluting an existing dossier.
     """
+    from datetime import timedelta
     from types import SimpleNamespace
 
-    from django.db.models import OuterRef, Q, Subquery
+    from django.db.models import Exists, OuterRef, Q, Subquery
+    from django.utils import timezone
 
-    from core.models import EventDossier, EventDossierIntakeDecision, Product
+    from core.models import EventDossier, EventDossierClaim, EventDossierIntakeDecision, Product, ProductReleaseDetail
     from core.product_identity import _norm_offering_key, looks_like_product_name
     from core.product_release_reviews import _is_sentence_like_name, non_release_intake_reason
 
     name = (finding.get("observed_name") or "").strip()
-    if not name or _is_sentence_like_name(name) or not looks_like_product_name(name, finding):
+    if not name or _is_sentence_like_name(name):
         return None
     if post is not None:
         # Never attach pure junk (stock alerts, spam roundups, NSFW listicles) to a real dossier.
@@ -787,6 +824,10 @@ def find_existing_release_dossier(
             return None
 
     eff_brand = brand_id or finding.get("brand_id") or None
+    eff_finding = {**finding, "brand_id": eff_brand}
+    ref_time = getattr(post, "created_at", None) or getattr(post, "fetched_at", None) or timezone.now()
+    is_update = (finding.get("novelty") or None) == "availability_update"
+
     latest_outcome = EventDossierIntakeDecision.objects.filter(
         event_dossier_id=OuterRef("pk")
     ).order_by("-recorded_at", "-pk").values("outcome")[:1]
@@ -801,72 +842,153 @@ def find_existing_release_dossier(
             | ~Q(latest_outcome__in=("non_release", "scam", "superseded"))
         )
     )
+    window_72h = (ref_time - timedelta(hours=72), ref_time + timedelta(hours=72))
 
     # Pass 1: Exhaustive catalog Product lookup via Smart-Matcher.
+    # Never gate Pass 1 on looks_like_product_name(): existing catalog Products such as
+    # category='other' tools (MFlashKV, Qwen Code) or brand-qualified bare tokens (M4) must
+    # reuse their canonical Product dossier instead of minting duplicates.
     matched = identify_product(
         name,
-        finding={**finding, "brand_id": eff_brand},
+        finding=eff_finding,
         post=post,
         allow_existing_dossier_match=True,
     )
     if matched.status == "matched" and matched.product_id is not None:
         product = Product.objects.filter(pk=matched.product_id).first()
         if product is not None:
-            cand_dossiers = list(
-                base_qs.filter(
-                    Q(sources__claims__reported_product_id=product.pk)
-                    | Q(current_review__product_release__product_id=product.product_key)
+            has_product_claim = Exists(
+                EventDossierClaim.objects.filter(
+                    event_dossier_source__event_dossier_id=OuterRef("pk"),
+                    reported_product_id=product.pk,
                 )
-                .select_related("current_review")
-                .distinct()[:25]
             )
+            prod_qs = base_qs.filter(
+                has_product_claim
+                | Q(current_review__product_release__product_id=product.product_key)
+            ).select_related("current_review")
+            if is_update:
+                cand_dossiers = list(
+                    prod_qs.filter(first_seen_at__range=window_72h)
+                    .order_by("-first_seen_at", "-created_at", "-pk")[:25]
+                )
+            else:
+                recent = list(prod_qs.order_by("-first_seen_at", "-created_at", "-pk")[:25])
+                seen_ids = {d.pk for d in recent}
+                reviewed = [
+                    d
+                    for d in prod_qs.filter(current_review__isnull=False)
+                    .order_by("-first_seen_at", "-pk")[:5]
+                    if d.pk not in seen_ids
+                ]
+                cand_dossiers = reviewed + recent
             compatible = [d for d in cand_dossiers if _dossier_is_compatible(d, finding, eff_brand, post=post)]
             if compatible:
                 return _pick_canonical_dossier(compatible)
 
-    # Pass 2: Active uncataloged EventDossiers by exact normalized offering key (no 14-day cutoff).
-    if is_bare_token(name) and not eff_brand:
-        return None
-    wanted_key = _norm_offering_key(name, brand_id=eff_brand)
-    if not wanted_key:
-        return None
-    first_token = re.split(r"[\s\-/:]+", name, maxsplit=1)[0]
-    probe = first_token[:5] if len(first_token) >= 5 else first_token
-    if len(probe) < 3:
-        return None
-    name_dossiers = list(
-        base_qs.filter(
-            Q(
-                sources__claims__scope_key__startswith="pulse-name-v1:",
-                sources__claims__assertion_text__icontains=probe,
-            )
-            | Q(current_review__product_release__observed_name__icontains=probe)
-        )
-        .select_related("current_review")
-        .distinct()[:30]
-    )
-    exact_dossiers = []
-    from core.models import EventDossierClaim, ProductReleaseDetail
+    # Pass 2a: Active uncataloged EventDossiers by exact normalized offering key (no 14-day cutoff)
+    # for distinctive product names. Exclude bare tokens, bare brand/company labels, and plain
+    # single-word unversioned names (e.g. "Qwen", "Muse", "Wan") so they always route through
+    # Pass 2b's 72h rolling window and strict brand isolation.
+    from core.product_aliases import is_bare_brand_or_company_label
+    from core.product_identity import _NAME_STOPWORDS, _distinctive_token
 
-    for dossier in name_dossiers:
-        if not _dossier_is_compatible(dossier, finding, eff_brand, post=post):
-            continue
-        names_seen = set(
+    tokens = name.split()
+    is_single_plain_word = (
+        len(tokens) == 1
+        and not any(c.isdigit() for c in name)
+        and not any(c in name for c in "-_/.")
+        and not (any(c.islower() for c in name) and any(c.isupper() for c in name[1:]))
+    )
+    distinctive = (
+        looks_like_product_name(name, eff_finding)
+        and not is_bare_token(name)
+        and not is_bare_brand_or_company_label(name)
+        and not is_single_plain_word
+    )
+    if distinctive:
+        wanted_key = _norm_offering_key(name, brand_id=eff_brand)
+        first_token = re.split(r"[\s\-/:]+", name, maxsplit=1)[0]
+        probe = first_token[:5] if len(first_token) >= 5 else first_token
+        if wanted_key and len(probe) >= 3:
+            has_name_claim = Exists(
+                EventDossierClaim.objects.filter(
+                    event_dossier_source__event_dossier_id=OuterRef("pk"),
+                    scope_key__startswith="pulse-name-v1:",
+                    assertion_text__icontains=probe,
+                )
+            )
+            name_qs = base_qs.filter(
+                has_name_claim
+                | Q(current_review__product_release__observed_name__icontains=probe)
+            ).select_related("current_review")
+            if is_update:
+                name_qs = name_qs.filter(first_seen_at__range=window_72h)
+            name_dossiers = list(name_qs.order_by("-first_seen_at", "-created_at", "-pk")[:30])
+            exact_dossiers = []
+            for dossier in name_dossiers:
+                if not _dossier_is_compatible(dossier, finding, eff_brand, post=post):
+                    continue
+                names_seen = set(
+                    EventDossierClaim.objects.filter(
+                        event_dossier_source__event_dossier=dossier,
+                        scope_key__startswith="pulse-name-v1:",
+                    ).values_list("assertion_text", flat=True)[:10]
+                )
+                if dossier.current_review_id:
+                    obs = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).values_list(
+                        "observed_name", flat=True
+                    ).first()
+                    if obs:
+                        names_seen.add(obs)
+                if any(
+                    _norm_offering_key(cand, brand_id=eff_brand) == wanted_key
+                    or _norm_offering_key(cand) == wanted_key
+                    for cand in names_seen
+                ):
+                    exact_dossiers.append(dossier)
+            if exact_dossiers:
+                return _pick_canonical_dossier(exact_dossiers)
+
+    # Pass 2b: Bare brand names (Muse, Qwen, Wan), short bare tokens (M4, H3), and short
+    # proper-name uncataloged offerings: collapse exact case-insensitive matches within a
+    # strict 72h rolling window and strict brand isolation while rejecting generic lowercase
+    # prose descriptions ("new AI model", "coding agent", "recipe").
+    content_tokens = [
+        t for t in tokens if t.lower().strip("'\"()[]{},.:;!?") not in _NAME_STOPWORDS
+    ]
+    is_proper_short_name = (
+        bool(content_tokens)
+        and _distinctive_token(tokens[0])
+        and all(_distinctive_token(t) for t in content_tokens)
+    )
+    if (
+        1 <= len(tokens) <= 3
+        and 2 <= len(name) <= 40
+        and (is_bare_token(name) or is_bare_brand_or_company_label(name) or is_proper_short_name)
+    ):
+        has_exact_name = Exists(
             EventDossierClaim.objects.filter(
-                event_dossier_source__event_dossier=dossier,
+                event_dossier_source__event_dossier_id=OuterRef("pk"),
                 scope_key__startswith="pulse-name-v1:",
-            ).values_list("assertion_text", flat=True)[:10]
+                assertion_text__iexact=name,
+            )
         )
-        if dossier.current_review_id:
-            obs = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).values_list(
-                "observed_name", flat=True
-            ).first()
-            if obs:
-                names_seen.add(obs)
-        if any(_norm_offering_key(cand, brand_id=eff_brand) == wanted_key or _norm_offering_key(cand) == wanted_key for cand in names_seen):
-            exact_dossiers.append(dossier)
-    if exact_dossiers:
-        return _pick_canonical_dossier(exact_dossiers)
+        bare_dossiers = list(
+            base_qs.filter(
+                has_exact_name,
+                first_seen_at__range=window_72h,
+            )
+            .select_related("current_review")
+            .order_by("-first_seen_at", "-created_at", "-pk")[:30]
+        )
+        compatible_bare = [
+            d
+            for d in bare_dossiers
+            if _dossier_is_compatible(d, finding, eff_brand, post=post, strict_brand=True)
+        ]
+        if compatible_bare:
+            return _pick_canonical_dossier(compatible_bare)
     return None
 
 

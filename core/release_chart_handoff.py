@@ -26,6 +26,7 @@ from core.models import (
 )
 from core.product_release_dossiers import _read_pulse_packet
 from core.product_release_pipeline import canonical_dossier
+from core.publisher_accounts import claim_brand_matches_product
 
 
 @dataclass(frozen=True)
@@ -275,7 +276,9 @@ def _p2_member(anchor, siblings, finding):
             post_id=anchor.event_dossier_source.post_id, name=_anchor_observed_name(anchor, siblings),
         ):
             return None, None
-    if not re.fullmatch(r"[0-9a-f]{64}", suffix) or anchor.reported_brand_id not in (None, product.brand_id):
+    if not re.fullmatch(r"[0-9a-f]{64}", suffix) or not claim_brand_matches_product(
+        anchor.reported_brand_id, product.brand_id, allow_null=True
+    ):
         raise ValueError("Product version or owner conflicts with qualified release")
     if finding is not None:
         from core.product_identity import _event_identity_hash
@@ -311,7 +314,7 @@ def _update_claims(anchor, siblings, finding, product):
         and row.scope_key == f"pulse-weights-update-v1:{key}"
         and row.claim_kind_reference.code == "availability"
         and row.reported_product_id == product.pk
-        and row.reported_brand_id == product.brand_id
+        and claim_brand_matches_product(row.reported_brand_id, product.brand_id, allow_null=False)
     )
 
 
@@ -345,7 +348,8 @@ def _p2_evidence(claims, cutoff, *, activity=None):
         raise ValueError("Release has no unique qualified P2 product and milestone")
     milestones.extend(row for row in claims if row.extraction_version == "pulse-historical-announcement-v1"
                       and row.scope_key == f"pulse-history-v1:{product.product_key}"
-                      and row.reported_product_id == product.pk and row.reported_brand_id == product.brand_id
+                      and row.reported_product_id == product.pk
+                      and claim_brand_matches_product(row.reported_brand_id, product.brand_id, allow_null=False)
                       and row.event_dossier_source.post_id is not None
                       and row.claim_kind_reference.code in {"announcement", "source_stated_release"})
     return product, milestones, sorted(identity_hashes)
@@ -476,7 +480,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
                 if subtype in {"new_release", "historical_release", "availability_update"}
             ]
             if not eligible or any(
-                row.reported_brand_id not in (None, product.brand_id)
+                not claim_brand_matches_product(row.reported_brand_id, product.brand_id, allow_null=True)
                 or row.reported_product_id not in (None, product.pk) for row in eligible
             ):
                 raise ValueError("Reviewed release lacks an active eligible finding for the Product")
@@ -511,7 +515,7 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
             activity.extend((anchor, subtype) for anchor, subtype in evidence
                             if subtype in {"new_release", "historical_release", "availability_update"})
             activity.extend((row, "availability_update") for row in supported_update_claims
-                            if row.reported_brand_id in (None, product.brand_id))
+                            if claim_brand_matches_product(row.reported_brand_id, product.brand_id, allow_null=True))
             activity.extend((row, "launch") for row in dates)
             # A later update can have independently verified P2 evidence after
             # the original release review was completed. It can extend coverage,
@@ -538,17 +542,9 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
                     continue
                 activity.append((anchor, subtype))
                 activity.extend((row, subtype) for row in eligible_assertions)
-            reviewed_anchor = claims.filter(
-                review_decisions__review=review,
-                review_decisions__disposition="accepted",
-                claim_kind_reference__code__in=(*_DATE_KINDS, "availability"),
-            ).filter(
-                Q(reported_product_id__isnull=True) | Q(reported_product_id=product.pk),
-                Q(reported_brand_id__isnull=True) | Q(reported_brand_id=product.brand_id),
-            ).order_by("recorded_at", "pk").values_list("pk", flat=True)
         if any(
             row.reported_product_id not in (None, product.pk)
-            or row.reported_brand_id not in (None, product.brand_id)
+            or not claim_brand_matches_product(row.reported_brand_id, product.brand_id, allow_null=True)
             for row in dates
         ):
             raise ValueError("Accepted claim conflicts with reviewed Product")
@@ -588,8 +584,21 @@ def _resolve(dossier_id, *, cutoff, catalog_only, pulse_chart=False):
     day = _day(claim) if claim else None
     update_date, intake_at, intake_claim_id = _pulse_activity(activity, cutoff) if pulse_chart else (None, None, None)
     claim_id = claim.pk if claim else intake_claim_id
-    if claim_id is None and reviewed_anchor is not None:
-        claim_id = reviewed_anchor.first()
+    if claim_id is None and review is not None and pulse_chart:
+        reviewed_candidates = (
+            claims.filter(
+                review_decisions__review=review,
+                review_decisions__disposition="accepted",
+                claim_kind_reference__code__in=(*_DATE_KINDS, "availability"),
+            )
+            .filter(Q(reported_product_id__isnull=True) | Q(reported_product_id=product.pk))
+            .order_by("recorded_at", "pk")
+            .values_list("pk", "reported_brand_id")
+        )
+        for pk, reported_brand in reviewed_candidates.iterator(chunk_size=64):
+            if claim_brand_matches_product(reported_brand, product.brand_id, allow_null=True):
+                claim_id = pk
+                break
     if claim_id is None:
         raise ValueError("Release lacks a supported Product evidence claim")
     fingerprint = digest([

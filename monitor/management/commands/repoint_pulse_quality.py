@@ -11,6 +11,7 @@ import json
 
 from django.core.management.base import BaseCommand
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 
 from core.artificial_analysis import backfill_unlinked_observations
 from core.models import Brand, BrandKeyword, PostBrand, Product
@@ -34,21 +35,35 @@ class Command(BaseCommand):
         products_repointed = 0
 
         # Identify shadow brands whose display_name or nickname maps to a different tracked brand
-        # AND that have zero posts in posts_brands.
+        # AND that have zero posts in posts_brands. Use EXISTS per Brand rather than scanning
+        # the multi-million-row posts_brands table with SELECT DISTINCT.
         brands_with_posts = set(
-            PostBrand.objects.values_list("brand_id", flat=True).distinct()
+            Brand.objects.filter(
+                Exists(PostBrand.objects.filter(brand_id=OuterRef("pk")))
+            ).values_list("nickname", flat=True)
         )
+        brands_with_posts_cf = {b.casefold() for b in brands_with_posts}
         brands_with_keywords = set(
             BrandKeyword.objects.values_list("brand_id", flat=True).distinct()
         )
-        for brand in Brand.objects.filter(is_sentinel=False).order_by("nickname"):
-            if brand.nickname in brands_with_posts or brand.nickname in brands_with_keywords:
-                continue
+        candidate_brands = (
+            Brand.objects.filter(
+                Exists(Product.objects.filter(brand_id=OuterRef("pk"))),
+                is_sentinel=False,
+            )
+            .exclude(nickname__in=brands_with_posts | brands_with_keywords)
+            .order_by("nickname")
+        )
+        for brand in candidate_brands:
             target = (
                 resolve_company_brand_alias(brand.display_name)
                 or resolve_company_brand_alias(brand.nickname)
             )
-            if not target or target == brand.nickname or target not in brands_with_posts:
+            if (
+                not target
+                or target.casefold() == brand.nickname.casefold()
+                or target.casefold() not in brands_with_posts_cf
+            ):
                 continue
             qs = Product.objects.filter(brand_id=brand.nickname)
             count = qs.count()
