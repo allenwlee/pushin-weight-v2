@@ -159,11 +159,14 @@ def _card(row, *, logo_urls=None):
             "novelty_label": novelty_labels.get(novelty, _("Release type pending")),
             "pending_release_note": pending_release_note,
             "timeline_kind_label": kinds.get(row.get("timeline_date_kind")),
-            "can_open_chart": bool(
-                row.get("product_key") and not row.get("identity_conflict")
-            )
-            and (novelty != "availability_update" or bool(row.get("has_historical_launch")) or bool(row.get("product_key")))
-            and status not in {"non_release", "scam", "superseded", "retired"},
+            "can_open_chart": (
+                bool(row["chart_qualified"])
+                if "chart_qualified" in row
+                else (
+                    bool(row.get("product_key") and not row.get("identity_conflict"))
+                    and status not in {"non_release", "scam", "superseded", "retired"}
+                )
+            ),
             "state_label": states.get(status, _("Pending review")),
             "category_label": category_label,
             "category_conflict_label": _("Sources report different categories: %(categories)s.") % {
@@ -172,13 +175,14 @@ def _card(row, *, logo_urls=None):
             "discovered_label": _instant(row["discovered_at"])}
 
 
-def _prepared_pulse_page():
+def _prepared_pulse_page(feed_kind="all"):
     if not settings.PREPARED_READER_PULSE_ENABLED:
         return None
     store = reader_store()
     if store is None:
         return None
-    key = ComponentKey("pulse-releases", "en", ())
+    variant = () if feed_kind == "all" else (feed_kind,)
+    key = ComponentKey("pulse-releases", "en", variant)
     record = store.read_many([key], timezone.now()).get(key)
     return restore_prepared_pulse_releases(record)
 
@@ -218,7 +222,7 @@ def pulse(request):
         filter_tabs=filter_tabs,
     )
     cursor = request.GET.get("cursor")
-    page = _prepared_pulse_page() if (not cursor and feed_kind == "all") else None
+    page = _prepared_pulse_page(feed_kind) if not cursor else None
     if page is None:
         try:
             page = release_page(cursor=cursor, kind=feed_kind)

@@ -14,7 +14,14 @@ from django.db import transaction
 from django.db.models import Exists, OuterRef
 
 from core.artificial_analysis import backfill_unlinked_observations
-from core.models import Brand, BrandKeyword, PostBrand, Product
+from core.models import (
+    Brand,
+    BrandKeyword,
+    PostBrand,
+    PostBrandProduct,
+    Product,
+    ProductAlias,
+)
 from core.publisher_accounts import resolve_company_brand_alias
 
 
@@ -79,7 +86,38 @@ class Command(BaseCommand):
             )
             if not dry_run:
                 with transaction.atomic():
+                    product_ids = list(qs.values_list("pk", flat=True))
                     qs.update(brand_id=target)
+                    ProductAlias.objects.filter(
+                        product_id__in=product_ids,
+                        scoped_brand_id=brand.nickname,
+                    ).update(scoped_brand_id=target)
+                    old_edges = list(
+                        PostBrandProduct.objects.filter(
+                            product_id__in=product_ids,
+                            brand_id=brand.nickname,
+                        )
+                    )
+                    if old_edges:
+                        PostBrandProduct.objects.bulk_create(
+                            [
+                                PostBrandProduct(
+                                    post_id=edge.post_id,
+                                    brand_id=target,
+                                    product_id=edge.product_id,
+                                    observed_name=edge.observed_name,
+                                    source_evidence=edge.source_evidence,
+                                    verification_policy_version=edge.verification_policy_version,
+                                    created_at=edge.created_at,
+                                )
+                                for edge in old_edges
+                            ],
+                            ignore_conflicts=True,
+                        )
+                        PostBrandProduct.objects.filter(
+                            product_id__in=product_ids,
+                            brand_id=brand.nickname,
+                        ).delete()
             products_repointed += count
 
         obs_result = backfill_unlinked_observations(

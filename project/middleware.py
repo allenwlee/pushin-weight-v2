@@ -8,6 +8,25 @@ from django.http import HttpResponseForbidden
 from django.shortcuts import redirect
 
 
+def is_verified_allowed_owner(user, allowed_emails) -> bool:
+    """Return True only when user has a verified allowlisted email or Google OAuth link."""
+    if not getattr(user, "is_authenticated", False) or not allowed_emails:
+        return False
+    email = (getattr(user, "email", "") or "").strip().casefold()
+    if not email or email not in allowed_emails:
+        return False
+    if getattr(user, "is_superuser", False):
+        return True
+    from allauth.account.models import EmailAddress
+    from allauth.socialaccount.models import SocialAccount
+
+    if EmailAddress.objects.filter(
+        user=user, email__iexact=email, verified=True
+    ).exists():
+        return True
+    return SocialAccount.objects.filter(user=user, provider="google").exists()
+
+
 class LaunchAccessMiddleware:
     """Fail-closed public launch boundary with owner-email enforcement.
 
@@ -75,9 +94,8 @@ class LaunchAccessMiddleware:
                 return redirect(settings.LOGIN_URL)
             login_url = f"{settings.LOGIN_URL}?{urlencode({'next': full_path})}"
             return redirect(login_url)
-        email = (request.user.email or "").strip().casefold()
         allowed = getattr(settings, "OWNER_ALLOWED_EMAILS", frozenset())
-        if not allowed or email not in allowed:
+        if not is_verified_allowed_owner(request.user, allowed):
             return HttpResponseForbidden("This area is restricted to the site owner.")
         return self.get_response(request)
 
@@ -98,8 +116,7 @@ class StagingOwnerOnlyMiddleware:
         if not request.user.is_authenticated:
             return redirect(settings.LOGIN_URL)
 
-        email = (request.user.email or "").strip().casefold()
         allowed = settings.OLLIJA_STAGING_ALLOWED_EMAILS
-        if not allowed or email not in allowed:
+        if not is_verified_allowed_owner(request.user, allowed):
             return HttpResponseForbidden("This staging environment is owner-only.")
         return self.get_response(request)

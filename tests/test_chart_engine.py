@@ -1140,9 +1140,12 @@ def test_public_release_refresh_reads_import_and_separates_mapped_and_legacy_boa
     factory = RequestFactory()
 
     def read(**params):
-        response = single_brand_chart.chart(
-            factory.get("/general/chart/", {"release": str(event.pk), **params})
-        )
+        from types import SimpleNamespace
+
+        req = factory.get("/general/chart/", {"release": str(event.pk), **params})
+        if params.get("refresh") == "1":
+            req.user = SimpleNamespace(is_authenticated=True, is_staff=True)
+        response = single_brand_chart.chart(req)
         assert response.status_code == 200, response.content
         result = json.loads(response.content)
         assert result["product"]["anchor_source"] == "dossier-reviewed"

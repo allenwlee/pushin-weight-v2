@@ -1290,7 +1290,9 @@ def _arena_mapping_dimensions(mapping):
     )
 
 
-def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
+def _unmapped_exact_values(
+    mapping, key, start, end, *, split_arena=False, include_cutoff_day=False
+):
     """Read pre-crosswalk evidence through a reviewed mapping or guarded hindsight fallback."""
     from collections import defaultdict
 
@@ -1477,11 +1479,18 @@ def _unmapped_exact_values(mapping, key, start, end, *, split_arena=False):
                 or row.as_of_date
                 or (row.as_of_at.date() if row.as_of_at else None)
             )
-        if day is None or not start.date() <= day < end.date():
-            continue
-        bucket_start = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
-        if bucket_start < start or bucket_start + timedelta(days=1) > end:
-            continue
+        if include_cutoff_day:
+            if day is None or not start.date() <= day <= end.date():
+                continue
+            bucket_start = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+            if bucket_start < start or bucket_start > end:
+                continue
+        else:
+            if day is None or not start.date() <= day < end.date():
+                continue
+            bucket_start = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+            if bucket_start < start or bucket_start + timedelta(days=1) > end:
+                continue
         if split_arena and (
             reasoning
             or any(
@@ -1660,9 +1669,10 @@ def _single_brand_discussion(resolved):
     product = resolved.target.product
     request = resolved.request
     start, end = _complete_utc_window(request.start, request.end, request.cutoff)
-    if end <= start:
+    product_end = min(request.end, request.cutoff)
+    if end <= start and product_end <= start:
         return {"status": "outside_cutoff", "daily": {}}
-    if product.brand_id:
+    if product.brand_id and end > start:
         counts = _brand_daily_post_counts(product.brand_id, start, end, request.cutoff)
         if request.classifications:
             filtered = brand_discussion(resolved)
@@ -1672,9 +1682,11 @@ def _single_brand_discussion(resolved):
             selected = filtered.get("daily", {})
             counts = {day: selected.get(day, 0) for day in counts}
         result = {"status": "stored_only", "daily": counts}
+    elif product.brand_id:
+        result = {"status": "outside_cutoff", "daily": {}}
     else:
         result = {"status": "brand_unavailable", "daily": {}}
-    if resolved.target.dossier_id and not request.classifications:
+    if resolved.target.dossier_id and not request.classifications and product_end > start:
         from django.db.models import Q
 
         from core.models import PostBrandProduct, PostSubjectAttribution
@@ -1735,7 +1747,7 @@ def _single_brand_discussion(resolved):
             Post.objects.filter(
                 pk__in=edges.union(mentions),
                 created_at__gte=start,
-                created_at__lt=end,
+                created_at__lte=product_end,
             )
             .annotate(day=TruncDate("created_at", tzinfo=UTC))
             .values("day")
@@ -1861,14 +1873,18 @@ def _artificial_analysis_lines(
 ):
     """Build observed Artificial Analysis v2 series directly from product-linked MetricValues."""
     from collections import defaultdict
+    from urllib.parse import quote
 
-    from core.models import MetricValue
+    from core.models import DataSource, MetricValue
 
-    if product is None or end <= start:
+    if product is None or getattr(product, "pk", None) is None or end <= start:
+        return []
+    if not DataSource.objects.filter(pk="artificial_analysis", enabled=True).exists():
         return []
     rows = (
         MetricValue.objects.filter(
             observation__run__job__source_id="artificial_analysis",
+            observation__run__status__in=("success", "partial"),
             observation__product_id=product.pk,
             observation__status="ok",
             observation__observed_at__lte=end,
@@ -1886,44 +1902,63 @@ def _artificial_analysis_lines(
         )
         .order_by("as_of_date", "observation__observed_at", "pk")
     )
-    by_metric = defaultdict(dict)
-    identifier_by_metric = {}
+    # Partition by (metric_key, category_key) so distinct media leaderboards are never
+    # blended via max(val); within one board/day, the latest observed_at wins.
+    series_by_partition = defaultdict(dict)
+    identifier_by_partition = {}
     for key, as_of_date, fval, ival, source_identifier, category_key in rows:
         val = fval if fval is not None else (float(ival) if ival is not None else None)
         if val is None or as_of_date is None:
             continue
         offset = (as_of_date - anchor).days
-        # Deterministic aggregation when multiple AA variants/boards map to one product on the same day.
-        prev = by_metric[key].get(offset)
-        if prev is None or val > prev:
-            by_metric[key][offset] = val
-            identifier_by_metric[key] = (
-                f"{source_identifier} ({category_key})"
-                if key == "media_elo" and category_key
-                else source_identifier
-            )
+        board = (category_key or "").strip() if key == "media_elo" else ""
+        part = (key, board)
+        series_by_partition[part][offset] = val
+        identifier_by_partition[part] = (
+            f"{source_identifier} ({board})" if board else source_identifier
+        )
 
-    specs = (
-        ("intelligence_index", "AI Ranking Lab* Intelligence Index", "index"),
-        ("media_elo", "AI Ranking Lab* Arena ELO", "elo"),
-    )
     output = []
-    for key, label, unit in specs:
-        values = by_metric.get(key)
-        if not values:
-            continue
+    idx_values = series_by_partition.get(("intelligence_index", ""))
+    if idx_values:
         output.append(
             line_fn(
                 "artificial_analysis",
-                key,
-                label,
-                unit,
-                values,
+                "intelligence_index",
+                "AI Ranking Lab* Intelligence Index",
+                "index",
+                idx_values,
                 {},
                 status="available",
-                identifier=identifier_by_metric.get(key),
+                identifier=identifier_by_partition.get(("intelligence_index", "")),
             )
         )
+    media_parts = sorted(
+        (part for part in series_by_partition if part[0] == "media_elo"),
+        key=lambda p: (-len(series_by_partition[p]), p[1]),
+    )
+    for i, part in enumerate(media_parts):
+        _, board = part
+        values = series_by_partition[part]
+        label = (
+            f"AI Ranking Lab* Arena ELO ({board})"
+            if board and len(media_parts) > 1
+            else "AI Ranking Lab* Arena ELO"
+        )
+        item = line_fn(
+            "artificial_analysis",
+            "media_elo",
+            label,
+            "elo",
+            values,
+            {},
+            status="available",
+            identifier=identifier_by_partition.get(part),
+        )
+        if i > 0 and board:
+            item["key"] = f"artificial_analysis:media_elo:{quote(board, safe='')}"
+            item["default_visible"] = False
+        output.append(item)
     return output
 
 
@@ -1952,7 +1987,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
     # Observation-only charts use the start of the reading window for numeric
     # offsets. This date never becomes a release milestone in the response.
     anchor = release_day or request.start.date()
-    discussion = _single_brand_discussion(resolved) if release_day else {}
+    discussion = _single_brand_discussion(resolved)
     is_pulse = bool(getattr(getattr(request, "target", None), "pulse", False))
     capture_since = request.cutoff - timedelta(days=14) if is_pulse else None
     latest_observations = []
@@ -1996,29 +2031,31 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                           status="available", identifier=str(resolved.target.product.product_key)))
     candidates = defaultdict(list)
     drafts = {}
-    filtered_reasons = {}
+    hard_filtered_reasons = {}
+    draft_filtered_reasons = {}
     for index, metric in enumerate(resolved.metrics):
         if metric.mapping is not None:
             if is_pulse:
                 if metric.mapping.pk not in drafts:
                     drafts[metric.mapping.pk] = unapproved_release_metric_draft(metric.mapping)
                 if drafts[metric.mapping.pk]:
-                    filtered_reasons.setdefault(
+                    draft_filtered_reasons.setdefault(
                         metric.mapping.source_id, "unapproved_release_draft"
                     )
                     continue
             if metric.mapping.source_id == "github" and not dedicated_product_mapping(
                 metric.mapping
             ):
-                filtered_reasons.setdefault("github", "non_dedicated_mapping")
+                hard_filtered_reasons.setdefault("github", "non_dedicated_mapping")
                 continue
             candidates[(metric.mapping.source_id, metric.selection.metric_key)].append(
                 (index, metric)
             )
         elif metric.unavailable_reason:
-            filtered_reasons.setdefault(
-                metric.selection.metric_key, metric.unavailable_reason
-            )
+            sel_source = getattr(metric.selection, "source_id", None)
+            if sel_source:
+                hard_filtered_reasons.setdefault(sel_source, metric.unavailable_reason)
+    filtered_reasons = {**draft_filtered_reasons, **hard_filtered_reasons}
     metrics = list(SINGLE_BRAND_METRICS)
     known = {(source, key) for source, key, _, _ in metrics}
     for (source, key), options in sorted(candidates.items()):
@@ -2030,6 +2067,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
 
     # Path 2 read-only fallback: in hindsight mode, allow guarded catalog / unique HF
     # repo_id reads for sources that have no eligible purpose="metric" mapping yet.
+    # Automatic unapproved release drafts do NOT block Path 2 catalog/repo_id reads.
     limited_sources = set(getattr(resolved, "limited_sources", ()))
     candidate_sources = {source for source, _ in candidates}
     fallback_sources = [
@@ -2037,7 +2075,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
         for source in sorted({src for src, _, _, _ in metrics})
         if source not in candidate_sources
         and source not in limited_sources
-        and source not in filtered_reasons
+        and source not in hard_filtered_reasons
     ]
     fallbacks = {}
     fallback_diagnostics = {}
@@ -2064,6 +2102,7 @@ def build_single_brand_chart(request: ChartRequest, *, start_day=-14, end_day=29
                         key,
                         request.start,
                         min(request.end, request.cutoff),
+                        include_cutoff_day=is_pulse,
                         **({"split_arena": True} if is_arena else {}),
                     )
                 except ValueError:

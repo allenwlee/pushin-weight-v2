@@ -31,6 +31,7 @@
     star.className = 'arl-note-star';
     star.textContent = '*';
     star.dataset.tooltip = ARL_TOOLTIP;
+    star.title = ARL_TOOLTIP;
     star.setAttribute('aria-label', ARL_TOOLTIP);
     frag.append(star);
     const rest = raw.slice(idx + marker.length);
@@ -55,17 +56,22 @@
     return wrap;
   }
   function ensureLiveCursorLoop() {
-    if (reducedMotion || liveCursorRaf || !chart) return;
+    if (reducedMotion || liveCursorRaf || !chart || document.hidden) return;
     let lastTick = 0;
     function tick(ts) {
-      if (!chart || chart._destroyed) {
+      if (!chart || !chart.ctx || !chart.canvas || !chart.canvas.isConnected || document.hidden) {
         liveCursorRaf = 0;
         return;
       }
       if (ts - lastTick >= 55) {
         lastTick = ts;
         liveCursorPhase = (ts % 1500) / 1500;
-        chart.draw();
+        try {
+          chart.draw();
+        } catch {
+          liveCursorRaf = 0;
+          return;
+        }
       }
       liveCursorRaf = requestAnimationFrame(tick);
     }
@@ -435,6 +441,9 @@
     load();
   });
   el('ce-refresh').addEventListener('click', () => load(true));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && chart) ensureLiveCursorLoop();
+  });
   window.addEventListener('pagehide', () => {
     if (liveCursorRaf) {
       cancelAnimationFrame(liveCursorRaf);
@@ -443,6 +452,11 @@
     if (chart) {
       chart.destroy();
       chart = null;
+    }
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && payload && !chart) {
+      draw();
     }
   });
   load();

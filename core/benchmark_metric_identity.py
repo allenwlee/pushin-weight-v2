@@ -430,6 +430,7 @@ def register_source(key):
             "website_url": url,
             "adapter_key": adapter,
             "identifier_normalizer": normalizer,
+            "enabled": key == "artificial_analysis",
         },
     )
 

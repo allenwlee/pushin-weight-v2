@@ -9,14 +9,19 @@
   if (!chartBaseUrl) return;
 
   const COLORS = ['#315ccc', '#dd734e', '#439f93', '#9e65ad', '#cfad50', '#5a769d', '#d05c69', '#8b5675'];
-  const SECONDARY_ARENA_KEYS = new Set([
-    'arena:rating_lower',
-    'arena:rating_upper',
-    'arena:variance',
+  const SECONDARY_ARENA_METRICS = new Set([
+    'rating_lower',
+    'rating_upper',
+    'variance',
   ]);
   const MAX_CONCURRENT = 3;
+  const FETCH_TIMEOUT_MS = 15000;
 
   const activeCharts = new Map();
+  const payloadByCard = new Map();
+  const wrapByCard = new Map();
+  const visibleCards = new Set();
+  const activeControllers = new Set();
   const hiddenSeriesByCard = new Map();
   const pendingQueue = [];
   const startedCards = new Set();
@@ -56,6 +61,7 @@
     star.className = 'arl-note-star';
     star.textContent = '*';
     star.dataset.tooltip = ARL_TOOLTIP;
+    star.title = ARL_TOOLTIP;
     star.setAttribute('aria-label', ARL_TOOLTIP);
     frag.append(star);
     const rest = raw.slice(idx + marker.length);
@@ -82,18 +88,25 @@
   }
 
   function ensureLiveCursorLoop() {
-    if (reducedMotion || liveCursorRaf || activeCharts.size === 0) return;
+    if (reducedMotion || liveCursorRaf || activeCharts.size === 0 || document.hidden) return;
     let lastTick = 0;
     function tick(ts) {
-      if (activeCharts.size === 0) {
+      if (activeCharts.size === 0 || document.hidden) {
         liveCursorRaf = 0;
         return;
       }
       if (ts - lastTick >= 55) {
         lastTick = ts;
         liveCursorPhase = (ts % 1500) / 1500;
-        for (const chartInst of activeCharts.values()) {
-          if (chartInst && !chartInst._destroyed) chartInst.draw();
+        for (const [cardId, chartInst] of activeCharts.entries()) {
+          if (visibleCards.size > 0 && !visibleCards.has(cardId)) continue;
+          if (chartInst && chartInst.ctx && chartInst.canvas && chartInst.canvas.isConnected) {
+            try {
+              chartInst.draw();
+            } catch {
+              // Ignore destroyed/detached canvas draw errors
+            }
+          }
         }
       }
       liveCursorRaf = requestAnimationFrame(tick);
@@ -180,10 +193,43 @@
 
   function pointPct(line, point) {
     if (!point) return null;
-    const value = (line.source === 'arena' || line.source === 'artificial_analysis') ? point.percent : point.smooth_percent;
+    const value = (line.source === 'arena' || line.source === 'artificial_analysis')
+      ? point.percent
+      : (point.smooth_percent != null ? point.smooth_percent : point.percent);
     if (value == null) return null;
     const numeric = Number(value);
     return Number.isFinite(numeric) ? numeric : null;
+  }
+
+  function indexedFromFirstRaw(pts) {
+    let base = null;
+    for (const pt of pts) {
+      if (pt && pt.raw != null) {
+        const val = Number(pt.raw);
+        if (Number.isFinite(val)) {
+          base = val;
+          break;
+        }
+      }
+    }
+    return pts.map(pt => {
+      if (!pt || pt.raw == null || base == null) return null;
+      const val = Number(pt.raw);
+      if (!Number.isFinite(val)) return null;
+      if (base === 0) return val === 0 ? 0 : null;
+      return ((val - base) / Math.abs(base)) * 100;
+    });
+  }
+
+  function isSecondaryArenaLine(line) {
+    if (!line || line.source !== 'arena') return false;
+    if (SECONDARY_ARENA_METRICS.has(line.metric)) return true;
+    const key = String(line.key || '');
+    return (
+      key.startsWith('arena:rating_lower')
+      || key.startsWith('arena:rating_upper')
+      || key.startsWith('arena:variance')
+    );
   }
 
   function lineHasData(line, payload) {
@@ -203,24 +249,41 @@
     }
 
     const activeLines = (payload.lines || []).filter(
-      line => !SECONDARY_ARENA_KEYS.has(line.key) && lineHasData(line, payload)
+      line => !isSecondaryArenaLine(line) && line.default_visible !== false && lineHasData(line, payload)
     );
     if (!activeLines.length) {
-      if (loadingEl) loadingEl.textContent = labels.noObservations || 'No observations yet';
+      const sourcesCount = Number(wrap.dataset.sourcesCount || 0);
+      if (loadingEl) {
+        loadingEl.hidden = false;
+        loadingEl.textContent = sourcesCount > 0
+          ? (labels.sourcesLinkedPending || 'Source post linked — awaiting metric verification')
+          : (labels.noObservations || 'No observations yet');
+      }
       return;
     }
 
-    const hasPct = activeLines.some(
+    const linesWithPct = activeLines.filter(
       line => visiblePoints(line, payload).some(point => pointPct(line, point) != null)
     );
-    const mode = hasPct ? 'pct' : 'raw';
-    const plotted = mode === 'pct' ? activeLines : [activeLines[0]];
+    let mode;
+    if (linesWithPct.length === activeLines.length) {
+      mode = 'pct';
+    } else if (activeLines.length > 1) {
+      mode = 'indexed';
+    } else {
+      mode = 'raw';
+    }
+    const plotted = activeLines;
     const days = visiblePoints(plotted[0], payload).map(point => point.date);
 
     if (axisEl) {
-      axisEl.textContent = mode === 'pct'
-        ? (labels.axisPct || 'Change from reference (%)')
-        : `${plotted[0].label}${plotted[0].unit ? ` (${plotted[0].unit})` : ''}`;
+      if (mode === 'pct') {
+        axisEl.textContent = labels.axisPct || 'Change from reference (%)';
+      } else if (mode === 'indexed') {
+        axisEl.textContent = labels.axisFirstReading || 'Indexed to first reading (%)';
+      } else {
+        axisEl.textContent = `${plotted[0].label}${plotted[0].unit ? ` (${plotted[0].unit})` : ''}`;
+      }
     }
     if (statEl) {
       statEl.textContent = `${plotted.length} ${plotted.length === 1 ? (labels.lineSingular || 'line') : (labels.linePlural || 'lines')}`;
@@ -236,11 +299,15 @@
       const datasets = plotted.map(line => {
         const origIdx = payload.lines.indexOf(line);
         const pts = visiblePoints(line, payload);
-        const values = pts.map(point => (
-          mode === 'pct'
-            ? pointPct(line, point)
-            : (point.raw != null ? Number(point.raw) : null)
-        ));
+        let values;
+        if (mode === 'pct') {
+          values = pts.map(point => pointPct(line, point));
+        } else if (mode === 'indexed') {
+          const pctVals = pts.map(point => pointPct(line, point));
+          values = pctVals.some(v => v != null) ? pctVals : indexedFromFirstRaw(pts);
+        } else {
+          values = pts.map(point => (point.raw != null ? Number(point.raw) : null));
+        }
         const obsCount = values.filter(v => v != null).length;
         return {
           key: line.key,
@@ -276,7 +343,7 @@
               cornerRadius: 7,
               callbacks: {
                 title: items => items.length ? shortDate(days[items[0].dataIndex]) : '',
-                label: item => `${item.dataset.label}: ${mode === 'pct' ? pct(item.parsed.y) : num(item.parsed.y, 1)}`,
+                label: item => `${item.dataset.label}: ${(mode === 'pct' || mode === 'indexed') ? pct(item.parsed.y) : num(item.parsed.y, 1)}`,
               },
             },
           },
@@ -299,7 +366,7 @@
                 maxTicksLimit: 4,
                 color: '#657792',
                 font: { size: 10 },
-                callback: v => mode === 'pct' ? pct(v) : num(v, 0),
+                callback: v => (mode === 'pct' || mode === 'indexed') ? pct(v) : num(v, 0),
               },
             },
           },
@@ -342,27 +409,49 @@
     url.searchParams.set('release', releaseId);
     url.searchParams.set('lang', locale);
 
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
       let response;
       for (let attempt = 0; attempt < 3; attempt++) {
-        response = await fetch(url, { cache: 'no-store' });
+        response = await fetch(url, { cache: 'no-store', signal: controller.signal });
         if (response.status !== 429 || attempt === 2) break;
-        const retryAfter = Number(response.headers.get('Retry-After'));
+        const rawHeader = response.headers.get('Retry-After');
+        const retryAfter = (rawHeader !== null && rawHeader.trim() !== '') ? Number(rawHeader) : NaN;
         const delayMs = (Number.isFinite(retryAfter) ? Math.min(4, Math.max(1, retryAfter)) : 2) * 1000;
-        await new Promise(resolve => setTimeout(resolve, delayMs));
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, delayMs);
+          controller.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
       }
+      if (controller.signal.aborted || !wrap.isConnected) return;
       if (!response || !response.ok) {
         if (loadingEl) loadingEl.textContent = labels.unavailable || 'Chart unavailable';
         return;
       }
       const payload = await response.json();
+      if (controller.signal.aborted || !wrap.isConnected) return;
       if (!payload || !Array.isArray(payload.lines) || !payload.lines.length) {
-        if (loadingEl) loadingEl.textContent = labels.noObservations || 'No observations yet';
+        const sourcesCount = Number(wrap.dataset.sourcesCount || 0);
+        if (loadingEl) {
+          loadingEl.textContent = sourcesCount > 0
+            ? (labels.sourcesLinkedPending || 'Source post linked — awaiting metric verification')
+            : (labels.noObservations || 'No observations yet');
+        }
         return;
       }
+      payloadByCard.set(releaseId, payload);
       renderCardChart(wrap, payload);
-    } catch {
-      if (loadingEl) loadingEl.textContent = labels.unavailable || 'Chart unavailable';
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (loadingEl && wrap.isConnected) loadingEl.textContent = labels.unavailable || 'Chart unavailable';
+    } finally {
+      clearTimeout(timeoutId);
+      activeControllers.delete(controller);
     }
   }
 
@@ -387,6 +476,8 @@
 
   const wraps = [...grid.querySelectorAll('.card-chart-wrap[data-chart-release]')];
   wraps.forEach(wrap => {
+    const releaseId = wrap.dataset.chartRelease;
+    if (releaseId) wrapByCard.set(releaseId, wrap);
     const frame = wrap.querySelector('.card-chart-frame');
     const detailUrl = wrap.dataset.detailUrl;
     if (frame && detailUrl) {
@@ -397,23 +488,52 @@
   if ('IntersectionObserver' in window) {
     const observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
+        const releaseId = entry.target.dataset.chartRelease;
         if (entry.isIntersecting) {
-          observer.unobserve(entry.target);
+          if (releaseId) visibleCards.add(releaseId);
           enqueueCard(entry.target);
+        } else if (releaseId) {
+          visibleCards.delete(releaseId);
         }
       }
     }, { rootMargin: '220px 0px' });
     wraps.forEach(wrap => observer.observe(wrap));
   } else {
-    wraps.forEach(enqueueCard);
+    wraps.forEach(wrap => {
+      if (wrap.dataset.chartRelease) visibleCards.add(wrap.dataset.chartRelease);
+      enqueueCard(wrap);
+    });
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) ensureLiveCursorLoop();
+  });
 
   window.addEventListener('pagehide', () => {
     if (liveCursorRaf) {
       cancelAnimationFrame(liveCursorRaf);
       liveCursorRaf = 0;
     }
+    for (const ctrl of activeControllers) ctrl.abort();
+    activeControllers.clear();
     for (const chartInst of activeCharts.values()) chartInst.destroy();
     activeCharts.clear();
+  });
+
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    for (const [releaseId, payload] of payloadByCard.entries()) {
+      const wrap = wrapByCard.get(releaseId);
+      if (wrap && wrap.isConnected && !activeCharts.has(releaseId)) {
+        renderCardChart(wrap, payload);
+      }
+    }
+    for (const wrap of wraps) {
+      const releaseId = wrap.dataset.chartRelease;
+      if (releaseId && !payloadByCard.has(releaseId)) {
+        startedCards.delete(releaseId);
+        enqueueCard(wrap);
+      }
+    }
   });
 })();

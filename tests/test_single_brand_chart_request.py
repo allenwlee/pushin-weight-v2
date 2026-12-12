@@ -79,12 +79,17 @@ def test_chart_cache_reuses_result_but_update_recalculates(monkeypatch):
         == 200
     )
     assert build.call_count == 1
+    # Anonymous ?refresh=1 must not bust cache (Finding #21).
     assert (
         single_brand_chart.chart(
             RequestFactory().get("/general/chart/", dict(params, refresh="1"))
         ).status_code
         == 200
     )
+    assert build.call_count == 1
+    refresh_req = RequestFactory().get("/general/chart/", dict(params, refresh="1"))
+    refresh_req.user = SimpleNamespace(is_authenticated=True, is_staff=True)
+    assert single_brand_chart.chart(refresh_req).status_code == 200
     assert build.call_count == 2
 
 
@@ -365,7 +370,9 @@ def test_explicit_refresh_invalidates_default_example_cache(monkeypatch):
     factory = RequestFactory()
     first = json.loads(single_brand_chart.chart(factory.get("/general/chart/")).content)
     params = {"product": str(product.product_key), "release_date": "2026-08-13", "refresh": "1"}
-    refreshed = json.loads(single_brand_chart.chart(factory.get("/general/chart/", params)).content)
+    refresh_req = factory.get("/general/chart/", params)
+    refresh_req.user = SimpleNamespace(is_authenticated=True, is_staff=True)
+    refreshed = json.loads(single_brand_chart.chart(refresh_req).content)
     again = json.loads(single_brand_chart.chart(factory.get("/general/chart/")).content)
     assert (first["as_of"], refreshed["as_of"], again["as_of"]) == (1, 2, 3)
     assert again["product"]["anchor_source"] == "owner-confirmed"
@@ -431,6 +438,7 @@ def test_release_cache_distinguishes_evidence_and_refreshes_empty_result(monkeyp
     monkeypatch.setattr(
         single_brand_chart, "_metric_cache_version", lambda *args, **kwargs: "0:0:0:0:0"
     )
+    monkeypatch.setattr(single_brand_chart, "_RELEASE_META_CACHE_SECONDS", 0)
     values = []
 
     def calculate(request):
@@ -447,17 +455,19 @@ def test_release_cache_distinguishes_evidence_and_refreshes_empty_result(monkeyp
     monkeypatch.setattr(single_brand_chart, "_calculate_chart", build)
     factory = RequestFactory()
 
-    def read(**params):
-        response = single_brand_chart.chart(
-            factory.get("/general/chart/", {"release": str(dossier_id), **params})
-        )
+    def read(staff=False, **params):
+        req = factory.get("/general/chart/", {"release": str(dossier_id), **params})
+        if staff:
+            req.user = SimpleNamespace(is_authenticated=True, is_staff=True)
+        response = single_brand_chart.chart(req)
         assert response.status_code == 200
         return json.loads(response.content)["lines"][0]["values"]
 
     assert read() == []
     values.append(0)
     assert read() == []
-    assert read(refresh="1") == [0]
+    assert read(refresh="1") == []
+    assert read(staff=True, refresh="1") == [0]
     assert read() == [0]
     evidence.fingerprint = "b" * 64
     values.append(18)

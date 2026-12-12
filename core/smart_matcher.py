@@ -882,6 +882,16 @@ def find_existing_release_dossier(
                     if d.pk not in seen_ids
                 ]
                 cand_dossiers = reviewed + recent
+            # If a binding-reviewed canonical dossier already exists for this Product
+            # (with no version/variant conflict), do NOT consolidate new_release posts
+            # onto a second unreviewed shadow dossier (source_count > 1), because P2
+            # reconciliation refuses to merge consolidated unreviewed new_release dossiers
+            # into a binding-reviewed target. Returning None keeps each incoming post as a
+            # single-post dossier that P2 merges cleanly into the reviewed dossier.
+            from core.event_dossiers import binding_review as _binding_review
+
+            if not is_update and any(_binding_review(d) is not None for d in cand_dossiers):
+                return None
             compatible = [d for d in cand_dossiers if _dossier_is_compatible(d, finding, eff_brand, post=post)]
             if compatible:
                 return _pick_canonical_dossier(compatible)
@@ -909,7 +919,7 @@ def find_existing_release_dossier(
     if distinctive:
         wanted_key = _norm_offering_key(name, brand_id=eff_brand)
         first_token = re.split(r"[\s\-/:]+", name, maxsplit=1)[0]
-        probe = first_token[:5] if len(first_token) >= 5 else first_token
+        probe = first_token[:4] if len(first_token) >= 4 else first_token
         if wanted_key and len(probe) >= 3:
             has_name_claim = Exists(
                 EventDossierClaim.objects.filter(
@@ -925,35 +935,51 @@ def find_existing_release_dossier(
             if is_update:
                 name_qs = name_qs.filter(first_seen_at__range=window_72h)
             name_dossiers = list(name_qs.order_by("-first_seen_at", "-created_at", "-pk")[:30])
+            # Batch-fetch pulse-name claims and reviewed observed_names to avoid N+1 queries.
+            cand_ids = [d.pk for d in name_dossiers]
+            names_by_dossier = {}
+            if cand_ids:
+                for did, text in EventDossierClaim.objects.filter(
+                    event_dossier_source__event_dossier_id__in=cand_ids,
+                    scope_key__startswith="pulse-name-v1:",
+                ).values_list("event_dossier_source__event_dossier_id", "assertion_text"):
+                    bucket = names_by_dossier.setdefault(did, set())
+                    if len(bucket) < 15:
+                        bucket.add(text)
+                rev_ids = [d.current_review_id for d in name_dossiers if d.current_review_id]
+                obs_by_rev = dict(
+                    ProductReleaseDetail.objects.filter(review_id__in=rev_ids).values_list(
+                        "review_id", "observed_name"
+                    )
+                ) if rev_ids else {}
+            else:
+                obs_by_rev = {}
+            from core.event_dossiers import binding_review as _binding_review
+
             exact_dossiers = []
             for dossier in name_dossiers:
-                if not _dossier_is_compatible(dossier, finding, eff_brand, post=post):
-                    continue
-                names_seen = set(
-                    EventDossierClaim.objects.filter(
-                        event_dossier_source__event_dossier=dossier,
-                        scope_key__startswith="pulse-name-v1:",
-                    ).values_list("assertion_text", flat=True)[:10]
-                )
-                if dossier.current_review_id:
-                    obs = ProductReleaseDetail.objects.filter(review_id=dossier.current_review_id).values_list(
-                        "observed_name", flat=True
-                    ).first()
-                    if obs:
-                        names_seen.add(obs)
-                if any(
+                names_seen = set(names_by_dossier.get(dossier.pk, ()))
+                obs = obs_by_rev.get(dossier.current_review_id)
+                if obs:
+                    names_seen.add(obs)
+                if not any(
                     _norm_offering_key(cand, brand_id=eff_brand) == wanted_key
                     or _norm_offering_key(cand) == wanted_key
                     for cand in names_seen
                 ):
-                    exact_dossiers.append(dossier)
+                    continue
+                if not is_update and _binding_review(dossier) is not None:
+                    return None
+                if not _dossier_is_compatible(dossier, finding, eff_brand, post=post):
+                    continue
+                exact_dossiers.append(dossier)
             if exact_dossiers:
                 return _pick_canonical_dossier(exact_dossiers)
 
-    # Pass 2b: Bare brand names (Muse, Qwen, Wan), short bare tokens (M4, H3), and short
-    # proper-name uncataloged offerings: collapse exact case-insensitive matches within a
-    # strict 72h rolling window and strict brand isolation while rejecting generic lowercase
-    # prose descriptions ("new AI model", "coding agent", "recipe").
+    # Pass 2b: Bare brand names (Muse, Qwen, Wan), brand-qualified short bare tokens (M4, H3),
+    # and short proper-name uncataloged offerings: collapse exact case-insensitive matches
+    # within a strict 72h rolling window and strict brand isolation while rejecting generic
+    # lowercase prose descriptions ("new AI model", "coding agent", "recipe").
     content_tokens = [
         t for t in tokens if t.lower().strip("'\"()[]{},.:;!?") not in _NAME_STOPWORDS
     ]
@@ -965,15 +991,35 @@ def find_existing_release_dossier(
     if (
         1 <= len(tokens) <= 3
         and 2 <= len(name) <= 40
-        and (is_bare_token(name) or is_bare_brand_or_company_label(name) or is_proper_short_name)
+        and (
+            (is_bare_token(name) and bool(eff_brand))
+            or is_bare_brand_or_company_label(name)
+            or is_proper_short_name
+        )
     ):
-        has_exact_name = Exists(
-            EventDossierClaim.objects.filter(
+        import hashlib
+        from django.db import connection
+        from django.db.models import CharField, Func
+        from django.db.models.functions import Upper
+
+        name_filter = Q(assertion_text__iexact=name)
+        if connection.vendor == "postgresql":
+            name_md5 = hashlib.md5(name.upper().encode("utf-8")).hexdigest()
+            exact_qs = EventDossierClaim.objects.annotate(
+                _name_hash=Func(Upper("assertion_text"), function="MD5", output_field=CharField())
+            ).filter(
                 event_dossier_source__event_dossier_id=OuterRef("pk"),
                 scope_key__startswith="pulse-name-v1:",
+                _name_hash=name_md5,
                 assertion_text__iexact=name,
             )
-        )
+        else:
+            exact_qs = EventDossierClaim.objects.filter(
+                name_filter,
+                event_dossier_source__event_dossier_id=OuterRef("pk"),
+                scope_key__startswith="pulse-name-v1:",
+            )
+        has_exact_name = Exists(exact_qs)
         bare_dossiers = list(
             base_qs.filter(
                 has_exact_name,

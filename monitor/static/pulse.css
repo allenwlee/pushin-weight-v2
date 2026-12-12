@@ -516,13 +516,17 @@
   padding: 0 1px;
 }
 .arl-note-star:hover::after,
-.arl-note-star:focus::after {
+.arl-note-star:focus::after,
+button:focus-visible .arl-note-star::after {
   content: attr(data-tooltip);
   position: absolute;
   bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
-  white-space: nowrap;
+  width: max-content;
+  max-width: min(220px, 75vw);
+  white-space: normal;
+  text-align: center;
   background: #18212d;
   color: #ffffff;
   font-size: 10.5px;

@@ -64,7 +64,7 @@
   </div>
   {% endif %}
   {% if entry.can_open_chart %}
-  <div class="card-chart-wrap" data-chart-release="{{ entry.id }}" data-detail-url="{% url 'pulse_detail' entry.id %}?locale={{ active_locale }}">
+  <div class="card-chart-wrap" data-chart-release="{{ entry.id }}" data-sources-count="{{ entry.sources_count }}" data-detail-url="{% url 'pulse_detail' entry.id %}?locale={{ active_locale }}">
     <div class="card-chart-top"><span class="card-chart-axis"></span><span class="card-chart-stat"></span></div>
     <div class="card-chart-frame">
       <canvas role="img" aria-label="{% trans 'Observed metrics chart' %}"></canvas>
@@ -85,7 +85,7 @@
 </article>
 {% endfor %}
 </div>
-<span id="pulse-card-labels" hidden data-axis-pct="{% trans 'Change from reference (%)' %}" data-line-singular="{% trans 'line' %}" data-line-plural="{% trans 'lines' %}" data-no-observations="{% trans 'No observations yet' %}" data-unavailable="{% trans 'Chart unavailable' %}"></span>
+<span id="pulse-card-labels" hidden data-axis-pct="{% trans 'Change from reference (%)' %}" data-axis-first-reading="{% trans 'Indexed to first reading (%)' %}" data-line-singular="{% trans 'line' %}" data-line-plural="{% trans 'lines' %}" data-no-observations="{% trans 'No observations yet' %}" data-sources-linked-pending="{% trans 'Source post linked — awaiting metric verification' %}" data-unavailable="{% trans 'Chart unavailable' %}"></span>
 {% else %}
 <section class="empty"><h2>{% trans 'No release discoveries yet' %}</h2><p class="muted">{% trans 'Saved release discoveries will appear here.' %}</p></section>
 {% endif %}

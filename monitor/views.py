@@ -7148,10 +7148,12 @@ _FROZEN_RUN_COPY = {
 def _can_review_products(request: HttpRequest) -> bool:
     if not request.user.is_authenticated:
         return False
-    email = (request.user.email or "").strip().casefold()
-    return bool(request.user.is_staff or (
-        email and email in settings.PRODUCT_REVIEW_OWNER_EMAILS
-    ))
+    from project.middleware import is_verified_allowed_owner
+
+    return bool(
+        request.user.is_staff
+        or is_verified_allowed_owner(request.user, settings.PRODUCT_REVIEW_OWNER_EMAILS)
+    )
 
 
 def _product_review_context(

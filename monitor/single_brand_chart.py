@@ -6,11 +6,12 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time as clock
 from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from uuid import UUID, uuid4
 
 from django.conf import settings
@@ -44,7 +45,9 @@ except OSError:
     logger.warning("Chart cache unavailable; using process-local cache", exc_info=True)
     cache = caches["default"]
 _CHART_CACHE_SECONDS = 300
+_RELEASE_META_CACHE_SECONDS = 60
 _CHART_BUILD_LOCK = Lock()
+_GLOBAL_CHART_BUILD_SEMAPHORE = BoundedSemaphore(value=4)
 _CHART_BUILD_INTERVAL_SECONDS = 3
 _LAST_BUILD_FINISHED = float("-inf")
 _PRODUCT_LOCKS_GUARD = Lock()
@@ -53,11 +56,18 @@ _LAST_BUILD_FINISHED_BY_PRODUCT: dict[str, float] = {}
 _MAX_TRACKED_PRODUCT_KEYS = 512
 _REDIS_CACHE_PREFIX = "pw:chartengine:v3:"
 _REDIS_LOCK_PREFIX = "pw:chartengine:lock:"
-_REDIS_LOCK_TTL_MS = 20000
+_REDIS_LOCK_TTL_MS = 30000
+_REDIS_CIRCUIT_OPEN_UNTIL = 0.0
+_REDIS_CIRCUIT_COOLDOWN_SECONDS = 10.0
 _REDIS_RELEASE_SCRIPT = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then "
     "return redis.call('del', KEYS[1]) else return 0 end"
 )
+
+
+def _trip_redis_circuit():
+    global _REDIS_CIRCUIT_OPEN_UNTIL
+    _REDIS_CIRCUIT_OPEN_UNTIL = clock.monotonic() + _REDIS_CIRCUIT_COOLDOWN_SECONDS
 
 
 @lru_cache(maxsize=4)
@@ -75,10 +85,13 @@ def _shared_redis():
     url = getattr(settings, "PREPARED_READER_CACHE_URL", "")
     if not url:
         return None
+    if clock.monotonic() < _REDIS_CIRCUIT_OPEN_UNTIL:
+        return None
     try:
         return _redis_client_for_url(url)
     except (RedisError, ValueError):
-        logger.warning("Invalid or unavailable PREPARED_READER_CACHE_URL; using local cache", exc_info=True)
+        _trip_redis_circuit()
+        logger.warning("Invalid or unavailable PREPARED_READER_CACHE_URL; using local cache")
         return None
 
 
@@ -86,15 +99,16 @@ def _redis_cache_key(key):
     return _REDIS_CACHE_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _cache_get(key):
-    client = _shared_redis()
+def _cache_get(key, *, use_shared_redis=True):
+    client = _shared_redis() if use_shared_redis else None
     if client is not None:
         try:
             raw = client.get(_redis_cache_key(key))
             if raw is not None:
                 return json.loads(raw)
         except (RedisError, ValueError, TypeError):
-            logger.warning("Shared chart Redis read failed; falling back to local cache", exc_info=True)
+            _trip_redis_circuit()
+            logger.warning("Shared chart Redis read failed; falling back to local cache")
     try:
         return cache.get(key)
     except OSError:
@@ -102,35 +116,37 @@ def _cache_get(key):
         return None
 
 
-def _cache_set(key, value, timeout=_CHART_CACHE_SECONDS):
-    client = _shared_redis()
+def _cache_set(key, value, timeout=_CHART_CACHE_SECONDS, *, use_shared_redis=True):
+    client = _shared_redis() if use_shared_redis else None
     if client is not None:
         try:
             payload = json.dumps(value, cls=DjangoJSONEncoder, separators=(",", ":"))
             client.set(_redis_cache_key(key), payload, ex=timeout)
         except (RedisError, ValueError, TypeError):
-            logger.warning("Shared chart Redis write failed; writing local cache only", exc_info=True)
+            _trip_redis_circuit()
+            logger.warning("Shared chart Redis write failed; writing local cache only")
     try:
         cache.set(key, value, timeout=timeout)
     except OSError:
         logger.warning("Local chart cache write failed", exc_info=True)
 
 
-def _cache_delete(key):
-    client = _shared_redis()
+def _cache_delete(key, *, use_shared_redis=True):
+    client = _shared_redis() if use_shared_redis else None
     if client is not None:
         try:
             client.delete(_redis_cache_key(key))
         except RedisError:
-            logger.warning("Shared chart Redis delete failed", exc_info=True)
+            _trip_redis_circuit()
+            logger.warning("Shared chart Redis delete failed")
     try:
         cache.delete(key)
     except OSError:
         logger.warning("Local chart cache delete failed", exc_info=True)
 
 
-def _product_build_slot(product_key, anchor):
-    token = f"{product_key}:{anchor.isoformat()}"
+def _product_build_slot(slot_key):
+    token = str(slot_key)
     with _PRODUCT_LOCKS_GUARD:
         lock = _PRODUCT_LOCKS.get(token)
         if lock is None:
@@ -154,7 +170,8 @@ def _try_acquire_redis_lock(slot_token):
         acquired = bool(client.set(lock_key, owner, nx=True, px=_REDIS_LOCK_TTL_MS))
         return (lock_key, owner) if acquired else (False, None)
     except RedisError:
-        logger.warning("Shared chart Redis lock unavailable; falling back to local lock", exc_info=True)
+        _trip_redis_circuit()
+        logger.warning("Shared chart Redis lock unavailable; falling back to local lock")
         return None, None
 
 
@@ -167,16 +184,21 @@ def _release_redis_lock(lock_key, owner):
     try:
         client.eval(_REDIS_RELEASE_SCRIPT, 1, lock_key, owner)
     except RedisError:
-        logger.warning("Shared chart Redis lock release failed", exc_info=True)
+        _trip_redis_circuit()
+        logger.warning("Shared chart Redis lock release failed")
 
 
 def _public_products():
-    return Product.objects.all()
+    return (
+        Product.objects.exclude(private=True)
+        .exclude(disabled=True)
+        .exclude(brand__is_sentinel=True)
+    )
 
 
-def _cached_chart(key):
+def _cached_chart(key, *, use_shared_redis=True):
     try:
-        cached = _cache_get(key)
+        cached = _cache_get(key, use_shared_redis=use_shared_redis)
         states = cached.get("_release_catalog_states", ()) if cached is not None else ()
         if states:
             from core.collection_identity import (
@@ -222,19 +244,17 @@ def _cached_chart(key):
                 }
                 if current_repo != repo_expected:
                     return None
-                for product_key, expected_val in repo_expected.items():
-                    repo_norm = expected_val.removeprefix("hf:").casefold()
-                    if (
-                        SourceSubjectMapping.objects.filter(
-                            source_id="hf",
-                            normalized_identifier=repo_norm,
-                        )
-                        .exclude(
-                            subject__subject_kind="product",
-                            subject__product_id=product_key,
-                        )
-                        .exists()
-                    ):
+                norm_to_pk = {
+                    expected_val.removeprefix("hf:").casefold(): product_key
+                    for product_key, expected_val in repo_expected.items()
+                }
+                conflicts = SourceSubjectMapping.objects.filter(
+                    source_id="hf",
+                    normalized_identifier__in=list(norm_to_pk),
+                ).values_list("normalized_identifier", "subject__subject_kind", "subject__product_id")
+                for norm_id, subject_kind, subject_pid in conflicts:
+                    expected_pk = norm_to_pk.get(norm_id)
+                    if not (subject_kind == "product" and str(subject_pid) == str(expected_pk)):
                         return None
         return cached
     except (OSError, DatabaseError):
@@ -242,10 +262,13 @@ def _cached_chart(key):
         return None
 
 
-def _build_lock_name(product_key, anchor):
+def _build_lock_name(slot_token, release_date=None):
     # A fixed set of stripes bounds lock files while allowing different charts
-    # to build concurrently. Both provenance variants share a stripe.
-    token = f"{product_key}:{anchor.isoformat()}".encode()
+    # to build concurrently.
+    if release_date is not None:
+        token = f"{slot_token}:{release_date}".encode("utf-8")
+    else:
+        token = str(slot_token).encode("utf-8")
     stripe = int.from_bytes(hashlib.sha256(token).digest()[:2], "big") % 128
     return f"build-{stripe:03d}.lock"
 
@@ -315,9 +338,19 @@ def _metric_cache_version(product_key, cutoff):
             ).aggregate(max_id=Max("pk"))["max_id"]
             or 0
         )
+    aa_max_id = (
+        CollectionObservation.objects.filter(
+            mapping__isnull=True,
+            product__product_key=product_key,
+            run__job__source_id="artificial_analysis",
+            observed_at__range=(cutoff - timedelta(days=1), cutoff),
+            status="ok",
+        ).aggregate(max_id=Max("pk"))["max_id"]
+        or 0
+    )
     return (
         f"{rows['max_id'] or 0}:{rows['count']}:{checks['max_id'] or 0}:"
-        f"{checks['count']}:{native_max_id}"
+        f"{checks['count']}:{native_max_id}:{aa_max_id}"
     )
 
 
@@ -359,26 +392,122 @@ def products(request):
     )
 
 
+def _can_refresh_chart(request) -> bool:
+    if request.GET.get("refresh") != "1":
+        return False
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", False):
+        return False
+    if getattr(user, "is_staff", False):
+        return True
+    from project.middleware import is_verified_allowed_owner
+
+    return is_verified_allowed_owner(
+        user, getattr(settings, "OWNER_ALLOWED_EMAILS", frozenset())
+    )
+
+
+def _release_meta_cache_key(dossier_id: UUID, today: date) -> str:
+    return f"single-brand-release-meta:v1:{dossier_id}:{today.isoformat()}"
+
+
 @require_GET
 def chart(request):
     global _LAST_BUILD_FINISHED
     product_id = request.GET.get("product")
     release = request.GET.get("release_date")
     now = timezone.now().astimezone(UTC)
+    today = now.date()
+    refresh = _can_refresh_chart(request)
     qualified = None
+    readings_version = ""
     if "release" in request.GET:
         if "product" in request.GET or "release_date" in request.GET:
             return HttpResponseBadRequest(
                 "Choose one release or enter a product and date."
             )
-        from core.release_chart_handoff import resolve_pulse_chart_release
+        from core.release_chart_handoff import QualifiedRelease, resolve_pulse_chart_release
 
         try:
             dossier_id = UUID(request.GET["release"])
-            qualified = resolve_pulse_chart_release(dossier_id, cutoff=now)
-            readings_version = _metric_cache_version(qualified.product_key, now)
         except ValueError:
             return JsonResponse({"code": "release_pending", "error": "Release evidence is incomplete."}, status=400)
+        meta_key = _release_meta_cache_key(dossier_id, today)
+        cached_meta = (
+            None
+            if refresh or _RELEASE_META_CACHE_SECONDS <= 0
+            else _cache_get(meta_key, use_shared_redis=True)
+        )
+        if cached_meta is not None:
+            try:
+                qualified = QualifiedRelease(
+                    dossier_id=UUID(cached_meta["dossier_id"]),
+                    product_key=UUID(cached_meta["product_key"]),
+                    brand_id=cached_meta.get("brand_id"),
+                    date=date.fromisoformat(cached_meta["date"]) if cached_meta.get("date") else None,
+                    precision=cached_meta["precision"],
+                    effective_at=datetime.fromisoformat(cached_meta["effective_at"]) if cached_meta.get("effective_at") else None,
+                    source=cached_meta["source"],
+                    claim_id=UUID(cached_meta["claim_id"]),
+                    review_id=UUID(cached_meta["review_id"]) if cached_meta.get("review_id") else None,
+                    issuer_company_id=cached_meta.get("issuer_company_id"),
+                    fingerprint=cached_meta["fingerprint"],
+                    milestone_kind=cached_meta.get("milestone_kind"),
+                    update_date=date.fromisoformat(cached_meta["update_date"]) if cached_meta.get("update_date") else None,
+                    intake_at=datetime.fromisoformat(cached_meta["intake_at"]) if cached_meta.get("intake_at") else None,
+                    intake_claim_id=UUID(cached_meta["intake_claim_id"]) if cached_meta.get("intake_claim_id") else None,
+                )
+            except (KeyError, ValueError, TypeError):
+                qualified = None
+        if qualified is None:
+            try:
+                qualified = resolve_pulse_chart_release(dossier_id, cutoff=now)
+            except ValueError:
+                return JsonResponse({"code": "release_pending", "error": "Release evidence is incomplete."}, status=400)
+            except DatabaseError:
+                return JsonResponse(
+                    {"error": "Chart data is temporarily unavailable."}, status=503
+                )
+            _cache_set(
+                meta_key,
+                {
+                    "dossier_id": str(qualified.dossier_id),
+                    "product_key": str(qualified.product_key),
+                    "brand_id": getattr(qualified, "brand_id", None),
+                    "date": qualified.date.isoformat() if qualified.date else None,
+                    "precision": getattr(qualified, "precision", "day"),
+                    "effective_at": (
+                        qualified.effective_at.isoformat()
+                        if getattr(qualified, "effective_at", None)
+                        else None
+                    ),
+                    "source": qualified.source,
+                    "claim_id": str(qualified.claim_id) if getattr(qualified, "claim_id", None) else None,
+                    "review_id": str(qualified.review_id) if getattr(qualified, "review_id", None) else None,
+                    "issuer_company_id": getattr(qualified, "issuer_company_id", None),
+                    "fingerprint": qualified.fingerprint,
+                    "milestone_kind": getattr(qualified, "milestone_kind", None),
+                    "update_date": (
+                        qualified.update_date.isoformat()
+                        if getattr(qualified, "update_date", None)
+                        else None
+                    ),
+                    "intake_at": (
+                        qualified.intake_at.isoformat()
+                        if getattr(qualified, "intake_at", None)
+                        else None
+                    ),
+                    "intake_claim_id": (
+                        str(qualified.intake_claim_id)
+                        if getattr(qualified, "intake_claim_id", None)
+                        else None
+                    ),
+                },
+                timeout=_RELEASE_META_CACHE_SECONDS,
+                use_shared_redis=True,
+            )
+        try:
+            readings_version = _metric_cache_version(qualified.product_key, now)
         except DatabaseError:
             return JsonResponse(
                 {"error": "Chart data is temporarily unavailable."}, status=503
@@ -414,7 +543,6 @@ def chart(request):
         product_key = product.product_key
     if anchor is not None and (anchor.year < 1970 or anchor > now.date()):
         return HttpResponseBadRequest("Invalid release date.")
-    today = now.date()
     recent_first = today - timedelta(days=14)
     first, last = single_brand_dates(anchor) if anchor else (recent_first, today)
     if qualified and qualified.update_date and anchor and qualified.update_date >= anchor:
@@ -447,72 +575,68 @@ def chart(request):
         )
 
     request_data = request_for(first, last)
+    use_shared_redis = bool(qualified)
     cache_key = f"single-brand-comp:v2:{product_key}:{anchor}:{anchor_source}"
     if qualified:
         cache_key += f":pulse-v3:{qualified.dossier_id}:{qualified.fingerprint}:{today}:{history_page}:{readings_version}"
-    refresh = request.GET.get("refresh") == "1"
-    result = None if refresh else _cached_chart(cache_key)
+    result = None if refresh else _cached_chart(cache_key, use_shared_redis=use_shared_redis)
     if result is None:
-        slot_token, product_lock = _product_build_slot(product_key, anchor or today)
+        slot_key = cache_key if qualified else f"{product_key}:{anchor}"
+        slot_token, product_lock = _product_build_slot(slot_key)
         acquired_local = product_lock.acquire(blocking=False)
         if not acquired_local:
-            # Brief bounded wait so duplicate requests for the same card reuse
-            # the freshly built cache entry instead of returning 429 immediately.
-            for _ in range(4):
-                clock.sleep(0.05)
-                if not refresh:
-                    result = _cached_chart(cache_key)
-                    if result is not None:
-                        break
+            if not refresh:
+                result = _cached_chart(cache_key, use_shared_redis=use_shared_redis)
             if result is None:
                 return _busy()
         if result is None:
             lock_file = None
             redis_lock_key = None
             redis_lock_owner = None
+            acquired_global = False
             try:
-                redis_lock_key, redis_lock_owner = _try_acquire_redis_lock(slot_token)
-                if redis_lock_key is False:
-                    for _ in range(4):
-                        clock.sleep(0.05)
+                if use_shared_redis:
+                    redis_lock_key, redis_lock_owner = _try_acquire_redis_lock(slot_token)
+                    if redis_lock_key is False:
                         if not refresh:
-                            result = _cached_chart(cache_key)
-                            if result is not None:
-                                break
-                    if result is None:
-                        return _busy()
-                if result is None and redis_lock_key is None:
-                    # File cache is shared by workers on this instance; its build lock
-                    # must share the same scope to keep old calculations from winning.
-                    cache_dir = getattr(cache, "_dir", None)
-                    if cache_dir:
-                        try:
-                            Path(cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
-                            fd = os.open(
-                                str(Path(cache_dir) / _build_lock_name(product_key, anchor or today)),
-                                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                                0o600,
-                            )
-                            lock_file = os.fdopen(fd, "a+")
-                            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
+                            result = _cached_chart(cache_key, use_shared_redis=use_shared_redis)
+                        if result is None:
                             return _busy()
-                        except OSError:
-                            logger.exception("Chart build lock unavailable")
-                            return JsonResponse(
-                                {"error": "Chart data is temporarily unavailable."}, status=503
-                            )
-                # Recheck after acquiring the per-product admission lock.
+                if result is None and redis_lock_key is None:
+                    cache_dir = getattr(cache, "_dir", None) or os.path.join(
+                        tempfile.gettempdir(), "pushinweight-chart-locks"
+                    )
+                    try:
+                        Path(cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+                        fd = os.open(
+                            str(Path(cache_dir) / _build_lock_name(slot_token)),
+                            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                        )
+                        lock_file = os.fdopen(fd, "a+")
+                        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return _busy()
+                    except OSError:
+                        logger.exception("Chart build lock unavailable")
+                        return JsonResponse(
+                            {"error": "Chart data is temporarily unavailable."}, status=503
+                        )
+                # Recheck after acquiring the per-key admission lock.
                 if result is None:
-                    result = None if refresh else _cached_chart(cache_key)
+                    result = None if refresh else _cached_chart(cache_key, use_shared_redis=use_shared_redis)
                 if result is None:
                     last_finished = _LAST_BUILD_FINISHED_BY_PRODUCT.get(
                         slot_token, float("-inf")
                     )
                     if (
-                        clock.monotonic() - last_finished
+                        not refresh
+                        and clock.monotonic() - last_finished
                         < _CHART_BUILD_INTERVAL_SECONDS
                     ):
+                        return _busy()
+                    acquired_global = _GLOBAL_CHART_BUILD_SEMAPHORE.acquire(blocking=False)
+                    if not acquired_global:
                         return _busy()
                     try:
                         result = _calculate_chart(request_data)
@@ -522,10 +646,9 @@ def chart(request):
                         return JsonResponse(
                             {"error": "Chart data is temporarily unavailable."}, status=503
                         )
-                    finally:
-                        finished_at = clock.monotonic()
-                        _LAST_BUILD_FINISHED_BY_PRODUCT[slot_token] = finished_at
-                        _LAST_BUILD_FINISHED = finished_at
+                    finished_at = clock.monotonic()
+                    _LAST_BUILD_FINISHED_BY_PRODUCT[slot_token] = finished_at
+                    _LAST_BUILD_FINISHED = finished_at
                     if refresh and not qualified:
                         other_source = (
                             "owner-confirmed"
@@ -536,9 +659,16 @@ def chart(request):
                             f"single-brand-comp:v2:{product_key}:"
                             f"{anchor.isoformat()}:{other_source}"
                         )
-                        _cache_delete(other_key)
-                    _cache_set(cache_key, result, timeout=_CHART_CACHE_SECONDS)
+                        _cache_delete(other_key, use_shared_redis=False)
+                    _cache_set(
+                        cache_key,
+                        result,
+                        timeout=_CHART_CACHE_SECONDS,
+                        use_shared_redis=use_shared_redis,
+                    )
             finally:
+                if acquired_global:
+                    _GLOBAL_CHART_BUILD_SEMAPHORE.release()
                 _release_redis_lock(redis_lock_key, redis_lock_owner)
                 if lock_file is not None:
                     lock_file.close()

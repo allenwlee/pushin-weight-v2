@@ -65,16 +65,48 @@ def test_non_owner_authenticated_user_gets_403_on_owner_routes(client, settings)
 
 
 def test_owner_email_user_can_access_dashboard(client, settings):
-    """Owner email in OWNER_ALLOWED_EMAILS can access /dashboard/each."""
+    """Verified owner email in OWNER_ALLOWED_EMAILS can access /dashboard/each."""
+    from allauth.account.models import EmailAddress
+
     settings.OWNER_ALLOWED_EMAILS = frozenset({"allen@quantma.com"})
     User = get_user_model()
     owner = User.objects.create_user(
         username="owner", email="allen@quantma.com", password="pw"
     )
+    EmailAddress.objects.create(
+        user=owner, email="allen@quantma.com", verified=True, primary=True
+    )
     client.force_login(owner)
 
     resp_dash = client.get("/dashboard/each", secure=True)
     assert resp_dash.status_code == 200
+
+
+def test_unverified_local_user_matching_owner_email_gets_403(client, settings):
+    """Unverified local user matching OWNER_ALLOWED_EMAILS is rejected with 403 (Finding #5)."""
+    settings.OWNER_ALLOWED_EMAILS = frozenset({"allen@quantma.com"})
+    User = get_user_model()
+    unverified = User.objects.create_user(
+        username="spoof_owner", email="allen@quantma.com", password="pw"
+    )
+    client.force_login(unverified)
+
+    for path in ("/dashboard/each", "/admin", "/admin/pulse/control", "/api/v2/editorial-stories/"):
+        resp = client.get(path, secure=True)
+        assert resp.status_code == 403, f"Expected 403 for unverified owner email on {path}, got {resp.status_code}"
+
+
+def test_local_password_signup_is_closed(client, settings):
+    """SOCIALACCOUNT_ONLY=True closes local password signup (Finding #5)."""
+    assert getattr(settings, "SOCIALACCOUNT_ONLY", False) is True
+    resp = client.post(
+        "/accounts/signup/",
+        {"email": "newowner@quantma.com", "password1": "Str0ngPass!99", "password2": "Str0ngPass!99"},
+        secure=True,
+    )
+    assert resp.status_code in (403, 404, 302)
+    User = get_user_model()
+    assert not User.objects.filter(email="newowner@quantma.com").exists()
 
 
 def test_google_oauth_verified_email_auto_connects_existing_user():

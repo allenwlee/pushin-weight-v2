@@ -782,6 +782,9 @@ def _identities(rows, *, cutoff):
             "name",
             "product_type__code",
             "brand_key",
+            "private",
+            "disabled",
+            "canonical_brand__is_sentinel",
             "catalog_mapping_present",
             "metric_mapping_present",
         )
@@ -1072,7 +1075,8 @@ def _timeline_lateral_sql():
 def _timeline_novelty_clauses(feed_kind):
     if feed_kind == "all":
         return "", ""
-    select_sql = """,
+    binding_sql = binding_review_sql("r")
+    select_sql = f""",
                    (
                        SELECT left(c.assertion_text, 32)
                        FROM event_dossier_sources s
@@ -1082,7 +1086,30 @@ def _timeline_novelty_clauses(feed_kind):
                          AND left(c.assertion_text, 32) IN ('new_release', 'historical_release', 'availability_update')
                          AND c.recorded_at <= %(ceiling)s
                          AND s.linked_at <= %(ceiling)s
-                       ORDER BY c.recorded_at DESC, c.id DESC
+                         AND (
+                             NOT EXISTS (
+                                 SELECT 1 FROM event_dossier_reviews r
+                                 WHERE r.event_dossier_id = i.id
+                                   AND r.recorded_at <= %(ceiling)s
+                                   AND {binding_sql}
+                             )
+                             OR EXISTS (
+                                 SELECT 1
+                                 FROM event_dossier_review_claims rc
+                                 JOIN event_dossier_reviews r ON r.id = rc.review_id
+                                 WHERE rc.claim_id = c.id
+                                   AND rc.disposition = 'accepted'
+                                   AND r.event_dossier_id = i.id
+                                   AND r.recorded_at <= %(ceiling)s
+                                   AND {binding_sql}
+                             )
+                         )
+                       ORDER BY CASE left(c.assertion_text, 32)
+                           WHEN 'new_release' THEN 1
+                           WHEN 'historical_release' THEN 2
+                           WHEN 'availability_update' THEN 3
+                           ELSE 4
+                       END, c.recorded_at DESC, c.id DESC
                        LIMIT 1
                    ) AS latest_novelty"""
     if feed_kind == "update":
@@ -1123,8 +1150,13 @@ def _timeline_page_full_scan(*, ceiling, after, limit, dated=None, feed_kind="al
             SELECT i.id, dates.day, dates.code, dates.qualified_product,
                    CASE
                        WHEN %(legacy)s THEN i.created_at
-                       WHEN coalesce(dates.featured, false)
-                           THEN coalesce(dates.day::timestamp AT TIME ZONE 'UTC', LEAST(i.first_seen_at, i.created_at))
+                       WHEN coalesce(dates.featured, false) THEN
+                           CASE
+                               WHEN dates.day IS NULL THEN LEAST(i.first_seen_at, i.created_at)
+                               WHEN dates.day = (LEAST(i.first_seen_at, i.created_at) AT TIME ZONE 'UTC')::date
+                                   THEN LEAST(i.first_seen_at, i.created_at)
+                               ELSE dates.day::timestamp AT TIME ZONE 'UTC'
+                           END
                        ELSE i.created_at
                    END AS clock,
                    (coalesce(dates.featured, false) AND NOT %(legacy)s) AS dated__NOVELTY_SELECT__
@@ -1271,11 +1303,10 @@ def _timeline_page(
                     if not result or not result[3]:
                         continue
                     day, code, qualified_product, _featured = result
-                    clock = (
-                        datetime(day.year, day.month, day.day, tzinfo=UTC)
-                        if day is not None
-                        else discovery_clock
-                    )
+                    if day is None or day == discovery_clock.astimezone(UTC).date():
+                        clock = discovery_clock
+                    else:
+                        clock = datetime(day.year, day.month, day.day, tzinfo=UTC)
                     if after_clock is not None and (clock, dossier_id) >= (after_clock, after_id):
                         continue
                     featured_rows.append((dossier_id, day, code, clock, qualified_product, True))
@@ -1433,112 +1464,12 @@ def release_page(*, cursor=None, limit=PAGE_SIZE, projected_categories_only=Fals
         )
     }
     rows = [rows_by_id[key] for key in days if key in rows_by_id]
-    for row in rows:
-        row["qualified_product_id"] = days[row["id"]][2]
-    event_ids = [row["id"] for row in rows]
-    novelties = _finding_novelties(event_ids, cutoff=ceiling)
-    sources, dates = _source_previews(event_ids, ceiling), _dates(event_ids, ceiling)
-    access_channels = _access_channels(event_ids, ceiling)
-    products, brands, owners, companies = _identities(rows, cutoff=ceiling)
-    saved_categories = _saved_categories(
-        [
-            row["id"] for row in rows
-            if row["snapshot_review__pk"] is None
-            and not products.get(_product_id(row), {}).get("product_type__code")
-        ],
+    entries, _ = _hydrate_release_entries(
+        rows,
+        days=days,
+        ceiling=ceiling,
         projected_categories_only=projected_categories_only,
     )
-    entries = []
-    for row in rows:
-        product_id = _product_id(row)
-        product = products.get(product_id)
-        brand_id = (product["brand_key"] if product else None) or _reported_brand_id(row)
-        name = (
-            row["observed_name"]
-            if row["snapshot_review__pk"] is not None
-            else row["report_name"] if row["report_names"] == 1 else None
-        )
-        issuer_id = row["issuer_company_id"]
-        company_ids = [issuer_id] if issuer_id else owners.get(brand_id, [])
-        category = product["product_type__code"] if product else None
-        category_source = "product" if category else None
-        category_evidence = saved_categories.get(row["id"], {})
-        reported_categories = sorted(category_evidence.get("categories", ()))
-        category_conflict = len(reported_categories) > 1
-        category_incomplete = category_evidence.get("incomplete", False)
-        if len(reported_categories) == 1 and not category_incomplete:
-            category, = reported_categories
-            category_source = "saved_finding"
-        launch_day = days[row["id"]][0]
-        novelty = novelties.get(row["id"])
-        if (
-            novelty in (None, "new_release")
-            and launch_day
-            and (row["first_seen_at"].astimezone(UTC).date() - launch_day).days > 90
-        ):
-            novelty = "historical_release"
-        entries.append(
-            {
-                "id": str(row["id"]),
-                "name": name or (product["name"] if product else None),
-                "has_pulse_finding": row["has_pulse_finding"],
-                "novelty": novelty,
-                "has_historical_launch": novelties.get(row["id"]) == "availability_update"
-                and bool(days[row["id"]][0]) and product_id is not None,
-                "review_state": row["snapshot_review__review_state"] or "pending",
-                "review_id": str(row["snapshot_review__pk"])
-                if row["snapshot_review__pk"]
-                else None,
-                "intake_outcome": row["intake_outcome"],
-                "intake_is_current": not row["snapshot_review__recorded_at"] or (
-                    row["intake_recorded_at"] is not None and row["intake_recorded_at"] >= row["snapshot_review__recorded_at"]
-                ),
-                "product_key": str(product["product_key"]) if product else None,
-                "family": product["family"] if product else None,
-                "family_conflict": product["family_conflict"] if product else False,
-                "product_identity_state": (
-                    "reviewed" if row["snapshot_review__pk"] is not None else "reported"
-                ) if product else "pending",
-                "provider_mapping_present": (
-                    product["catalog_mapping_present"]
-                    or product["metric_mapping_present"]
-                )
-                if product
-                else None,
-                "catalog_mapping_present": product["catalog_mapping_present"]
-                if product
-                else None,
-                "metric_mapping_present": product["metric_mapping_present"]
-                if product
-                else None,
-                "category": category if category in CURRENT_CATEGORIES else None,
-                "category_source": category_source,
-                "category_conflict": category_conflict,
-                "category_evidence_incomplete": category_incomplete,
-                "reported_categories": reported_categories,
-                "legacy_category": category
-                if category and category not in CURRENT_CATEGORIES
-                else None,
-                "brand": brands.get(brand_id),
-                "companies": [
-                    companies[key]
-                    for key in company_ids[:COMPANY_PREVIEW_SIZE]
-                ],
-                "companies_more": len(company_ids) > COMPANY_PREVIEW_SIZE,
-                "timeline_date": days[row["id"]][0],
-                "timeline_date_kind": days[row["id"]][1],
-                "discovered_at": row["created_at"],
-                "first_seen_at": row["first_seen_at"],
-                "release_dates": dates[row["id"]][:DATE_PREVIEW_SIZE],
-                "dates_more": len(dates[row["id"]]) > DATE_PREVIEW_SIZE,
-                "sources_count": row["source_count"],
-                "sources": sources[row["id"]],
-                "access_channels": access_channels[row["id"]],
-                "identity_conflict": row["qualified_product_id"] is None and (
-                    row["claimed_products"] > 1 or row["report_names"] > 1 or row["claimed_brands"] > 1
-                ),
-            }
-        )
     next_cursor = None
     next_anchor = None
     if has_next:
@@ -1671,8 +1602,157 @@ def _canonical_event(dossier_id):
     raise PulseReadError("Dossier merge chain exceeds read limit")
 
 
+def _hydrate_release_entries(
+    rows,
+    *,
+    days,
+    ceiling,
+    projected_categories_only=False,
+):
+    """Hydrate Pulse release entry dicts shared by release_page() and release_detail()."""
+    for row in rows:
+        row["qualified_product_id"] = days[row["id"]][2]
+    event_ids = [row["id"] for row in rows]
+    novelties = _finding_novelties(event_ids, cutoff=ceiling)
+    sources, dates = _source_previews(event_ids, ceiling), _dates(event_ids, ceiling)
+    access_channels = _access_channels(event_ids, ceiling)
+    products, brands, owners, companies = _identities(rows, cutoff=ceiling)
+    saved_categories = _saved_categories(
+        [
+            row["id"]
+            for row in rows
+            if row["snapshot_review__pk"] is None
+            and not products.get(_product_id(row), {}).get("product_type__code")
+        ],
+        projected_categories_only=projected_categories_only,
+    )
+    entries = []
+    for row in rows:
+        product_id = _product_id(row)
+        product = products.get(product_id)
+        brand_id = (product["brand_key"] if product else None) or _reported_brand_id(row)
+        name = (
+            row["observed_name"]
+            if row["snapshot_review__pk"] is not None
+            else row["report_name"] if row["report_names"] == 1 else None
+        )
+        issuer_id = row["issuer_company_id"]
+        company_ids = [issuer_id] if issuer_id else owners.get(brand_id, [])
+        category = product["product_type__code"] if product else None
+        category_source = "product" if category else None
+        category_evidence = saved_categories.get(row["id"], {})
+        reported_categories = sorted(category_evidence.get("categories", ()))
+        category_conflict = len(reported_categories) > 1
+        category_incomplete = category_evidence.get("incomplete", False)
+        if len(reported_categories) == 1 and not category_incomplete:
+            (category,) = reported_categories
+            category_source = "saved_finding"
+        launch_day = days[row["id"]][0]
+        launch_kind = days[row["id"]][1]
+        novelty = novelties.get(row["id"])
+        if (
+            novelty in (None, "new_release")
+            and launch_day
+            and (row["first_seen_at"].astimezone(UTC).date() - launch_day).days > 90
+        ):
+            novelty = "historical_release"
+        review_state = row["snapshot_review__review_state"] or "pending"
+        identity_conflict = row["qualified_product_id"] is None and (
+            row["claimed_products"] > 1
+            or row["report_names"] > 1
+            or row["claimed_brands"] > 1
+        )
+        public_product = (
+            product is not None
+            and not product.get("private")
+            and not product.get("disabled")
+            and not product.get("canonical_brand__is_sentinel")
+        )
+        has_chart_product = (
+            row["snapshot_review__product_release__product__id"] is not None
+            if row["snapshot_review__pk"] is not None
+            else row["qualified_product_id"] is not None
+        )
+        chart_qualified = (
+            public_product
+            and has_chart_product
+            and not identity_conflict
+            and review_state not in {"non_release", "scam", "superseded", "retired"}
+            and (launch_day is not None or row["source_count"] > 0)
+        )
+        entries.append(
+            {
+                "id": str(row["id"]),
+                "name": name or (product["name"] if product else None),
+                "has_pulse_finding": row["has_pulse_finding"],
+                "novelty": novelty,
+                "has_historical_launch": novelties.get(row["id"]) == "availability_update"
+                and bool(launch_day)
+                and product_id is not None,
+                "review_state": review_state,
+                "review_id": str(row["snapshot_review__pk"])
+                if row["snapshot_review__pk"]
+                else None,
+                "intake_outcome": row["intake_outcome"],
+                "intake_is_current": not row["snapshot_review__recorded_at"]
+                or (
+                    row["intake_recorded_at"] is not None
+                    and row["intake_recorded_at"] >= row["snapshot_review__recorded_at"]
+                ),
+                "product_key": str(product["product_key"]) if product else None,
+                "chart_qualified": chart_qualified,
+                "family": product["family"] if product else None,
+                "family_conflict": product["family_conflict"] if product else False,
+                "product_identity_state": (
+                    "reviewed" if row["snapshot_review__pk"] is not None else "reported"
+                )
+                if product
+                else "pending",
+                "provider_mapping_present": (
+                    product["catalog_mapping_present"]
+                    or product["metric_mapping_present"]
+                )
+                if product
+                else None,
+                "catalog_mapping_present": product["catalog_mapping_present"]
+                if product
+                else None,
+                "metric_mapping_present": product["metric_mapping_present"]
+                if product
+                else None,
+                "category": category if category in CURRENT_CATEGORIES else None,
+                "category_source": category_source,
+                "category_conflict": category_conflict,
+                "category_evidence_incomplete": category_incomplete,
+                "reported_categories": reported_categories,
+                "legacy_category": category
+                if category and category not in CURRENT_CATEGORIES
+                else None,
+                "brand": brands.get(brand_id),
+                "companies": [
+                    companies[key]
+                    for key in company_ids[:COMPANY_PREVIEW_SIZE]
+                ],
+                "companies_more": len(company_ids) > COMPANY_PREVIEW_SIZE,
+                "timeline_date": launch_day,
+                "timeline_date_kind": launch_kind,
+                "discovered_at": row["created_at"],
+                "first_seen_at": row["first_seen_at"],
+                "release_dates": dates[row["id"]][:DATE_PREVIEW_SIZE],
+                "dates_more": len(dates[row["id"]]) > DATE_PREVIEW_SIZE,
+                "sources_count": row["source_count"],
+                "sources": sources[row["id"]],
+                "access_channels": access_channels[row["id"]],
+                "identity_conflict": identity_conflict,
+            }
+        )
+    return entries, products
+
+
 def release_detail(dossier_id):
     """Hydrate one canonical product-release dossier for the dedicated detail view."""
+    from django.db import connection
+
     event_id = _canonical_event(dossier_id)
     ceiling = timezone.now()
     rows = list(
@@ -1703,73 +1783,41 @@ def release_detail(dossier_id):
     if not rows:
         raise EventDossier.DoesNotExist
     row = rows[0]
-    row["qualified_product_id"] = row["snapshot_review__product_release__product__id"]
-    event_ids = [row["id"]]
-    novelties = _finding_novelties(event_ids, cutoff=ceiling)
-    sources = _source_previews(event_ids, ceiling)
-    dates = _dates(event_ids, ceiling)
-    access_channels = _access_channels(event_ids, ceiling)
-    products, brands, owners, companies = _identities(rows, cutoff=ceiling)
-    saved_categories = _saved_categories(
-        [
-            row["id"]
-            for row in rows
-            if row["snapshot_review__pk"] is None
-            and not products.get(_product_id(row), {}).get("product_type__code")
-        ]
+    with connection.cursor() as cursor:
+        evaluated = _evaluate_timeline_batch(
+            cursor, batch_ids=[event_id], ceiling=ceiling
+        )
+    eval_row = evaluated.get(event_id)
+    if eval_row is not None:
+        days = {event_id: (eval_row[0], eval_row[1], eval_row[2])}
+    else:
+        days = {
+            event_id: (
+                None,
+                None,
+                row["snapshot_review__product_release__product__id"],
+            )
+        }
+    entries, products = _hydrate_release_entries(
+        rows,
+        days=days,
+        ceiling=ceiling,
+        projected_categories_only=False,
     )
+    entry = entries[0]
     product_id = _product_id(row)
     product = products.get(product_id)
-    brand_id = (product["brand_key"] if product else None) or _reported_brand_id(row)
-    name = (
-        row["observed_name"]
-        if row["snapshot_review__pk"] is not None
-        else row["report_name"] if row["report_names"] == 1 else None
-    )
-    issuer_id = row["issuer_company_id"]
-    company_ids = [issuer_id] if issuer_id else owners.get(brand_id, [])
-    category = product["product_type__code"] if product else None
-    category_source = "product" if category else None
-    category_evidence = saved_categories.get(row["id"], {})
-    reported_categories = sorted(category_evidence.get("categories", ()))
-    category_conflict = len(reported_categories) > 1
-    category_incomplete = category_evidence.get("incomplete", False)
-    if len(reported_categories) == 1 and not category_incomplete:
-        category, = reported_categories
-        category_source = "saved_finding"
-    date_claims = dates[row["id"]]
-    launch_day = None
-    launch_kind = None
-    for claim in date_claims:
-        if claim.get("disposition") in {"rejected", "uncertain"}:
-            continue
-        if claim.get("kind") == "rumor" or claim.get("precision") not in {"day", "datetime"}:
-            continue
-        val = claim.get("value")
-        if isinstance(val, str) and len(val) >= 10:
-            try:
-                from datetime import date as _date
-
-                launch_day = _date.fromisoformat(val[:10])
-                launch_kind = claim.get("kind")
-                break
-            except ValueError:
-                continue
-    novelty = novelties.get(row["id"])
-    if (
-        novelty in (None, "new_release")
-        and launch_day
-        and (row["first_seen_at"].astimezone(UTC).date() - launch_day).days > 90
-    ):
-        novelty = "historical_release"
-
     confirmed_aliases = []
-    alias_product_id = product["id"] if product and product.get("id") is not None else product_id
+    alias_product_id = (
+        product["id"] if product and product.get("id") is not None else product_id
+    )
     if alias_product_id is not None:
         from core.product_aliases import product_aliases_for_product
 
         seen_norms = set()
-        for alias_row in product_aliases_for_product(alias_product_id, min_trust="corroborated"):
+        for alias_row in product_aliases_for_product(
+            alias_product_id, min_trust="corroborated"
+        ):
             if alias_row.alias and alias_row.normalized_alias not in seen_norms:
                 seen_norms.add(alias_row.normalized_alias)
                 confirmed_aliases.append(
@@ -1779,54 +1827,8 @@ def release_detail(dossier_id):
                         "alias_kind": alias_row.alias_kind,
                     }
                 )
-    return {
-        "id": str(row["id"]),
-        "name": name or (product["name"] if product else None),
-        "has_pulse_finding": row["has_pulse_finding"],
-        "novelty": novelty,
-        "has_historical_launch": novelties.get(row["id"]) == "availability_update"
-        and bool(launch_day) and product_id is not None,
-        "review_state": row["snapshot_review__review_state"] or "pending",
-        "review_id": str(row["snapshot_review__pk"]) if row["snapshot_review__pk"] else None,
-        "intake_outcome": row["intake_outcome"],
-        "intake_is_current": not row["snapshot_review__recorded_at"] or (
-            row["intake_recorded_at"] is not None
-            and row["intake_recorded_at"] >= row["snapshot_review__recorded_at"]
-        ),
-        "product_key": str(product["product_key"]) if product else None,
-        "family": product["family"] if product else None,
-        "family_conflict": product["family_conflict"] if product else False,
-        "product_identity_state": (
-            "reviewed" if row["snapshot_review__pk"] is not None else "reported"
-        ) if product else "pending",
-        "provider_mapping_present": (
-            product["catalog_mapping_present"] or product["metric_mapping_present"]
-        ) if product else None,
-        "catalog_mapping_present": product["catalog_mapping_present"] if product else None,
-        "metric_mapping_present": product["metric_mapping_present"] if product else None,
-        "category": category if category in CURRENT_CATEGORIES else None,
-        "category_source": category_source,
-        "category_conflict": category_conflict,
-        "category_evidence_incomplete": category_incomplete,
-        "reported_categories": reported_categories,
-        "legacy_category": category if category and category not in CURRENT_CATEGORIES else None,
-        "brand": brands.get(brand_id),
-        "companies": [companies[key] for key in company_ids[:COMPANY_PREVIEW_SIZE]],
-        "companies_more": len(company_ids) > COMPANY_PREVIEW_SIZE,
-        "timeline_date": launch_day,
-        "timeline_date_kind": launch_kind,
-        "discovered_at": row["created_at"],
-        "first_seen_at": row["first_seen_at"],
-        "release_dates": date_claims[:DATE_PREVIEW_SIZE],
-        "dates_more": len(date_claims) > DATE_PREVIEW_SIZE,
-        "sources_count": row["source_count"],
-        "sources": sources[row["id"]],
-        "access_channels": access_channels[row["id"]],
-        "identity_conflict": row["qualified_product_id"] is None and (
-            row["claimed_products"] > 1 or row["report_names"] > 1 or row["claimed_brands"] > 1
-        ),
-        "confirmed_aliases": confirmed_aliases,
-    }
+    entry["confirmed_aliases"] = confirmed_aliases
+    return entry
 
 
 def release_sources(dossier_id, *, cursor=None, limit=PAGE_SIZE):

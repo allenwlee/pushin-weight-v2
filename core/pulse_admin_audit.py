@@ -425,19 +425,23 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if label and label not in company_names_by_brand[bc.brand_id]:
                 company_names_by_brand[bc.brand_id].append(label)
 
-    # Family names via Product.family_id if present on Product model
-    family_ids = {
-        getattr(p, "family_id", None)
-        for p in products_by_id.values()
-        if getattr(p, "family_id", None) is not None
-    }
-    families_by_id: dict[int, str] = {}
-    if family_ids:
-        from core.models import ProductFamily
+    # Family names via ProductGroupMembership (canonical family storage)
+    families_by_product_id: dict[int, str] = {}
+    if products_by_id:
+        from django.db.models import F as _F
+        from core.models import ProductGroupMembership
 
-        families_by_id = dict(
-            ProductFamily.objects.filter(pk__in=family_ids).values_list("id", "name")
-        )
+        for pid, gname in (
+            ProductGroupMembership.objects.filter(
+                product__id__in=list(products_by_id),
+                group__group_kind="family",
+                membership_status="included",
+                taxonomy_version_id=_F("group__rule_taxonomy_version_id"),
+            )
+            .order_by("group_id")
+            .values_list("product__id", "group__name")
+        ):
+            families_by_product_id.setdefault(pid, gname)
 
     providers_by_product_key: dict[str, list[str]] = defaultdict(list)
     product_keys = [p.product_key for p in products_by_id.values() if p.product_key]
@@ -490,7 +494,13 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         is_suppressed = is_merged or (intake_outcome in SUPPRESSED_OUTCOMES)
         identity_conflict = len(c_pids) > 1 or len(claimed_brands.get(did, ())) > 1
         category_conflict = len(claim_categories.get(did, ())) > 1
-        can_open_chart = bool(product and supported_date and not is_suppressed)
+        can_open_chart = bool(
+            product
+            and not getattr(product, "private", False)
+            and not getattr(product, "disabled", False)
+            and not is_suppressed
+            and not identity_conflict
+        )
 
         flags: list[str] = []
         if is_merged:
@@ -547,7 +557,7 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "product_identity_state": (
                     "reviewed" if reviewed_pid else ("reported" if product else "pending")
                 ),
-                "family": families_by_id.get(getattr(product, "family_id", None)) if product else None,
+                "family": families_by_product_id.get(product.pk) if product else None,
                 "brand": (brand.display_name or brand.nickname) if brand else None,
                 "companies": companies[:2],
                 "product_type": product_type,

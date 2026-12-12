@@ -90,6 +90,9 @@ def _to_decimal(value: Any) -> Decimal | None:
 
 
 def _default_fetch_json(url: str, api_key: str) -> dict[str, Any]:
+    import time as _time
+    import urllib.error
+
     req = urllib.request.Request(
         url,
         headers={
@@ -98,8 +101,24 @@ def _default_fetch_json(url: str, api_key: str) -> dict[str, Any]:
             "User-Agent": "pushinweight-benchmark/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                raw_retry = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    wait = min(5.0, max(0.5, float(raw_retry))) if raw_retry else (1.0 * (attempt + 1))
+                except (TypeError, ValueError):
+                    wait = 1.0 * (attempt + 1)
+                _time.sleep(wait)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def fetch_free_snapshots(
@@ -114,8 +133,12 @@ def fetch_free_snapshots(
     errors: list[str] = []
 
     for page in range(1, MAX_LANGUAGE_PAGES + 1):
-        payload = fetch_json(f"{BASE_URL}/language/models/free?page={page}", api_key)
         request_count += 1
+        try:
+            payload = fetch_json(f"{BASE_URL}/language/models/free?page={page}", api_key)
+        except Exception as exc:
+            errors.append(f"language_p{page}:{type(exc).__name__}")
+            break
         rows = payload.get("data") or []
         for item in rows:
             if not isinstance(item, dict):
@@ -152,9 +175,9 @@ def fetch_free_snapshots(
 
     if include_media:
         for category, url in MEDIA_CATEGORIES:
+            request_count += 1
             try:
                 payload = fetch_json(url, api_key)
-                request_count += 1
             except Exception as exc:  # isolate single media board failure
                 errors.append(f"{category}:{type(exc).__name__}")
                 continue
@@ -380,8 +403,9 @@ def collect_artificial_analysis_snapshot(
     snapshot_date: date = current.date()
 
     register_definitions()
-    DataSource.objects.filter(pk="artificial_analysis", enabled=False).update(enabled=True)
     source = DataSource.objects.get(pk="artificial_analysis")
+    if not source.enabled:
+        return {"status": "skipped", "reason": "source_disabled"}
     metrics_by_key = {
         sm.metric_key: sm
         for sm in SourceMetric.objects.filter(source=source, version=1)
@@ -403,7 +427,7 @@ def collect_artificial_analysis_snapshot(
             },
             "budgets": {
                 "requests": 20,
-                "seconds": 120,
+                "seconds": 300,
                 "bytes": 16_777_216,
                 "items": 2000,
             },
@@ -509,9 +533,10 @@ def collect_artificial_analysis_snapshot(
                             float_value=float(value),
                         )
                         metric_values_written += 1
+        run_status = "failed" if not records else ("partial" if media_errors else "success")
         finish_run(
             claim,
-            status="success",
+            status=run_status,
             request_count=request_count,
             selected_count=len(records),
             success_count=observations_written + observations_refreshed,
@@ -534,7 +559,7 @@ def collect_artificial_analysis_snapshot(
         raise
 
     return {
-        "status": "success",
+        "status": run_status,
         "snapshot_date": snapshot_date.isoformat(),
         "requests": request_count,
         "records_fetched": len(records),
