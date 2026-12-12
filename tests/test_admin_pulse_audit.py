@@ -215,6 +215,8 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert 'pulse-audit-scroll' in html
     assert 'data-pulse-scroll-top' in html
     assert 'data-pulse-scroll-main' in html
+    assert 'data-pulse-scroll-bottom' in html
+    assert '@supports not selector(::-webkit-scrollbar)' in html
     assert 'text-overflow: ellipsis' in html
     assert 'desc-col { min-width: 220px; max-width: 340px; white-space: normal; }' not in html
     assert 'id="pulse-control"' not in html

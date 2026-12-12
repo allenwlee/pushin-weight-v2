@@ -25,8 +25,8 @@
     <button type="submit" class="approve">Filter</button>
   </form>
 
-  <div class="pulse-audit-scroll-top" data-pulse-scroll-top aria-hidden="true">
-    <div class="pulse-audit-scroll-top-inner"></div>
+  <div class="pulse-audit-scroll-bar pulse-audit-scroll-top" data-pulse-scroll-top aria-hidden="true">
+    <div class="pulse-audit-scroll-bar-inner"></div>
   </div>
   <div class="table-scroll pulse-audit-scroll" data-pulse-scroll-main>
     <table class="pulse-audit-table" data-pulse-audit-table>
@@ -82,29 +82,36 @@
       </tbody>
     </table>
   </div>
+  <div class="pulse-audit-scroll-bar pulse-audit-scroll-bottom" data-pulse-scroll-bottom aria-hidden="true">
+    <div class="pulse-audit-scroll-bar-inner"></div>
+  </div>
 
   <script>
     (function () {
       const topEl = document.querySelector("[data-pulse-scroll-top]");
       const mainEl = document.querySelector("[data-pulse-scroll-main]");
+      const bottomEl = document.querySelector("[data-pulse-scroll-bottom]");
       const tableEl = document.querySelector("[data-pulse-audit-table]");
-      if (!topEl || !mainEl || !tableEl) return;
-      const innerEl = topEl.firstElementChild;
+      if (!mainEl || !tableEl) return;
+      const bars = [topEl, bottomEl].filter(Boolean);
       const syncWidth = () => {
-        if (innerEl) innerEl.style.width = tableEl.scrollWidth + "px";
+        const w = tableEl.scrollWidth + "px";
+        bars.forEach((bar) => {
+          if (bar.firstElementChild) bar.firstElementChild.style.width = w;
+        });
       };
       let syncing = false;
-      topEl.addEventListener("scroll", () => {
-        if (syncing) return;
-        syncing = true;
-        mainEl.scrollLeft = topEl.scrollLeft;
-        syncing = false;
-      });
-      mainEl.addEventListener("scroll", () => {
-        if (syncing) return;
-        syncing = true;
-        topEl.scrollLeft = mainEl.scrollLeft;
-        syncing = false;
+      const all = [mainEl, ...bars];
+      all.forEach((src) => {
+        src.addEventListener("scroll", () => {
+          if (syncing) return;
+          syncing = true;
+          const x = src.scrollLeft;
+          all.forEach((dst) => {
+            if (dst !== src) dst.scrollLeft = x;
+          });
+          syncing = false;
+        });
       });
       syncWidth();
       window.addEventListener("resize", syncWidth);
