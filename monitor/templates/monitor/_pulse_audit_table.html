@@ -3,10 +3,13 @@
   <p class="muted" data-pulse-health-strip>
     Last dossier: <strong>{{ pulse_audit.health.last_dossier_age }}</strong>
     · 24h created: <strong>{{ pulse_audit.health.count_24h }}{% if pulse_audit.health.capped_24h %}+{% endif %}</strong>
+      ({{ pulse_audit.health.count_24h_live }} live · {{ pulse_audit.health.count_24h_backfill }} backfill)
     · Product linked: <strong>{{ pulse_audit.health.linked_product_pct }}%</strong>
     · Supported date: <strong>{{ pulse_audit.health.supported_date_pct }}%</strong>
     · Chartable: <strong>{{ pulse_audit.health.chartable_pct }}%</strong>
     · Conflicts: <strong>{{ pulse_audit.health.conflicts_pct }}%</strong>
+    · Dup products: <strong>{{ pulse_audit.health.dup_branded_products }}</strong>
+    · P2 unreviewed (48h): <strong>{{ pulse_audit.health.unreviewed_48h_count }}</strong>
   </p>
 
   <nav class="admin-tabs" aria-label="Pulse audit filters">
@@ -35,11 +38,16 @@
       <thead>
         <tr>
           <th>Created <span class="muted" data-local-tz-label>(UTC)</span></th>
+          <th>Post Date <span class="muted" data-local-tz-label>(UTC)</span></th>
           <th>Discovered <span class="muted" data-local-tz-label>(UTC)</span></th>
+          <th>P2 Status / Lag</th>
           <th>Supported Date</th>
           <th>Date Kind</th>
+          <th>Date Sync</th>
           <th>Card</th>
+          <th>Dupes (7d)</th>
           <th>Product</th>
+          <th>Repo</th>
           <th>Family</th>
           <th>Brand</th>
           <th>Company</th>
@@ -51,6 +59,7 @@
           <th>State</th>
           <th>Chart</th>
           <th>Providers</th>
+          <th>Live Series / Obs</th>
           <th>Flags</th>
         </tr>
       </thead>
@@ -58,11 +67,16 @@
         {% for row in pulse_audit.rows %}
         <tr data-pulse-audit-row="{{ row.id }}">
           <td class="nowrap"><time data-local-dt datetime="{{ row.created_at|date:'c' }}">{{ row.created_at|date:"Y-m-d H:i" }}</time></td>
+          <td class="nowrap">{% if row.post_created_at %}<time data-local-dt datetime="{{ row.post_created_at|date:'c' }}">{{ row.post_created_at|date:"Y-m-d H:i" }}</time>{% else %}—{% endif %}</td>
           <td class="nowrap"><time data-local-dt datetime="{{ row.first_seen_at|date:'c' }}">{{ row.first_seen_at|date:"Y-m-d H:i" }}</time></td>
+          <td class="nowrap muted" title="{{ row.p2_status }}">{{ row.p2_status }}</td>
           <td class="nowrap">{% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }}{% else %}—{% endif %}</td>
           <td class="nowrap muted">{{ row.supported_date_kind|default:"—" }}</td>
+          <td class="nowrap muted">{{ row.date_sync }}</td>
           <td class="nowrap" title="{{ row.name }} ({{ row.short_id }})"><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a> <span class="muted">({{ row.short_id }})</span></td>
+          <td class="nowrap">{% if row.dupes_7d %}{% if row.dupes_7d > 1 %}<span class="pulse-flags">{{ row.dupes_7d }}</span>{% else %}<span class="muted">1</span>{% endif %}{% else %}—{% endif %}</td>
           <td class="nowrap" title="{% if row.product_name %}{{ row.product_name }} [{{ row.product_identity_state }}]{% endif %}">{% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}]</span>{% else %}—{% endif %}</td>
+          <td class="nowrap muted" title="{{ row.product_repo_id|default:'' }}">{{ row.product_repo_id|default:"—" }}</td>
           <td class="nowrap" title="{{ row.family|default:'' }}">{{ row.family|default:"—" }}</td>
           <td class="nowrap" title="{{ row.brand|default:'' }}">{{ row.brand|default:"—" }}</td>
           <td class="nowrap" title="{% if row.companies %}{{ row.companies|join:', ' }}{% endif %}">{% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</td>
@@ -74,11 +88,12 @@
           <td class="nowrap">{{ row.review_state }}{% if row.intake_outcome != "—" %} / {{ row.intake_outcome }}{% endif %}{% if row.merged_into %} → {{ row.merged_into }}{% endif %}</td>
           <td class="nowrap">{% if row.can_open_chart %}✓{% else %}—{% endif %}</td>
           <td class="nowrap muted" title="{% if row.providers %}{{ row.providers|join:' · ' }}{% endif %}">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}—{% endif %}</td>
+          <td class="nowrap muted" title="{{ row.live_obs_label }}">{{ row.live_obs_label }}</td>
           <td class="nowrap" title="{% if row.flags %}{{ row.flags|join:', ' }}{% endif %}">{% if row.flags %}<span class="pulse-flags">{{ row.flags|join:", " }}</span>{% else %}<span class="muted">OK</span>{% endif %}</td>
         </tr>
         {% empty %}
         <tr>
-          <td colspan="18" class="muted">No Pulse cards match this filter.</td>
+          <td colspan="24" class="muted">No Pulse cards match this filter.</td>
         </tr>
         {% endfor %}
       </tbody>

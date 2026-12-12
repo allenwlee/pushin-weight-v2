@@ -10,20 +10,26 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
+import hashlib
 from typing import Any
 
-from django.db.models import Count, OuterRef, Q, Subquery
+from django.db import connection
+from django.db.models import CharField, Count, Func, Min, OuterRef, Q, Subquery
+from django.db.models.functions import Upper
 from django.utils import timezone
 
 from core.models import (
     Brand,
     BrandCompany,
+    CollectionObservation,
     Company,
     EventDossier,
     EventDossierClaim,
     EventDossierIntakeDecision,
     EventDossierSource,
+    PostBrandProduct,
     Product,
+    ProductReleaseDetectionState,
     SourceSubjectMapping,
 )
 
@@ -41,6 +47,8 @@ PROVIDER_SHORT_LABELS = {
     "github": "GH",
     "artificial_analysis": "AA",
     "openrouter": "OR",
+    "opencode": "OC",
+    "arena": "Arena",
     "x": "X",
 }
 
@@ -191,16 +199,75 @@ def _pct(num: int, denom: int) -> int:
     return int(round((100.0 * num) / denom))
 
 
+def _format_duration_compact(delta: timedelta | None) -> str:
+    if delta is None:
+        return "—"
+    secs = max(0, int(delta.total_seconds()))
+    mins = secs // 60
+    if mins < 1:
+        return f"{secs}s"
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 48:
+        return f"{hours}h {rem_m}m" if rem_m else f"{hours}h"
+    return f"{hours // 24}d"
+
+
+def _dup_branded_products_count() -> int:
+    """Count active branded duplicate (brand_id, normalized_display_name) Product groups."""
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT count(*) FROM (
+                    SELECT brand_id, lower(regexp_replace(btrim(display_name::text), '[[:space:]_-]+', '-', 'g'))
+                    FROM products
+                    WHERE brand_id IS NOT NULL
+                      AND brand_id <> ''
+                      AND COALESCE(disabled, false) = false
+                      AND display_name IS NOT NULL
+                      AND btrim(display_name::text) <> ''
+                    GROUP BY 1, 2
+                    HAVING count(*) > 1
+                ) AS dup_groups
+                """
+            )
+            row = cursor.fetchone()
+            return int(row[0]) if row else 0
+    from core.product_aliases import normalize_name_alias
+
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    for brand_id, dname in (
+        Product.objects.filter(brand_id__isnull=False)
+        .exclude(brand_id="")
+        .exclude(disabled=True)
+        .values_list("brand_id", "display_name")
+    ):
+        norm = normalize_name_alias(dname or "")
+        if norm:
+            counts[(brand_id, norm)] += 1
+    return sum(1 for n in counts.values() if n > 1)
+
+
 def pulse_health_24h(*, now=None) -> dict[str, Any]:
     """Return a fast 1-line 24h Pulse pipeline health strip."""
     at = now or timezone.now()
     since = at - timedelta(hours=24)
+    live_cutoff = at - timedelta(hours=48)
 
     base = EventDossier.objects.filter(event_kind_reference__code="product_release")
     last_created = (
         base.order_by("-created_at", "-id").values_list("created_at", flat=True)[:1]
     )
     last_dt = list(last_created)[0] if last_created else None
+
+    unreviewed_48h_count = base.filter(
+        merged_into_id__isnull=True,
+        current_review_id__isnull=True,
+        created_at__gte=live_cutoff,
+    ).count()
+    dup_branded_products = _dup_branded_products_count()
 
     recent_ids = list(
         base.filter(created_at__gte=since)
@@ -213,16 +280,34 @@ def pulse_health_24h(*, now=None) -> dict[str, Any]:
             "last_dossier_at": last_dt,
             "last_dossier_age": _format_age_minutes(last_dt, at),
             "count_24h": 0,
+            "count_24h_live": 0,
+            "count_24h_backfill": 0,
             "capped_24h": False,
             "linked_product_pct": 0,
             "supported_date_pct": 0,
             "chartable_pct": 0,
             "conflicts_pct": 0,
+            "dup_branded_products": dup_branded_products,
+            "unreviewed_48h_count": unreviewed_48h_count,
         }
 
     dossier_ids = [row[0] for row in recent_ids]
     reviewed_product_by_id = {row[0]: row[2] for row in recent_ids}
     merged_ids = {row[0] for row in recent_ids if row[1] is not None}
+
+    min_post_by_dossier = dict(
+        EventDossierSource.objects.filter(
+            event_dossier_id__in=dossier_ids,
+            post__created_at__isnull=False,
+        )
+        .values("event_dossier_id")
+        .annotate(min_post_at=Min("post__created_at"))
+        .values_list("event_dossier_id", "min_post_at")
+    )
+    count_24h_live = sum(
+        1 for did in dossier_ids if (min_post_by_dossier.get(did) or at) >= live_cutoff
+    )
+    count_24h_backfill = total - count_24h_live
 
     claimed_products: dict[Any, set[int]] = defaultdict(set)
     claimed_brands: dict[Any, set[str]] = defaultdict(set)
@@ -266,11 +351,15 @@ def pulse_health_24h(*, now=None) -> dict[str, Any]:
         "last_dossier_at": last_dt,
         "last_dossier_age": _format_age_minutes(last_dt, at),
         "count_24h": total,
+        "count_24h_live": count_24h_live,
+        "count_24h_backfill": count_24h_backfill,
         "capped_24h": total >= 2000,
         "linked_product_pct": _pct(linked_count, total),
         "supported_date_pct": _pct(date_count, total),
         "chartable_pct": _pct(chartable_count, total),
         "conflicts_pct": _pct(conflict_count, total),
+        "dup_branded_products": dup_branded_products,
+        "unreviewed_48h_count": unreviewed_48h_count,
     }
 
 
@@ -288,6 +377,8 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         .values_list("event_dossier_id", "n")
     )
     sources_by_dossier: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    earliest_post_at: dict[Any, Any] = {}
+    primary_post_id: dict[Any, str] = {}
     source_rows = (
         EventDossierSource.objects.filter(event_dossier_id__in=dossier_ids)
         .select_related("post")
@@ -297,9 +388,16 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "post_id",
             "post__author_handle",
             "collection_observation_id",
+            "post__created_at",
         )
     )
-    for did, post_id, handle, obs_id in source_rows:
+    for did, post_id, handle, obs_id, post_created_at in source_rows:
+        if post_id:
+            primary_post_id.setdefault(did, post_id)
+        if post_created_at is not None:
+            prev_dt = earliest_post_at.get(did)
+            if prev_dt is None or post_created_at < prev_dt:
+                earliest_post_at[did] = post_created_at
         bucket = sources_by_dossier[did]
         if len(bucket) >= 3:
             continue
@@ -309,11 +407,26 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif obs_id:
             bucket.append({"kind": "obs", "label": f"obs:{obs_id}", "post_id": None})
 
+    # 1b. Batch-load P2 queue detection states for unreviewed dossiers
+    now_dt = timezone.now()
+    unreviewed_post_ids = {
+        primary_post_id[d["id"]]
+        for d in dossiers
+        if not d.get("review_recorded_at") and d["id"] in primary_post_id
+    }
+    detection_by_post: dict[str, tuple[Any, str, Any]] = {}
+    if unreviewed_post_ids:
+        for pid, completed_at, error_code, requested_at in ProductReleaseDetectionState.objects.filter(
+            post_id__in=unreviewed_post_ids
+        ).values_list("post_id", "completed_at", "error_code", "requested_at"):
+            detection_by_post[pid] = (completed_at, error_code or "", requested_at)
+
     # 2. Batch-load claims for these <=50 dossiers
     names_by_dossier: dict[Any, str] = {}
     name_priority: dict[Any, int] = {}
     novelty_by_dossier: dict[Any, str] = {}
     best_date_by_dossier: dict[Any, tuple[int, Any, str]] = {}
+    assertion_dated_dossiers: set[Any] = set()
     claimed_products: dict[Any, set[int]] = defaultdict(set)
     claimed_brands: dict[Any, set[str]] = defaultdict(set)
     access_channels: dict[Any, set[str]] = defaultdict(set)
@@ -385,6 +498,8 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if precision in ("day", "datetime") and kind_code in DATE_CLAIM_PRIORITY:
             day = eff_date or (eff_at.date() if eff_at is not None else None)
             if day is not None:
+                if scope.startswith("pulse-assertion-v1:"):
+                    assertion_dated_dossiers.add(did)
                 prio = DATE_CLAIM_PRIORITY[kind_code]
                 prev = best_date_by_dossier.get(did)
                 if prev is None or prio < prev[0]:
@@ -459,6 +574,64 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
             skey = str(pkey)
             if short not in providers_by_product_key[skey]:
                 providers_by_product_key[skey].append(short)
+
+    # 3b. Batched live observations & verified PostBrandProduct counts for resolved products
+    pbp_counts_by_pid: dict[int, int] = {}
+    obs_by_pid: dict[int, list[tuple[str, int]]] = defaultdict(list)
+    if products_by_id:
+        pids_list = list(products_by_id)
+        pbp_counts_by_pid = dict(
+            PostBrandProduct.objects.filter(product_id__in=pids_list)
+            .values("product_id")
+            .annotate(n=Count("post_id"))
+            .values_list("product_id", "n")
+        )
+        for pid, src_id, cnt in (
+            CollectionObservation.objects.filter(product_id__in=pids_list, status="ok")
+            .values("product_id", "run__job__source_id")
+            .annotate(n=Count("id"))
+            .values_list("product_id", "run__job__source_id", "n")
+        ):
+            short = PROVIDER_SHORT_LABELS.get(src_id or "", src_id or "obs")
+            obs_by_pid[pid].append((short, int(cnt)))
+
+    # 3c. Batched 7-day duplicate dossier counts by exact upper-cased pulse-name-v1
+    dupes_7d_by_upper: dict[str, int] = {}
+    upper_names = sorted({n.upper() for n in names_by_dossier.values() if n})
+    if upper_names:
+        cutoff_7d = now_dt - timedelta(days=7)
+        if connection.vendor == "postgresql":
+            md5s = [hashlib.md5(u.encode("utf-8")).hexdigest() for u in upper_names]
+            dup_qs = (
+                EventDossierClaim.objects.annotate(
+                    _name_hash=Func(Upper("assertion_text"), function="MD5", output_field=CharField()),
+                    _upper_name=Upper("assertion_text"),
+                )
+                .filter(
+                    scope_key__startswith="pulse-name-v1:",
+                    _name_hash__in=md5s,
+                    _upper_name__in=upper_names,
+                    event_dossier_source__event_dossier__merged_into_id__isnull=True,
+                    event_dossier_source__event_dossier__created_at__gte=cutoff_7d,
+                )
+                .values("_upper_name")
+                .annotate(n=Count("event_dossier_source__event_dossier_id", distinct=True))
+                .values_list("_upper_name", "n")
+            )
+        else:
+            dup_qs = (
+                EventDossierClaim.objects.annotate(_upper_name=Upper("assertion_text"))
+                .filter(
+                    scope_key__startswith="pulse-name-v1:",
+                    _upper_name__in=upper_names,
+                    event_dossier_source__event_dossier__merged_into_id__isnull=True,
+                    event_dossier_source__event_dossier__created_at__gte=cutoff_7d,
+                )
+                .values("_upper_name")
+                .annotate(n=Count("event_dossier_source__event_dossier_id", distinct=True))
+                .values_list("_upper_name", "n")
+            )
+        dupes_7d_by_upper = {u: int(n) for u, n in dup_qs}
 
     # 4. Assemble plain-text audit rows
     results: list[dict[str, Any]] = []
@@ -541,18 +714,60 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif did in claim_descriptions:
             description = claim_descriptions[did]
 
+        # Compute U6 observability fields
+        rev_at = d.get("review_recorded_at")
+        if rev_at is not None and d.get("created_at") is not None:
+            p2_status = f"reviewed · {_format_duration_compact(rev_at - d['created_at'])}"
+        else:
+            p_pid = primary_post_id.get(did)
+            det = detection_by_post.get(p_pid) if p_pid else None
+            if det is None:
+                p2_status = "untracked"
+            elif det[1]:
+                p2_status = f"err: {det[1][:24]}"
+            elif det[0] is not None:
+                p2_status = "done · unlinked"
+            else:
+                p2_status = f"queued · {_format_duration_compact(now_dt - det[2])}"
+
+        if supported_date is None:
+            date_sync = "—"
+        elif did in assertion_dated_dossiers:
+            date_sync = "synced"
+        else:
+            date_sync = "finding-only"
+
+        if product is None:
+            live_obs_label = "—"
+        else:
+            parts: list[str] = []
+            pbp_n = pbp_counts_by_pid.get(product.pk, 0)
+            if pbp_n:
+                parts.append(f"PBP:{pbp_n}")
+            for src_short, cnt in sorted(obs_by_pid.get(product.pk, ())):
+                parts.append(f"{src_short}:{cnt}")
+            live_obs_label = " · ".join(parts) if parts else "X-brand only"
+
+        raw_name = names_by_dossier.get(did)
+        dupes_7d = dupes_7d_by_upper.get(raw_name.upper(), 1) if raw_name else None
+
         results.append(
             {
                 "id": str(did),
                 "short_id": str(did)[:8],
-                "name": names_by_dossier.get(did)
+                "name": raw_name
                 or (product.display_name if product else None)
                 or "(unnamed)",
                 "created_at": d["created_at"],
+                "post_created_at": earliest_post_at.get(did),
                 "first_seen_at": d["first_seen_at"],
+                "p2_status": p2_status,
                 "supported_date": supported_date,
                 "supported_date_kind": supported_date_kind,
+                "date_sync": date_sync,
+                "dupes_7d": dupes_7d,
                 "product_name": product.display_name if product else None,
+                "product_repo_id": (product.repo_id or None) if product else None,
                 "product_key": str(product.product_key)[:8] if product and product.product_key else None,
                 "product_identity_state": (
                     "reviewed" if reviewed_pid else ("reported" if product else "pending")
@@ -571,6 +786,7 @@ def _enrich_dossiers(dossiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "merged_into": str(d["merged_into_id"])[:8] if is_merged else None,
                 "can_open_chart": can_open_chart,
                 "providers": providers,
+                "live_obs_label": live_obs_label,
                 "flags": flags,
                 "has_conflict": identity_conflict or category_conflict,
                 "missing_core": product is None or supported_date is None,
@@ -628,6 +844,7 @@ def pulse_audit_page(
         "intake_outcome",
         "current_review__review_state",
         "current_review__product_release__product_id",
+        "current_review__recorded_at",
     )
 
     def _to_dicts(rows_iter) -> list[dict[str, Any]]:
@@ -640,6 +857,7 @@ def pulse_audit_page(
                 "intake_outcome": r[4],
                 "review_state": r[5],
                 "reviewed_product_id": r[6],
+                "review_recorded_at": r[7],
             }
             for r in rows_iter
         ]

@@ -104,20 +104,19 @@ def _classified_drain_ids(due, limit):
 
     oldest = ("requested_at", "post_id")
     newest = ("-requested_at", "-post_id")
-    # Bound the expensive per-post judgment checks. Include both ends of the
-    # ordinary queue and the posts with actual source-linked finding claims:
-    # an entire harvest page can otherwise consist of ordinary feed finals.
+    # Bound the expensive per-post judgment checks. Prioritize newest (live <=48h) posts
+    # and posts with saved finding claims ahead of older historical backlog (U1).
     probe_size = max(20, limit)
     by_age = due.values_list("post_id", flat=True)
-    ids = set(by_age.order_by(*oldest)[:probe_size + 1])
+    ids = set(by_age.order_by(*newest)[:probe_size + 1])
     if len(ids) > probe_size:
-        ids.update(by_age.order_by(*newest)[:probe_size])
+        ids.update(by_age.order_by(*oldest)[: max(5, probe_size // 4)])
         anchors = models.EventDossierClaim.objects.filter(
             scope_key__startswith="pulse-finding-v1:", event_dossier_source__post_id__isnull=False,
         ).values("event_dossier_source__post_id")
         with_findings = by_age.filter(post_id__in=anchors)
-        ids.update(with_findings.order_by(*oldest)[:probe_size])
         ids.update(with_findings.order_by(*newest)[:probe_size])
+        ids.update(with_findings.order_by(*oldest)[: max(5, probe_size // 4)])
     if not ids:
         return []
 
@@ -289,7 +288,13 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                                 result["failed"] += 1
                                 continue
 
-                        if outstanding is None and targeted_enabled:
+                        post_ref_dt = enrichment.post.created_at or enrichment.post.fetched_at
+                        is_live_targeted_window = (
+                            post_ids is not None
+                            or post_ref_dt is None
+                            or post_ref_dt >= timezone.now() - timedelta(days=7)
+                        )
+                        if outstanding is None and targeted_enabled and is_live_targeted_window:
                             from core.classified_product_releases import selected_release_revision
                             from core.targeted_extraction import request_targeted_release
 
@@ -363,7 +368,8 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                             ).update(completed_at=requested, attempts=0, retry_at=None, error_code="")
                             result["processed"] += 1
                             continue
-                        if (targeted_enabled and enrichment.source_collection_job_id is None
+                        if (targeted_enabled and is_live_targeted_window
+                                and enrichment.source_collection_job_id is None
                                 and enrichment.classification_status == "succeeded" and brands
                                 and {row[0] for row in rows} == brands
                                 and all(row[2] in two_role_revisions for row in rows)
@@ -422,14 +428,19 @@ def drain_posts(*, limit=DEFAULT_DRAIN_LIMIT, max_seconds=30, post_ids=None, cla
                 merged_for_post = 0
                 for row, outcome in zip(findings, outcomes):
                     if outcome["status"] == "unresolved":
-                        continue
+                        from uuid import UUID
+
+                        try:
+                            UUID(str(row["anchor_claim_id"]))
+                        except (TypeError, ValueError):
+                            continue
                     remaining_seconds = deadline - monotonic()
                     if remaining_seconds < 1:
                         more_remaining = True
                         break
                     try:
                         association = reconcile_product_release_events(
-                            claim_id=row["anchor_claim_id"], candidate_limit=DEFAULT_DRAIN_LIMIT, max_merges=1,
+                            claim_id=row["anchor_claim_id"], candidate_limit=DEFAULT_DRAIN_LIMIT, max_merges=10,
                             claim_limit=DEFAULT_DRAIN_LIMIT,
                             max_seconds=min(5, int(remaining_seconds)),
                         )

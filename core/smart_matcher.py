@@ -679,8 +679,27 @@ def _dossier_is_compatible(dossier, finding, brand_id, *, post=None, strict_bran
     wanted_category = finding.get("category") or None
     wanted_novelty = finding.get("novelty") or None
     if wanted_novelty == "availability_update" and dossier.first_seen_at is not None:
-        ref_time = getattr(post, "created_at", None) or getattr(post, "fetched_at", None) or timezone.now()
-        if abs((ref_time - dossier.first_seen_at).total_seconds()) > 72 * 3600:
+        post_created = getattr(post, "created_at", None)
+        post_fetched = getattr(post, "fetched_at", None)
+        ref_time = post_created or post_fetched or timezone.now()
+        # Compare in matching clock domains: post.created_at against earliest source post.created_at,
+        # OR post.fetched_at against dossier.first_seen_at (prevents backlog clock-skew misses, U3).
+        dossier_post_created = (
+            dossier.sources.filter(post__created_at__isnull=False)
+            .order_by("post__created_at")
+            .values_list("post__created_at", flat=True)
+            .first()
+        )
+        within_post_window = (
+            post_created is not None
+            and dossier_post_created is not None
+            and abs((post_created - dossier_post_created).total_seconds()) <= 72 * 3600
+        )
+        within_fetch_window = (
+            abs(((post_fetched or ref_time) - dossier.first_seen_at).total_seconds()) <= 72 * 3600
+            or abs((ref_time - dossier.first_seen_at).total_seconds()) <= 72 * 3600
+        )
+        if not (within_post_window or within_fetch_window):
             return False
 
     brand_confirmed = False
@@ -732,11 +751,12 @@ def _dossier_is_compatible(dossier, finding, brand_id, *, post=None, strict_bran
             return False
         if wanted_novelty in {"new_release", "historical_release"} and other_novelty == "availability_update":
             return False
-        # Strict (version, variant) equality prevents mixing distinct _event_identity_hash
-        # values onto one dossier (which would invalidate P2 count(DISTINCT (product, version)) = 1).
-        if wanted_version != other_ver:
+        # Only reject on version/variant conflict when BOTH sides explicitly state a
+        # non-empty value and disagree (avoids splitting identical names like Qwen4-35B-A3B
+        # when one LLM call fills version="4" and another leaves version=None, U3).
+        if wanted_version and other_ver and wanted_version != other_ver:
             return False
-        if wanted_variant != other_var:
+        if wanted_variant and other_var and wanted_variant != other_var:
             return False
         if wanted_category and other_cat and wanted_category != other_cat:
             return False
@@ -826,6 +846,7 @@ def find_existing_release_dossier(
     eff_brand = brand_id or finding.get("brand_id") or None
     eff_finding = {**finding, "brand_id": eff_brand}
     ref_time = getattr(post, "created_at", None) or getattr(post, "fetched_at", None) or timezone.now()
+    fetch_time = getattr(post, "fetched_at", None) or ref_time
     is_update = (finding.get("novelty") or None) == "availability_update"
 
     latest_outcome = EventDossierIntakeDecision.objects.filter(
@@ -843,6 +864,12 @@ def find_existing_release_dossier(
         )
     )
     window_72h = (ref_time - timedelta(hours=72), ref_time + timedelta(hours=72))
+    fetch_window_72h = (fetch_time - timedelta(hours=72), fetch_time + timedelta(hours=72))
+    window_72h_q = (
+        Q(first_seen_at__range=window_72h)
+        | Q(first_seen_at__range=fetch_window_72h)
+        | Q(sources__post__created_at__range=window_72h)
+    )
 
     # Pass 1: Exhaustive catalog Product lookup via Smart-Matcher.
     # Never gate Pass 1 on looks_like_product_name(): existing catalog Products such as
@@ -855,7 +882,7 @@ def find_existing_release_dossier(
         allow_existing_dossier_match=True,
     )
     if matched.status == "matched" and matched.product_id is not None:
-        product = Product.objects.filter(pk=matched.product_id).first()
+        product = Product.objects.filter(pk=matched.product_id).exclude(disabled=True).first()
         if product is not None:
             has_product_claim = Exists(
                 EventDossierClaim.objects.filter(
@@ -869,7 +896,8 @@ def find_existing_release_dossier(
             ).select_related("current_review")
             if is_update:
                 cand_dossiers = list(
-                    prod_qs.filter(first_seen_at__range=window_72h)
+                    prod_qs.filter(window_72h_q)
+                    .distinct()
                     .order_by("-first_seen_at", "-created_at", "-pk")[:25]
                 )
             else:
@@ -917,24 +945,63 @@ def find_existing_release_dossier(
         and not is_single_plain_word
     )
     if distinctive:
+        import hashlib
+        from django.db import connection as _db_conn
+        from django.db.models import CharField, Func
+        from django.db.models.functions import Upper
+
         wanted_key = _norm_offering_key(name, brand_id=eff_brand)
         first_token = re.split(r"[\s\-/:]+", name, maxsplit=1)[0]
-        probe = first_token[:4] if len(first_token) >= 4 else first_token
+        probe = first_token if len(first_token) >= 4 else first_token
         if wanted_key and len(probe) >= 3:
-            has_name_claim = Exists(
-                EventDossierClaim.objects.filter(
-                    event_dossier_source__event_dossier_id=OuterRef("pk"),
-                    scope_key__startswith="pulse-name-v1:",
-                    assertion_text__icontains=probe,
+            # Query exact MD5(Upper(assertion_text)) first (uses idx_ed_claim_pulse_name_hash)
+            # so >30 newer sibling brand dossiers (e.g. other Qwen models) cannot hide exact matches (U3).
+            if _db_conn.vendor == "postgresql":
+                exact_md5 = hashlib.md5(name.upper().encode("utf-8")).hexdigest()
+                exact_name_claim = Exists(
+                    EventDossierClaim.objects.annotate(
+                        _name_hash=Func(Upper("assertion_text"), function="MD5", output_field=CharField())
+                    ).filter(
+                        event_dossier_source__event_dossier_id=OuterRef("pk"),
+                        scope_key__startswith="pulse-name-v1:",
+                        _name_hash=exact_md5,
+                        assertion_text__iexact=name,
+                    )
                 )
-            )
-            name_qs = base_qs.filter(
-                has_name_claim
-                | Q(current_review__product_release__observed_name__icontains=probe)
+            else:
+                exact_name_claim = Exists(
+                    EventDossierClaim.objects.filter(
+                        event_dossier_source__event_dossier_id=OuterRef("pk"),
+                        scope_key__startswith="pulse-name-v1:",
+                        assertion_text__iexact=name,
+                    )
+                )
+            exact_qs = base_qs.filter(
+                exact_name_claim | Q(current_review__product_release__observed_name__iexact=name)
             ).select_related("current_review")
             if is_update:
-                name_qs = name_qs.filter(first_seen_at__range=window_72h)
-            name_dossiers = list(name_qs.order_by("-first_seen_at", "-created_at", "-pk")[:30])
+                exact_qs = exact_qs.filter(window_72h_q).distinct()
+            name_dossiers = list(exact_qs.order_by("-first_seen_at", "-created_at", "-pk")[:40])
+            seen_nd = {d.pk for d in name_dossiers}
+            if len(name_dossiers) < 40:
+                short_probe = first_token[:4] if len(first_token) >= 4 else first_token
+                has_name_claim = Exists(
+                    EventDossierClaim.objects.filter(
+                        event_dossier_source__event_dossier_id=OuterRef("pk"),
+                        scope_key__startswith="pulse-name-v1:",
+                        assertion_text__icontains=short_probe,
+                    )
+                )
+                name_qs = base_qs.filter(
+                    has_name_claim
+                    | Q(current_review__product_release__observed_name__icontains=short_probe)
+                ).select_related("current_review")
+                if is_update:
+                    name_qs = name_qs.filter(window_72h_q).distinct()
+                for d in name_qs.order_by("-first_seen_at", "-created_at", "-pk")[:80]:
+                    if d.pk not in seen_nd:
+                        seen_nd.add(d.pk)
+                        name_dossiers.append(d)
             # Batch-fetch pulse-name claims and reviewed observed_names to avoid N+1 queries.
             cand_ids = [d.pk for d in name_dossiers]
             names_by_dossier = {}
@@ -1023,8 +1090,9 @@ def find_existing_release_dossier(
         bare_dossiers = list(
             base_qs.filter(
                 has_exact_name,
-                first_seen_at__range=window_72h,
+                window_72h_q,
             )
+            .distinct()
             .select_related("current_review")
             .order_by("-first_seen_at", "-created_at", "-pk")[:30]
         )

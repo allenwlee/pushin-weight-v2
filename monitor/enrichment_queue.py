@@ -207,10 +207,12 @@ def _select_other_candidates(
     newest_first: bool,
     balanced_release: bool,
     exclude_ids: set[str],
+    now: datetime | None = None,
 ) -> list[PostEnrichmentState]:
     """Merge non-first-attempt due lanes using separate index-backed queries."""
     if limit <= 0:
         return []
+    now = now or timezone.now()
     order_fields = (
         (F("post__created_at").desc(nulls_last=True), "-post_id")
         if newest_first
@@ -232,23 +234,49 @@ def _select_other_candidates(
     if balanced_release and (release_newest_qs is not None or release_oldest_qs is not None):
         rel_new = (
             list(
-                release_newest_qs.exclude(pk__in=exclude_ids).order_by("-created_at", "-post_id")[
-                    :limit
-                ]
+                release_newest_qs.select_related("post")
+                .exclude(pk__in=exclude_ids)
+                .order_by("-post__created_at", "-post_id")[:limit]
             )
             if release_newest_qs is not None
             else []
         )
-        rel_old = (
-            list(
-                release_oldest_qs.exclude(pk__in=exclude_ids).order_by("created_at", "post_id")[
-                    :limit
-                ]
+        # Prioritize live (<=48h) posts ahead of historical backfill; cap backfill share
+        # at 20% of slots when live release retries are present (U1).
+        live_cutoff = now - timedelta(hours=48)
+        live_rel = [
+            s
+            for s in rel_new
+            if getattr(getattr(s, "post", None), "created_at", None) is not None
+            and s.post.created_at >= live_cutoff
+        ]
+        if live_rel:
+            backfill_cap = max(1, limit // 5)
+            live_take = live_rel[:limit]
+            rem = limit - len(live_take)
+            if rem > 0 and release_oldest_qs is not None:
+                seen_pks = {str(s.pk) for s in live_take}
+                old_take = [
+                    s
+                    for s in release_oldest_qs.select_related("post")
+                    .exclude(pk__in=exclude_ids)
+                    .order_by("post__created_at", "post_id")[: min(rem, backfill_cap) + len(seen_pks)]
+                    if str(s.pk) not in seen_pks
+                ][: min(rem, backfill_cap)]
+                rel_rows = live_take + old_take
+            else:
+                rel_rows = live_take
+        else:
+            rel_old = (
+                list(
+                    release_oldest_qs.select_related("post")
+                    .exclude(pk__in=exclude_ids)
+                    .order_by("post__created_at", "post_id")[:limit]
+                )
+                if release_oldest_qs is not None
+                else []
             )
-            if release_oldest_qs is not None
-            else []
-        )
-        rel_rows = _interleave_unique(rel_new, rel_old, limit)
+            rel_rows = _interleave_unique(rel_new, rel_old, limit)
     elif newest_first:
         rel_rows = _fetch(release_newest_qs, limit)
     else:
@@ -333,6 +361,7 @@ def _first_attempt_share_decomposed(
         newest_first=newest_first,
         balanced_release=balanced_release,
         exclude_ids=excluded,
+        now=now,
     )
     excluded.update(str(s.pk) for s in other)
 
@@ -376,6 +405,7 @@ def _first_attempt_share_decomposed(
             newest_first=newest_first,
             balanced_release=balanced_release,
             exclude_ids=excluded,
+            now=now,
         )
         if balanced_release and not extra_first:
             extra = extra_other[:remaining]
@@ -545,8 +575,10 @@ def claim_enrichment_states(
                 if post_ids is not None:
                     tes_qs = tes_qs.filter(post_id__in=post_ids)
                 pool_size = max(cfg.batch_size * 2, 200)
+                # Sort newest_release_ids by actual Post.created_at (not TargetedExtractionState.created_at)
+                # so newly back-enqueued historical posts can never jump ahead of live launches (U1).
                 newest_release_ids = list(
-                    tes_qs.order_by("-created_at", "-post_id").values_list("post_id", flat=True)[
+                    tes_qs.order_by("-post__created_at", "-post_id").values_list("post_id", flat=True)[
                         :pool_size
                     ]
                 )
@@ -554,7 +586,7 @@ def claim_enrichment_states(
                     oldest_release_ids = list(reversed(newest_release_ids))
                 else:
                     oldest_release_ids = list(
-                        tes_qs.order_by("created_at", "post_id").values_list("post_id", flat=True)[
+                        tes_qs.order_by("post__created_at", "post_id").values_list("post_id", flat=True)[
                             :pool_size
                         ]
                     )
@@ -658,6 +690,7 @@ def claim_enrichment_states(
                         newest_first=False,
                         balanced_release=False,
                         exclude_ids=excl,
+                        now=now,
                     )
                     merged = {str(s.pk): s for s in first_rows + other_rows}
                     return sorted(merged.values(), key=lambda s: (s.created_at, s.post_id))[:limit]

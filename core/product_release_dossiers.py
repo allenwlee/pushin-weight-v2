@@ -538,8 +538,18 @@ _MONTH_DAY_RE = re.compile(
     re.IGNORECASE,
 )
 _TODAY_RELEASE_RE = re.compile(
-    r"本日(?:リリース|公開|発表|発売)|今天(?:正式|发布|上线|开源)|今日(?:正式|发布|上线|开源)"
-    r"|\b(?:released|launched|shipped|out|announced|open[- ]?sourced)\s+today\b|\bshipped\s+today\b",
+    r"本日(?:リリース|公開|発表|発売)|今天(?:正式|发布|上线|开源|推出)|今日(?:正式|发布|上线|开源|推出)"
+    r"|刚刚(?:正式)?(?:发布|上线|开源|推出)|刚(?:正式)?(?:发布|上线|开源)"
+    r"|\b(?:released|launched|shipped|out|announced|open[- ]?sourced)\s+today\b"
+    r"|\bjust\s+(?:released|launched|shipped|announced|dropped|open[- ]?sourced)\b"
+    r"|\b(?:launching|releasing|shipping)\s+today\b"
+    r"|\b(?:is\s+now\s+(?:live|out|available)|out\s+now|now\s+live|is\s+here)\b"
+    r"|\btoday\s+we(?:'re|\s+are)\s+(?:releasing|launching|introducing|announcing|open[- ]?sourcing)\b",
+    re.IGNORECASE,
+)
+_FUTURE_OR_SPECULATIVE_RE = re.compile(
+    r"\b(?:coming\s+soon|next\s+(?:week|month|year)|rumor|rumour|leaked?\s+for\s+next|expected\s+to\s+launch|not\s+yet\s+(?:released|launched|available))\b"
+    r"|即将(?:发布|上线)|下周(?:发布|上线)|下个月(?:发布|上线)|尚未(?:发布|上线|开源)|还未(?:发布|上线|开源)",
     re.IGNORECASE,
 )
 _YESTERDAY_RELEASE_RE = re.compile(
@@ -549,7 +559,7 @@ _YESTERDAY_RELEASE_RE = re.compile(
 )
 
 
-def _extract_source_effective_date(post, first, assertions):
+def _extract_source_effective_date(post, first, assertions, *, novelty=None):
     """Conservative deterministic date recovery when the extractor left effective_precision='unknown'.
 
     Only accepts a single unambiguous day in the assertion/excerpt that is anchored within
@@ -599,9 +609,11 @@ def _extract_source_effective_date(post, first, assertions):
         return None
     if len(found_dates) > 1 or anchor_day is None:
         return None
+    if _FUTURE_OR_SPECULATIVE_RE.search(combined):
+        return None
     if _YESTERDAY_RELEASE_RE.search(combined):
         return anchor_day - timedelta(days=1)
-    if _TODAY_RELEASE_RE.search(combined):
+    if _TODAY_RELEASE_RE.search(combined) and novelty != "historical_release":
         return anchor_day
     return None
 
@@ -776,6 +788,7 @@ def persist_classified_release_findings(
         passages = reported_relationship_passages(post)
     keys = set()
     saved = []
+    dossiers_skipped_gate = 0
     used_in_call = set()
     revision = f"pulse-classified-findings-v1:{revision_id}"
     existing_dossiers, prior = _prior_post_findings(source, revision, findings)
@@ -1019,6 +1032,51 @@ def persist_classified_release_findings(
             if matched_dossier_id is not None and matched_dossier_id not in used_in_call:
                 dossier_id = matched_dossier_id
             else:
+                # Pre-creation gate (U1): do not mint standalone EventDossiers for pure junk,
+                # unnamed non-model noise, unbranded category=other updates, or unmatched
+                # non-model / bare-token / binding-reviewed unresolved secondary mentions.
+                from types import SimpleNamespace
+
+                from core.product_release_reviews import (
+                    _is_sentence_like_name,
+                    non_release_intake_reason,
+                )
+                from core.smart_matcher import is_bare_token
+
+                obs_name = (finding.get("observed_name") or "").strip()
+                f_novelty = finding.get("novelty")
+                f_cat = finding.get("category")
+                skip_new_dossier = False
+                if post is not None:
+                    probe_anchor = SimpleNamespace(
+                        assertion_text=first.get("assertion_text") or obs_name,
+                        source_excerpt=first.get("source_excerpt") or "",
+                        reported_brand_id=resolved_brand_id,
+                        event_dossier_source=SimpleNamespace(post=post),
+                    )
+                    if non_release_intake_reason(
+                        probe_anchor, finding, product=None
+                    ) is not None:
+                        skip_new_dossier = True
+                if not skip_new_dossier and not obs_name:
+                    if f_novelty in ("unresolved", "availability_update") and f_cat in (None, "other"):
+                        skip_new_dossier = True
+                if not skip_new_dossier and obs_name and _is_sentence_like_name(obs_name):
+                    if f_novelty in ("unresolved", "availability_update") or f_cat in (None, "other"):
+                        skip_new_dossier = True
+                if not skip_new_dossier and f_novelty == "unresolved":
+                    if f_cat not in MODEL_CATEGORIES or not obs_name or is_bare_token(obs_name):
+                        skip_new_dossier = True
+                if (
+                    not skip_new_dossier
+                    and f_novelty == "availability_update"
+                    and f_cat in (None, "other")
+                    and resolved_brand_id is None
+                ):
+                    skip_new_dossier = True
+                if skip_new_dossier:
+                    dossiers_skipped_gate += 1
+                    continue
                 dossier_id = create_dossier(
                     event_kind="product_release",
                     identity_key=identity_key(
@@ -1054,6 +1112,7 @@ def persist_classified_release_findings(
             (a for a in assertions if a.get("effective_precision") and a["effective_precision"] != "unknown"),
             None,
         )
+        recovered_day = None
         if timed_source is not None:
             for timing_field in (
                 "effective_precision", "effective_at", "effective_date",
@@ -1069,11 +1128,13 @@ def persist_classified_release_findings(
                 "not_after": interval[1],
             }
         else:
-            parsed_day = _extract_source_effective_date(post, first, assertions)
-            if parsed_day is not None:
+            recovered_day = _extract_source_effective_date(
+                post, first, assertions, novelty=finding.get("novelty")
+            )
+            if recovered_day is not None:
                 anchor_timing = {
                     "effective_precision": "day",
-                    "effective_date": parsed_day,
+                    "effective_date": recovered_day,
                 }
         anchor = add_claim(
             linked.pk,
@@ -1178,7 +1239,7 @@ def persist_classified_release_findings(
             claim_ids.append(str(lineage_claim.pk))
         assertion_keys = set()
         has_weights_announcement = False
-        for assertion in assertions:
+        for assertion_index, assertion in enumerate(assertions):
             values = _pulse_assertion(assertion)
             assertion_key = hashlib.sha256(
                 json.dumps(
@@ -1188,6 +1249,15 @@ def persist_classified_release_findings(
             if assertion_key in assertion_keys:
                 continue
             assertion_keys.add(assertion_key)
+            # Propagate conservatively recovered source effective date to the first
+            # pulse-assertion-v1: claim without mutating the archived finding manifest (U5).
+            if (
+                assertion_index == 0
+                and recovered_day is not None
+                and values.get("effective_precision") in (None, "unknown")
+            ):
+                values["effective_precision"] = "day"
+                values["effective_date"] = recovered_day
             if values["claim_kind"] == "announcement" and values.get("access_channel") == "weights":
                 has_weights_announcement = True
             if values["claim_kind"] == "release_report":
@@ -1261,6 +1331,7 @@ def persist_classified_release_findings(
         "revision_id": revision_id,
         "outcome": "saved" if saved else "no_findings",
         "findings": saved,
+        **({"dossiers_skipped_gate": dossiers_skipped_gate} if dossiers_skipped_gate else {}),
     }
 
 

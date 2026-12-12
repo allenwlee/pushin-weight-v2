@@ -5,32 +5,64 @@ from core.product_release_intake import SourceRecord, TextEvidence, detect, sear
 _PULSE_ASSERTION_SCOPE = "pulse-assertion-v1:"
 
 
-def _dispatch_if_enabled(job):
+def _flush_dispatched_jobs(job_ids):
     import logging
 
+    from django.conf import settings
+
+    from core.models import CollectionJob
+
+    if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED or not job_ids:
+        return
+    ids = list(dict.fromkeys(job_ids))
+    jobs = list(CollectionJob.objects.filter(pk__in=ids))
+    if not jobs:
+        return
+    pending_ids = set(
+        CollectionJob.objects.filter(
+            pk__in=[j.pk for j in jobs if j.last_success_id],
+            runs__scopes__scope_kind__in=("numeric_projection", "release_integration"),
+            runs__scopes__outcome="pending",
+        ).values_list("pk", flat=True)
+    )
+    from monitor.tasks import acquire_product_release
+
+    for job in jobs:
+        if job.last_success_id and job.pk not in pending_ids:
+            continue
+        try:
+            acquire_product_release.apply_async(
+                kwargs={"job_id": str(job.pk)}, queue="trend-narratives", retry=False,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Release acquisition dispatch failed for job %s; recovery sweep can retry", job.pk,
+            )
+
+
+def _dispatch_if_enabled(job):
     from django.conf import settings
     from django.db import connection, transaction
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return
     if connection.in_atomic_block:
-        transaction.on_commit(lambda: _dispatch_if_enabled(job))
-        return
-    if job.last_success_id and not job.runs.filter(
-        scopes__scope_kind__in=("numeric_projection", "release_integration"),
-        scopes__outcome="pending",
-    ).exists():
-        return
-    try:
-        from monitor.tasks import acquire_product_release
+        # Coalesce duplicate on_commit dispatches inside one atomic block into a single
+        # batched query + 1 Celery push per unique job_id (U4).
+        pending = getattr(connection, "_pw_pending_acq_dispatch_ids", None)
+        if pending is None or not connection.run_on_commit:
+            pending = set()
+            connection._pw_pending_acq_dispatch_ids = pending
 
-        acquire_product_release.apply_async(
-            kwargs={"job_id": str(job.pk)}, queue="trend-narratives", retry=False,
-        )
-    except Exception:
-        logging.getLogger(__name__).exception(
-            "Release acquisition dispatch failed for job %s; recovery sweep can retry", job.pk,
-        )
+            def _flush(captured=pending):
+                if getattr(connection, "_pw_pending_acq_dispatch_ids", None) is captured:
+                    connection._pw_pending_acq_dispatch_ids = None
+                _flush_dispatched_jobs(captured)
+
+            transaction.on_commit(_flush)
+        pending.add(job.pk)
+        return
+    _flush_dispatched_jobs([job.pk])
 
 
 def queue_after_commit(claim_id, *, provider="hf", exact_only=False):
@@ -75,7 +107,7 @@ PULSE_RECOVERY_SCOPED_DELAYED_KEY = "pushinweight:pulse:wakeup:due-recovery:scop
 PULSE_RECOVERY_SCOPED_RETRY_KEY = "pushinweight:pulse:wakeup:due-recovery:scoped:retry:v1"
 PULSE_RECOVERY_DOSSIERS_KEY = "pushinweight:pulse:wakeup:due-recovery:dossiers:v1"
 PULSE_RECOVERY_DOSSIERS_TTL_SECONDS = 1800
-MAX_INTEGRATION_LINKS_PER_CHUNK = 25
+MAX_INTEGRATION_LINKS_PER_CHUNK = 8
 
 _WAKEUP_REDIS_CLIENTS: dict[str, object] = {}
 
@@ -1320,7 +1352,7 @@ _active_acquisition_integration: ContextVar[bool] = ContextVar(
 )
 
 
-def integrate_acquisition_run(run_id):
+def integrate_acquisition_run(run_id, *, deadline=None):
     """Apply saved evidence under the selected route's shared identity control."""
     from django.db import connection, transaction
 
@@ -1341,7 +1373,7 @@ def integrate_acquisition_run(run_id):
         dispatch_due_recovery()
         return result
     if not identity_control_selected():
-        return _apply_acquisition_integration(run_id)
+        return _apply_acquisition_integration(run_id, deadline=deadline)
     if connection.in_atomic_block and not identity_application_active():
         # Registration may run inside a caller's transaction. Commit its
         # durable request before acquiring the global lock and any identity rows.
@@ -1351,7 +1383,7 @@ def integrate_acquisition_run(run_id):
     with identity_application() as boundary:
         if boundary.status != "running":
             return _defer_acquisition_integration(run_id, boundary.status)
-        return _apply_acquisition_integration(run_id)
+        return _apply_acquisition_integration(run_id, deadline=deadline)
 
 
 def _defer_acquisition_integration(run_id, status):
@@ -1375,17 +1407,32 @@ def _defer_acquisition_integration(run_id, status):
     return {"status": status, "registration_failures": 0}
 
 
-def _apply_acquisition_integration(run_id):
+def _apply_acquisition_integration(run_id, *, deadline=None):
     """Reconcile a saved run with durable, finite follow-up retries."""
     from datetime import timedelta
+    from time import monotonic
 
     from celery.exceptions import SoftTimeLimitExceeded
-    from django.db import transaction
+    from django.db import connection, transaction
     from django.utils import timezone
 
     from core import models
 
+    effective_max_links = MAX_INTEGRATION_LINKS_PER_CHUNK
+    if deadline is not None:
+        rem = deadline - monotonic()
+        if rem < 15.0:
+            effective_max_links = min(effective_max_links, 2)
+        elif rem < 30.0:
+            effective_max_links = min(effective_max_links, 4)
+
     with transaction.atomic():
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT set_config('lock_timeout', '3000ms', true), "
+                    "set_config('statement_timeout', '15000ms', true)"
+                )
         scope, _ = models.CollectionScopeRun.objects.get_or_create(
             run_id=run_id, scope_kind="release_integration", scope_key="post_capture",
             defaults={"phase": "release-integration-v1"},
@@ -1408,7 +1455,11 @@ def _apply_acquisition_integration(run_id):
             token = _active_acquisition_integration.set(True)
             try:
                 with transaction.atomic():
-                    result = _integrate_acquisition_run(run_id, after_link_id=after_link_id)
+                    result = _integrate_acquisition_run(
+                        run_id,
+                        after_link_id=after_link_id,
+                        max_links=effective_max_links,
+                    )
             finally:
                 _active_acquisition_integration.reset(token)
         except SoftTimeLimitExceeded:
@@ -1477,10 +1528,16 @@ def _acquisition_claim_links(job):
 
 
 def _has_eligible_claim(job):
-    """Recheck current decisions, including dossiers merged after queuing."""
+    """Recheck current decisions, including dossiers merged after queuing (bounded, U4)."""
+    from core import models
     from core.product_release_pipeline import canonical_dossier
 
-    for link in _acquisition_claim_links(job):
+    links = list(_acquisition_claim_links(job).order_by("-pk")[:64])
+    if not links:
+        return False
+    valid_links = []
+    dossier_ids = set()
+    for link in links:
         if job.source_id == "hf" and link.claim.scope_key.startswith("pulse-finding-v1:"):
             from core.product_release_dossiers import _read_pulse_packet
 
@@ -1493,10 +1550,20 @@ def _has_eligible_claim(job):
         if link.claim.scope_key.startswith("hf_name_lead:") and not _source_bound_raw_name(link.claim):
             continue
         dossier = canonical_dossier(link.claim.event_dossier_source.event_dossier_id)
-        latest = dossier.intake_decisions.order_by("-recorded_at", "-pk").first()
-        if not latest or latest.outcome not in {"non_release", "scam"}:
-            return True
-    return False
+        valid_links.append(dossier.pk)
+        dossier_ids.add(dossier.pk)
+    if not dossier_ids:
+        return False
+    latest_by_dossier: dict = {}
+    for did, outcome in (
+        models.EventDossierIntakeDecision.objects.filter(event_dossier_id__in=dossier_ids)
+        .order_by("event_dossier_id", "-recorded_at", "-pk")
+        .values_list("event_dossier_id", "outcome")
+    ):
+        latest_by_dossier.setdefault(did, outcome)
+    return any(
+        latest_by_dossier.get(did) not in {"non_release", "scam"} for did in valid_links
+    )
 
 
 def _provider_retry_at(response):
@@ -2064,6 +2131,8 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, 
     for job in ordered_jobs:
         if deadline is not None and monotonic() >= deadline:
             break
+        if deadline is not None and execute and (deadline - monotonic()) < 6.0 and rows:
+            break
         if not _has_eligible_claim(job):
             skipped_excluded += 1
             continue
@@ -2080,7 +2149,9 @@ def drain_due_hf_acquisitions(*, client, limit=10, execute=False, job_ids=None, 
                     result = {"outcome": "integration_only", "physical_requests": 0}
                     if pending_scope is not None:
                         result["run_id"] = str(pending_scope.run_id)
-                        result["integration"] = integrate_acquisition_run(pending_scope.run_id)
+                        result["integration"] = integrate_acquisition_run(
+                            pending_scope.run_id, deadline=deadline
+                        )
                 elif job.projection_pending and not job.integration_pending and (
                     job.last_success_id is not None
                     or (job.last_attempt_id and job.last_attempt.status == "failed")

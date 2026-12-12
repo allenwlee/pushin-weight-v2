@@ -401,28 +401,39 @@ def test_partial_paid_packet_is_honest_and_does_not_starve_replay(native, outsta
         assert state.translation_error_code == "historical_translation_unresolved"
     else:
         assert state.translation_error_code == "incomplete_saved_translation"
-    response = Client().post(
-        "/api/v2/post-translation-demands/",
-        data=json.dumps({"post_ids": ["native-1"], "poll_only": True, "locale": "zh-cn"}),
-        content_type="application/json", secure=True,
-    )
-    assert response.json()["results"][0]["status"] == ("deferred" if outstanding else "unavailable")
-    # Repeated reader demands must not reset this owned request or reserve a
-    # second daily slot. The historical owner can still resume pending work.
-    from django.utils.crypto import salted_hmac
+    from django.contrib.auth import get_user_model
+    from django.test import override_settings
 
-    from core.models import PostSynthesisRateLimitBucket
-    capacity = PostSynthesisRateLimitBucket.objects.filter(
-        scope_hash=salted_hmac("post-translation-capacity", "all", algorithm="sha256").hexdigest(),
+    User = get_user_model()
+    owner, _ = User.objects.get_or_create(
+        username="backfill-translation-owner",
+        defaults={"email": "owner@example.com", "is_staff": True, "is_superuser": True},
     )
-    buckets_before = list(capacity.values_list("pk", "count"))
-    retry = Client().post(
-        "/api/v2/post-translation-demands/",
-        data=json.dumps({"post_ids": ["native-1"], "poll_only": False, "locale": "zh-cn"}),
-        content_type="application/json", secure=True,
-    )
-    assert retry.json()["results"][0]["status"] == ("deferred" if outstanding else "unavailable")
-    assert list(capacity.values_list("pk", "count")) == buckets_before
+    with override_settings(OWNER_ALLOWED_EMAILS=frozenset({"owner@example.com"})):
+        authed = Client()
+        authed.force_login(owner)
+        response = authed.post(
+            "/api/v2/post-translation-demands/",
+            data=json.dumps({"post_ids": ["native-1"], "poll_only": True, "locale": "zh-cn"}),
+            content_type="application/json", secure=True,
+        )
+        assert response.json()["results"][0]["status"] == ("deferred" if outstanding else "unavailable")
+        # Repeated reader demands must not reset this owned request or reserve a
+        # second daily slot. The historical owner can still resume pending work.
+        from django.utils.crypto import salted_hmac
+
+        from core.models import PostSynthesisRateLimitBucket
+        capacity = PostSynthesisRateLimitBucket.objects.filter(
+            scope_hash=salted_hmac("post-translation-capacity", "all", algorithm="sha256").hexdigest(),
+        )
+        buckets_before = list(capacity.values_list("pk", "count"))
+        retry = authed.post(
+            "/api/v2/post-translation-demands/",
+            data=json.dumps({"post_ids": ["native-1"], "poll_only": False, "locale": "zh-cn"}),
+            content_type="application/json", secure=True,
+        )
+        assert retry.json()["results"][0]["status"] == ("deferred" if outstanding else "unavailable")
+        assert list(capacity.values_list("pk", "count")) == buckets_before
     state.refresh_from_db()
     assert state.translation_status == "pending" and state.source_collection_job_id == _job.pk
     assert len(NativeProvider.submissions) == before

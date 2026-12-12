@@ -230,11 +230,16 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert "Legacy Flood Model 0" not in html
     for col_header in (
         '<th>Created <span class="muted" data-local-tz-label>(UTC)</span></th>',
+        '<th>Post Date <span class="muted" data-local-tz-label>(UTC)</span></th>',
         '<th>Discovered <span class="muted" data-local-tz-label>(UTC)</span></th>',
+        "<th>P2 Status / Lag</th>",
         "<th>Supported Date</th>",
         "<th>Date Kind</th>",
+        "<th>Date Sync</th>",
         "<th>Card</th>",
+        "<th>Dupes (7d)</th>",
         "<th>Product</th>",
+        "<th>Repo</th>",
         "<th>Family</th>",
         "<th>Brand</th>",
         "<th>Company</th>",
@@ -246,9 +251,13 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
         "<th>State</th>",
         "<th>Chart</th>",
         "<th>Providers</th>",
+        "<th>Live Series / Obs</th>",
         "<th>Flags</th>",
     ):
         assert col_header in html, f"Missing flat column header: {col_header}"
+    assert "Dup products:" in html
+    assert "P2 unreviewed (48h):" in html
+    assert "live ·" in html and "backfill)" in html
 
     # Verify /admin?section=canary renders live queue health & logs links cleanly.
     with override_settings(

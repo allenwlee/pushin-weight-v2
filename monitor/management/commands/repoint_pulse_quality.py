@@ -85,39 +85,62 @@ class Command(BaseCommand):
                 }
             )
             if not dry_run:
+                from core.product_aliases import normalize_name_alias
+                from monitor.management.commands.merge_duplicate_products import (
+                    merge_duplicate_product_into_winner,
+                )
+
                 with transaction.atomic():
-                    product_ids = list(qs.values_list("pk", flat=True))
-                    qs.update(brand_id=target)
-                    ProductAlias.objects.filter(
-                        product_id__in=product_ids,
-                        scoped_brand_id=brand.nickname,
-                    ).update(scoped_brand_id=target)
-                    old_edges = list(
-                        PostBrandProduct.objects.filter(
-                            product_id__in=product_ids,
-                            brand_id=brand.nickname,
+                    existing_target_by_norm = {
+                        normalize_name_alias(p.display_name or ""): p
+                        for p in Product.objects.select_for_update()
+                        .filter(brand_id=target)
+                        .exclude(disabled=True)
+                        .order_by("pk")
+                        if normalize_name_alias(p.display_name or "")
+                    }
+                    repoint_ids = []
+                    for prod in list(qs.select_for_update().order_by("pk")):
+                        norm = normalize_name_alias(prod.display_name or "")
+                        collision = existing_target_by_norm.get(norm) if norm else None
+                        if collision is not None and collision.pk != prod.pk:
+                            merge_duplicate_product_into_winner(collision, prod)
+                        else:
+                            Product.objects.filter(pk=prod.pk).update(brand_id=target)
+                            repoint_ids.append(prod.pk)
+                            if norm:
+                                existing_target_by_norm[norm] = prod
+                    if repoint_ids:
+                        ProductAlias.objects.filter(
+                            product_id__in=repoint_ids,
+                            scoped_brand_id=brand.nickname,
+                        ).update(scoped_brand_id=target)
+                        old_edges = list(
+                            PostBrandProduct.objects.filter(
+                                product_id__in=repoint_ids,
+                                brand_id=brand.nickname,
+                            )
                         )
-                    )
-                    if old_edges:
-                        PostBrandProduct.objects.bulk_create(
-                            [
-                                PostBrandProduct(
-                                    post_id=edge.post_id,
-                                    brand_id=target,
-                                    product_id=edge.product_id,
-                                    observed_name=edge.observed_name,
-                                    source_evidence=edge.source_evidence,
-                                    verification_policy_version=edge.verification_policy_version,
-                                    created_at=edge.created_at,
-                                )
-                                for edge in old_edges
-                            ],
-                            ignore_conflicts=True,
-                        )
-                        PostBrandProduct.objects.filter(
-                            product_id__in=product_ids,
-                            brand_id=brand.nickname,
-                        ).delete()
+                        if old_edges:
+                            PostBrandProduct.objects.bulk_create(
+                                [
+                                    PostBrandProduct(
+                                        post_id=edge.post_id,
+                                        brand_id=target,
+                                        product_id=edge.product_id,
+                                        observed_name=edge.observed_name,
+                                        source_evidence=edge.source_evidence,
+                                        verification_policy_version=edge.verification_policy_version,
+                                        created_at=edge.created_at,
+                                    )
+                                    for edge in old_edges
+                                ],
+                                ignore_conflicts=True,
+                            )
+                            PostBrandProduct.objects.filter(
+                                product_id__in=repoint_ids,
+                                brand_id=brand.nickname,
+                            ).delete()
             products_repointed += count
 
         obs_result = backfill_unlinked_observations(

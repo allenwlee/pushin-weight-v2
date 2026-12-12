@@ -188,25 +188,28 @@ end_date_precision, and confidence. Keep an unstated effective date null with
 unknown precision.
 """,
     "model_release_extraction": """
-Return one record per source-supported AI product release or post-launch
-evidence report about a named AI model or product. Pure non-product junk —
-stock-market or brokerage commentary, crypto daily recaps, fringe non-AI
-preprints, generic multi-vendor coupon or freebie roundups, clickbait top-N
-NSFW model listicles, and technical clarifications stating there is no new
-model or checkpoint — does not qualify. Secondary mentions of a real named AI
-model or product (safety or benchmark evaluations, delayed or withheld weights
-notices, spec-sheet facts, third-party hosting or free-access updates, tool
-compatibility updates, and usage reports) DO qualify so they can attach to the
-product's release dossier, using novelty unresolved or availability_update
-rather than new_release. Fields: brand_id,
-organization_name, organization_handle, model_name, candidate_repo_id, version,
-release_channel (stable, preview, beta, or other), release_value,
+Return one record per source-supported AI product launch, concrete availability
+milestone, or release-critical notice about a named AI model or product. Pure
+non-product junk — stock-market or brokerage commentary, crypto or AI daily news
+recaps and multi-project GitHub roundups, fringe non-AI preprints, generic
+multi-vendor coupon or deal/freebie roundups, clickbait top-N model listicles,
+casual user tips or VRAM/usage commentary, academic red-teaming or benchmark
+evaluations of already-released models, unnamed beta teasers, and technical
+clarifications stating there is no new model or checkpoint — does not qualify
+(return an empty records list). Concrete post-launch milestones about a real
+named AI model or product (new API/weights/open-source/hosted-app availability,
+delayed or withheld weights notices, official release-date or spec-sheet
+clarifications, and esoteric uncataloged models spotted directly) DO qualify,
+using novelty availability_update or unresolved rather than new_release. Fields:
+brand_id, organization_name, organization_handle, model_name, candidate_repo_id,
+version, release_channel (stable, preview, beta, or other), release_value,
 release_precision (day, month, year, or unknown), source_url, categories (one
 or more of model-llm, model-other, agent, harness, other), and confidence. Use
 model-llm for language models and derivatives, model-other for other AI models,
 agent for goal-directed tool-using systems, harness for execution-control
-software, and other for other identifiable products including hardware. Preserve
-an unstated date as null with unknown precision.
+software, and other for other identifiable products including hardware. Use
+source_published_at to anchor explicit same-day or yesterday release wording;
+preserve an unstated or future/speculative date as null with unknown precision.
 """,
     "profile_affiliation_extraction": """
 Review the supplied profile observations and return one record per supported
@@ -2268,18 +2271,23 @@ def _prompts(role: str, post: Post, *, version: str | None = None,
             " day is a historical release or availability update. The account reporting the"
             " news is not its issuer. If the only builder credit is @handle, copy the spelling"
             " of that handle into organization_name and organization_handle."
-            ' Return {"records":[]} ONLY for pure non-product junk: stock-market, A-share, or'
-            " export-control commentary; crypto or non-AI daily recaps and fringe non-AI"
-            " preprints; generic multi-vendor coupon or freebie spam roundups; clickbait top-N"
-            " NSFW or multi-model listicles; and technical clarifications explicitly stating"
-            " there is no new model or checkpoint. Keep real secondary or post-launch evidence"
-            " about a named AI model or product (safety or cyber evaluations, delayed or"
-            " withheld weights notices, spec-sheet facts, third-party hosting or free-access"
-            " updates, tool-compatibility or /model picker mentions, usage benchmarks, and"
-            " esoteric models spotted without a launch post), but mark their novelty as"
-            " unresolved (or availability_update for access, hosting, or compatibility updates)"
-            " rather than new_release so they attach to an existing dossier or open a pending"
-            " dossier if uncataloged."
+            ' Return {"records":[]} for pure non-product junk and non-release noise:'
+            " stock-market, A-share, or export-control commentary; daily AI/crypto/GitHub news"
+            " recaps or multi-project digests; fringe non-AI preprints; multi-vendor coupon,"
+            " promo, or freebie roundups; clickbait top-N listicles; casual user usage/VRAM"
+            " tips; academic red-teaming or benchmark evaluations of already-released models;"
+            " unnamed beta teasers; and technical clarifications stating there is no new model"
+            " or checkpoint. Keep real secondary or post-launch evidence about a named AI model"
+            " or product (concrete availability or hosting/access milestones, delayed or"
+            " withheld weights notices, official spec/date clarifications, and uncataloged"
+            " esoteric AI models) using novelty availability_update or unresolved rather than"
+            " new_release. Use source_published_at to resolve explicit same-day ('today',"
+            " 'just released', 'out now', '今天正式发布') or yesterday release wording, and"
+            " yearless month+day dates; leave unstated or future dates unknown."
+        )
+    if role == "model_release_extraction" and pulse_release:
+        payload["source_published_at"] = (
+            post.created_at.isoformat() if post.created_at else None
         )
     if role == "model_release_extraction" and pulse_release and post.author_id:
         from core.models import BrandAccount

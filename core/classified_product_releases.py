@@ -67,9 +67,23 @@ def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
-def _release_date_supported(precision, value, excerpt, *, offering_name=None):
+def _release_date_supported(
+    precision,
+    value,
+    excerpt,
+    *,
+    offering_name=None,
+    post_date=None,
+    novelty=None,
+):
     import calendar
-    from datetime import date
+    from datetime import date, timedelta
+
+    from core.product_release_dossiers import (
+        _FUTURE_OR_SPECULATIVE_RE,
+        _TODAY_RELEASE_RE,
+        _YESTERDAY_RELEASE_RE,
+    )
 
     if precision not in ("day", "month", "year") or not isinstance(value, str):
         return False
@@ -84,14 +98,37 @@ def _release_date_supported(precision, value, excerpt, *, offering_name=None):
     names = {calendar.month_name[parsed.month], calendar.month_abbr[parsed.month]}
     month = "(?:" + "|".join(re.escape(name) for name in names) + r")\.?"
     if precision == "day":
-        patterns = [rf"\b{month}\s+0?{parsed.day},?\s+{parsed.year}\b",
-                    rf"\b0?{parsed.day}\s+{month}\s+{parsed.year}\b",
-                    rf"{parsed.year}年0?{parsed.month}月0?{parsed.day}日"]
+        patterns = [
+            rf"\b{month}\s+0?{parsed.day},?\s+{parsed.year}\b",
+            rf"\b0?{parsed.day}\s+{month}\s+{parsed.year}\b",
+            rf"{parsed.year}年0?{parsed.month}月0?{parsed.day}[日号]",
+            rf"(?<!\d){parsed.year}[/.]0?{parsed.month}[/.]0?{parsed.day}(?!\d)",
+        ]
     elif precision == "month":
         patterns = [rf"\b{month}\s+{parsed.year}\b", rf"{parsed.year}年0?{parsed.month}月"]
     else:
         patterns = [rf"\b{parsed.year}\b", rf"{parsed.year}年"]
-    return any(re.search(pattern, excerpt, re.IGNORECASE) for pattern in patterns)
+    if any(re.search(pattern, excerpt, re.IGNORECASE) for pattern in patterns):
+        return True
+    # Post-date anchored validation for yearless month+day and explicit same-day/yesterday release wording (U5).
+    if precision == "day" and post_date is not None and not _FUTURE_OR_SPECULATIVE_RE.search(excerpt):
+        if post_date - timedelta(days=30) <= parsed <= post_date + timedelta(days=1):
+            yearless_patterns = [
+                rf"\b{month}\s+0?{parsed.day}\b",
+                rf"\b0?{parsed.day}\s+{month}\b",
+                rf"(?<![0-9年/.\-])0?{parsed.month}\s*月\s*0?{parsed.day}\s*[日号]",
+            ]
+            if any(re.search(pattern, excerpt, re.IGNORECASE) for pattern in yearless_patterns):
+                return True
+        if parsed == post_date - timedelta(days=1) and _YESTERDAY_RELEASE_RE.search(excerpt):
+            return True
+        if (
+            parsed == post_date
+            and novelty != "historical_release"
+            and _TODAY_RELEASE_RE.search(excerpt)
+        ):
+            return True
+    return False
 
 
 def _output_manifest(findings):
@@ -1314,8 +1351,17 @@ def _targeted_offering(
         novelty = "unresolved"
     precision = record.get("release_precision")
     value = record.get("release_value")
+    post_dt = getattr(post, "created_at", None) or getattr(post, "fetched_at", None)
+    post_date = post_dt.date() if post_dt is not None else None
     effective = {"precision": "unknown", "value": None, "timezone": None}
-    if _release_date_supported(precision, value, excerpt, offering_name=name):
+    if _release_date_supported(
+        precision,
+        value,
+        excerpt,
+        offering_name=name,
+        post_date=post_date,
+        novelty=novelty,
+    ):
         effective = {"precision": precision, "value": value, "timezone": None}
     family_name = record.get("family_name")
     family_excerpt = record.get("family_excerpt")
@@ -1376,7 +1422,14 @@ def _targeted_offering(
         milestone_precision = milestone.get("release_precision")
         milestone_value = milestone.get("release_value")
         milestone_effective = {"precision": "unknown", "value": None, "timezone": None}
-        if _release_date_supported(milestone_precision, milestone_value, quote, offering_name=name):
+        if _release_date_supported(
+            milestone_precision,
+            milestone_value,
+            quote,
+            offering_name=name,
+            post_date=post_date,
+            novelty=novelty,
+        ):
             milestone_effective = {"precision": milestone_precision, "value": milestone_value, "timezone": None}
         assertion = {"claim_kind": "availability", "assertion_text": quote,
                      "source_excerpt": quote, "source_locator": locations[0],

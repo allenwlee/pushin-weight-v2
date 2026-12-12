@@ -9,6 +9,7 @@
 
 import hashlib
 from datetime import datetime, timedelta, timezone as dt_timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -265,7 +266,28 @@ def test_outcome1_pure_junk_is_blocked_and_never_pollutes_existing_dossiers(
     # Exhaustive pre-creation search refuses to attach pure junk onto the genuine dossier.
     assert find_existing_release_dossier(junk_f, post=junk_post, brand_id=brand.nickname) is None
 
-    junk_did, anchor_id = _persist_one(junk_post, junk_f, fp=hashlib.sha256(case_id.encode()).hexdigest())
+    # Layer 1.5 (U1 pre-creation gate): persist_classified_release_findings skips creating any
+    # junk EventDossier at all, leaving launch_did untouched and EventDossier count unchanged.
+    before_count = models.EventDossier.objects.count()
+    gated_res = persist_classified_release_findings(
+        source={"kind": "post", "id": junk_post.pk},
+        revision_id=hashlib.sha256(f"gated-{case_id}".encode()).hexdigest(),
+        content_fingerprint=hashlib.sha256(f"gated-{case_id}".encode()).hexdigest(),
+        findings=[junk_f],
+        extraction_version="pulse-classified-findings-v1:test",
+    )
+    assert gated_res["outcome"] == "no_findings"
+    assert gated_res.get("dossiers_skipped_gate") == 1
+    assert models.EventDossier.objects.count() == before_count
+    assert models.EventDossier.objects.get(pk=launch_did).sources.count() == 1
+
+    # Layer 2 defense-in-depth: even if a legacy junk dossier already existed before the
+    # pre-creation gate, resolve_saved_release_finding still blocks it as non_release.
+    with (
+        patch("core.product_release_reviews.non_release_intake_reason", return_value=None),
+        patch("core.smart_matcher.find_existing_release_dossier", return_value=None),
+    ):
+        junk_did, anchor_id = _persist_one(junk_post, junk_f, fp=hashlib.sha256(case_id.encode()).hexdigest())
     assert junk_did != launch_did
     claim = models.EventDossierClaim.objects.select_related("event_dossier_source__post").get(pk=anchor_id)
     reason = non_release_intake_reason(claim, junk_f, product=product)
@@ -465,17 +487,26 @@ def test_outcome2_same_company_brands_canonical_over_mirror_and_smart_matcher_me
     f2 = _make_finding(key="k-ernie-2", name="ERNIE 5.5 Flash Preview", assertion_text="oMLX 0.8.5 adds support for ERNIE 5.5 Flash Preview.", post_id=p2.pk, brand_id=ernie_brand.nickname)
     d1, a1 = _persist_one(p1, f1, fp="a" * 64)
     d2, a2 = _persist_one(p2, f2, fp="b" * 64)
+    # Pre-creation Smart-Matcher already attaches same-company p2 directly onto d1.
+    assert d2 == d1
     o1 = resolve_saved_release_finding(claim_id=a1)
     o2 = resolve_saved_release_finding(claim_id=a2)
     assert o1["product_id"] == ernie_prod.pk
     assert o2["product_id"] == ernie_prod.pk
-    # Both Smart-Matcher resolutions MUST have pulse-event-member-v1: so reconciliation merges them!
+    # Smart-Matcher resolutions MUST write pulse-event-member-v1: so reconciliation merges
+    # any concurrent/legacy duplicate dossier too!
     assert models.EventDossierClaim.objects.filter(
         event_dossier_source__event_dossier_id=d2, scope_key__startswith="pulse-event-member-v1:"
     ).exists()
-    merged = reconcile_product_release_events(claim_id=a2, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5)
+    p3 = models.Post.objects.create(tweet_id="sm-ernie-3", text="ERNIE 5.5 Flash Preview concurrent report.", created_at=now + timedelta(minutes=1), fetched_at=now + timedelta(minutes=1))
+    f3 = _make_finding(key="k-ernie-3", name="ERNIE 5.5 Flash Preview", assertion_text="ERNIE 5.5 Flash Preview concurrent report.", post_id=p3.pk, brand_id=ernie_brand.nickname)
+    with patch("core.smart_matcher.find_existing_release_dossier", return_value=None):
+        d3, a3 = _persist_one(p3, f3, fp="e" * 64)
+    assert d3 != d1
+    assert resolve_saved_release_finding(claim_id=a3)["product_id"] == ernie_prod.pk
+    merged = reconcile_product_release_events(claim_id=a3, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5)
     assert merged["status"] == "merged" and len(merged["merged_ids"]) == 1
-    assert models.EventDossier.objects.filter(pk__in=[d1, d2], merged_into__isnull=True).count() == 1
+    assert models.EventDossier.objects.filter(pk__in=[d1, d3], merged_into__isnull=True).count() == 1
 
     # 2. Canonical-over-mirror conflict resolution: Qwen4-35B-A3B (qwen+repo vs alibaba dup vs unbranded mirror)
     qwen_brand, canonical_qwen = _seed_brand_product(
@@ -490,12 +521,19 @@ def test_outcome2_same_company_brands_canonical_over_mirror_and_smart_matcher_me
     fq2 = _make_finding(key="k-qwen-2", name="Qwen4-35B-A3B", assertion_text="oMLX 0.8.5 official notes add Qwen4-35B-A3B support.", post_id=p_q2.pk)
     dq1, aq1 = _persist_one(p_q1, fq1, fp="c" * 64)
     dq2, aq2 = _persist_one(p_q2, fq2, fp="d" * 64)
+    assert dq2 == dq1
     assert resolve_saved_release_finding(claim_id=aq1)["product_id"] == canonical_qwen.pk
     # Even with brand_id=None and 3 competing Product rows, Smart-Matcher resolves canonical Qwen4-35B-A3B!
     assert resolve_saved_release_finding(claim_id=aq2)["product_id"] == canonical_qwen.pk
-    merged_q = reconcile_product_release_events(claim_id=aq2, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5)
+    p_q3 = models.Post.objects.create(tweet_id="sm-qwen-3", text="Qwen4-35B-A3B concurrent mirror note.", created_at=now + timedelta(minutes=1), fetched_at=now + timedelta(minutes=1))
+    fq3 = _make_finding(key="k-qwen-3", name="Qwen4-35B-A3B", assertion_text="Qwen4-35B-A3B concurrent mirror note.", post_id=p_q3.pk)
+    with patch("core.smart_matcher.find_existing_release_dossier", return_value=None):
+        dq3, aq3 = _persist_one(p_q3, fq3, fp="f" * 64)
+    assert dq3 != dq1
+    assert resolve_saved_release_finding(claim_id=aq3)["product_id"] == canonical_qwen.pk
+    merged_q = reconcile_product_release_events(claim_id=aq3, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5)
     assert merged_q["status"] == "merged"
-    assert models.EventDossier.objects.filter(pk__in=[dq1, dq2], merged_into__isnull=True).count() == 1
+    assert models.EventDossier.objects.filter(pk__in=[dq1, dq3], merged_into__isnull=True).count() == 1
 
 
 def test_outcome3_esoteric_secondary_mention_creates_pending_ed_renders_note_and_merges_when_launch_arrives(client):
@@ -569,7 +607,9 @@ def test_outcome3_esoteric_secondary_mention_creates_pending_ed_renders_note_and
     assert eso2_did == eso_did, "Second mention of uncataloged esoteric model must attach to existing ED"
     assert models.EventDossier.objects.get(pk=eso_did).sources.count() == 2
 
-    # 4. Later, the official launch post arrives -> reconciles and merges with the earlier esoteric ED!
+    # 4. Later, the official launch post arrives -> attaches directly onto the earlier esoteric ED
+    #    without minting a duplicate, AND if a concurrent launch dossier were created separately,
+    #    reconcile_product_release_events collapses them into ONE canonical dossier.
     p_launch = models.Post.objects.create(
         tweet_id="eso-launch-official",
         text="DeepSpark Labs officially released DeepSpark-7B-Zero open weights today!",
@@ -584,12 +624,32 @@ def test_outcome3_esoteric_secondary_mention_creates_pending_ed_renders_note_and
         novelty="new_release",
     )
     launch_did, launch_anc = _persist_one(p_launch, f_launch, fp="9" * 64)
-    resolve_saved_release_finding(claim_id=launch_anc)
+    assert launch_did == eso_did, "Official launch post attaches directly onto earlier pending ED"
+    assert models.EventDossier.objects.get(pk=eso_did).sources.count() == 3
+
+    # Also verify P2 reconciliation merges if a concurrent launch dossier arrived separately.
+    p_launch2 = models.Post.objects.create(
+        tweet_id="eso-launch-concurrent",
+        text="DeepSpark-7B-Zero open weights now live on Hugging Face!",
+        created_at=now + timedelta(minutes=2),
+        fetched_at=now + timedelta(minutes=2),
+    )
+    f_launch2 = _make_finding(
+        key="k-eso-launch-2",
+        name="DeepSpark-7B-Zero",
+        assertion_text="DeepSpark-7B-Zero open weights now live on Hugging Face!",
+        post_id=p_launch2.pk,
+        novelty="new_release",
+    )
+    with patch("core.smart_matcher.find_existing_release_dossier", return_value=None):
+        launch2_did, launch2_anc = _persist_one(p_launch2, f_launch2, fp="8" * 64)
+    assert launch2_did != eso_did
+    resolve_saved_release_finding(claim_id=launch2_anc)
     merged = reconcile_product_release_events(
-        claim_id=launch_anc, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5
+        claim_id=launch2_anc, candidate_limit=20, claim_limit=50, max_merges=5, max_seconds=5
     )
     assert merged["status"] == "merged"
-    assert models.EventDossier.objects.filter(pk__in=[eso_did, launch_did], merged_into__isnull=True).count() == 1
+    assert models.EventDossier.objects.filter(pk__in=[eso_did, launch2_did], merged_into__isnull=True).count() == 1
 
 
 def test_outcome2_real_prod_catalog_collisions_curated_over_publisher_stub_and_model_prefix_brand():

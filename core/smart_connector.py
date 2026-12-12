@@ -363,8 +363,30 @@ def _check_product(pk):
                 receipt["publisher_reason"] = receipt.pop("reason")
             receipt["assigned_brand"] = proposed
         if proposed != current:
-            product.brand_id = proposed
-            updates.append("brand")
+            # Prevent creating a duplicate active branded Product when an active canonical
+            # Product already exists under (proposed, normalized_display_name) (U2).
+            skip_brand_collision = False
+            if proposed and (product.display_name or "").strip():
+                from core.models import Product as _Product
+                from core.product_aliases import normalize_name_alias
+                from core.product_identity import _acquire_product_create_lock
+
+                norm_disp = normalize_name_alias(product.display_name)
+                if norm_disp:
+                    _acquire_product_create_lock(proposed, product.display_name)
+                    for other_id, other_name in (
+                        _Product.objects.filter(brand_id=proposed)
+                        .exclude(pk=product.pk)
+                        .exclude(disabled=True)
+                        .values_list("pk", "display_name")[:200]
+                    ):
+                        if normalize_name_alias(other_name or "") == norm_disp:
+                            skip_brand_collision = True
+                            receipt["reason"] = f"brand_duplicate_collision:{other_id}"
+                            break
+            if not skip_brand_collision:
+                product.brand_id = proposed
+                updates.append("brand")
     elif not old and not updates:
         return  # The existing Brand belongs to its original writer.
     if old == receipt and not updates:

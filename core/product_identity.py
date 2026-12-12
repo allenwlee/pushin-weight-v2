@@ -7,7 +7,7 @@ that its publisher owns it. Callers retain their source-specific qualification.
 import logging
 import re
 
-from django.db import transaction
+from django.db import connection, transaction
 
 from core.event_dossiers import (
     binding_review,
@@ -63,6 +63,48 @@ def find_or_create_product(
 
         schedule_identified_entity(product)
     return product, created
+
+
+def _same_company_brand_ids(owner: str | None) -> set[str]:
+    """Return all Brand nicknames sharing the same owning company as `owner` (always including `owner`)."""
+    if not owner:
+        return set()
+    from core.models import BrandCompany
+    from core.publisher_accounts import resolve_company_brand_alias
+
+    result = {owner}
+    canonical = resolve_company_brand_alias(owner)
+    if canonical:
+        result.add(canonical)
+    company_ids = list(
+        BrandCompany.objects.filter(brand_id__in=result).values_list("company_id", flat=True)
+    )
+    if company_ids:
+        result.update(
+            BrandCompany.objects.filter(company_id__in=company_ids).values_list("brand_id", flat=True)
+        )
+    return result
+
+
+def _acquire_product_create_lock(brand_id: str | None, name: str, *, cursor=None) -> bool:
+    """Acquire a unified transaction-scoped advisory lock across all Product creation paths (U2)."""
+    if connection.vendor != "postgresql":
+        return True
+    from core.measurement_taxonomy import digest
+    from core.product_aliases import normalize_name_alias
+    from core.publisher_accounts import resolve_company_brand_alias
+
+    canonical_brand = (
+        resolve_company_brand_alias(brand_id) or brand_id or "_unbranded"
+    ).casefold()
+    norm_name = normalize_name_alias(name or "") or (name or "").strip().casefold()
+    lock_key = int(digest(["pulse-create-v2", canonical_brand, norm_name])[:15], 16)
+    if cursor is not None:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
+        return bool(cursor.fetchone()[0])
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
+        return bool(cur.fetchone()[0])
 
 
 def register_hf_product(repo_id, *, defaults):
@@ -570,6 +612,24 @@ def _resolve_hosted_publisher_product(anchor, finding):
         # Smart-Matcher's Product-link gap filler.
         return None, False, None
     else:
+        if not _acquire_product_create_lock(None, name):
+            return None, False, None
+        from core.product_aliases import normalize_name_alias
+
+        norm_name = normalize_name_alias(name)
+        existing_unbranded = (
+            Product.objects.select_for_update()
+            .filter(display_name__iexact=name)
+            .exclude(disabled=True)
+            .first()
+        )
+        if existing_unbranded is None and norm_name:
+            for cand in Product.objects.filter(display_name__icontains=name.split()[0]).exclude(disabled=True)[:20]:
+                if normalize_name_alias(cand.display_name or "") == norm_name:
+                    existing_unbranded = cand
+                    break
+        if existing_unbranded is not None:
+            return None, False, None
         product, created = find_or_create_product(
             allow_new=True, defaults={"display_name": name, "product_type": category, "hf_type": ""},
         )
@@ -1075,14 +1135,17 @@ def resolve_saved_release_finding(*, claim_id):
                 )
 
                 lock_product_evidence_names(hf_offering_key(value) for value in names)
+            from core.product_aliases import normalize_name_alias
+            from core.smart_matcher import same_company_brands
+
             with connection.cursor() as cursor:
-                for observed_name in sorted({value.casefold() for value in names}):
-                    lock_key = int(digest(["pulse-create-v1", owner, observed_name])[:15], 16)
-                    cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
-                    if not cursor.fetchone()[0]:
+                for observed_name in sorted({normalize_name_alias(value) or value.casefold() for value in names}):
+                    if not _acquire_product_create_lock(owner, observed_name, cursor=cursor):
                         raise ValueError("Product identity is busy; retry")
+            company_brands = _same_company_brand_ids(owner)
             exact_names = Q(observed_name__iexact=name)
             display_names = Q(display_name__iexact=name)
+            norm_names = {normalize_name_alias(v) for v in names if normalize_name_alias(v)}
             if catalog_offer and not cited_model:
                 # The hosted-offer reader already checked spelling, variant and named publisher.
                 display_names |= Q(pk=known_product.pk)
@@ -1094,36 +1157,44 @@ def resolve_saved_release_finding(*, claim_id):
             # a lead and cannot justify a match or creation.
             edge_ids = set(
                 PostBrandProduct.objects.filter(
-                    exact_names, brand_id=owner,
+                    exact_names, brand_id__in=company_brands,
                 )
+                .exclude(product__disabled=True)
                 .values_list("product_id", flat=True)
-                .distinct()[:2]
+                .distinct()[:5]
             )
+            named_qs = Product.objects.filter(
+                brand_id__in=company_brands,
+            ).exclude(disabled=True)
             named_ids = set(
-                Product.objects.filter(
-                    display_names, brand_id=owner,
-                ).values_list("pk", flat=True)[:2]
+                named_qs.filter(display_names).values_list("pk", flat=True)[:5]
             )
+            if not named_ids and norm_names:
+                for pid, dname in named_qs.values_list("pk", "display_name")[:200]:
+                    if normalize_name_alias(dname or "") in norm_names:
+                        named_ids.add(pid)
             # Only the current confirmed conclusion of an unmerged dossier names a
             # Product. Provisional intake details are immutable and may later be
             # superseded or rejected, so they must not seed identity candidates.
             reviewed_ids = set(
                 ProductReleaseDetail.objects.filter(
-                    exact_names, product__brand_id=owner,
+                    exact_names, product__brand_id__in=company_brands,
                     review__review_state="confirmed",
                     review__event_dossier__current_review_id=F("review_id"),
                     review__event_dossier__merged_into__isnull=True,
                 )
+                .exclude(product__disabled=True)
                 .values_list("product__id", flat=True)
-                .distinct()[:2]
+                .distinct()[:5]
             )
             attributed_ids = set(
                 PostSubjectAttribution.objects.filter(
                     exact_names, subject__subject_kind="product",
-                    subject__product__brand_id=owner,
+                    subject__product__brand_id__in=company_brands,
                 ).exclude(policy_version="pulse-publisher-preview-v1")
+                .exclude(subject__product__disabled=True)
                 .values_list("subject__product__id", flat=True)
-                .distinct()[:2]
+                .distinct()[:5]
             )
             native_ids = set()
             if trusted_publisher and model_finding:
@@ -1151,9 +1222,18 @@ def resolve_saved_release_finding(*, claim_id):
                     strict_finding=finding,
                     entry_sources=("product_alias",),
                 )
-                if hit.brand_id and hit.brand_id.casefold() == owner.casefold()
+                if hit.brand_id and same_company_brands(hit.brand_id, owner)
             }
             candidate_ids = edge_ids | named_ids | reviewed_ids | attributed_ids | alias_ids | (native_ids or set())
+            # Also check active unbranded exact-name Product rows so we reuse instead of duplicating.
+            if not candidate_ids and norm_names:
+                unbranded_exact = list(
+                    Product.objects.filter(brand_id__isnull=True, display_name__iexact=name)
+                    .exclude(disabled=True)
+                    .order_by("pk")[:2]
+                )
+                if len(unbranded_exact) == 1:
+                    candidate_ids.add(unbranded_exact[0].pk)
             from core.product_preview_names import resolve_preview_candidates
 
             # A preview disclosure for one spelling cannot hide conflicting evidence for the other.
@@ -1163,6 +1243,36 @@ def resolve_saved_release_finding(*, claim_id):
             ))
             if candidate_ids != raw_candidate_ids:
                 resolved_by_preview = True
+            # Collapse legacy same-company, same-normalized-name duplicate Products deterministically
+            # toward the canonical repo-backed row so historical duplicates never block linking (U2).
+            if len(candidate_ids) > 1:
+                cand_rows = list(
+                    Product.objects.filter(pk__in=candidate_ids)
+                    .exclude(disabled=True)
+                    .order_by("pk")
+                )
+                same_name_keys = {normalize_name_alias(p.display_name or "") for p in cand_rows}
+                if (
+                    cand_rows
+                    and len(same_name_keys) == 1
+                    and all(
+                        not p.brand_id or same_company_brands(p.brand_id, owner)
+                        for p in cand_rows
+                    )
+                ):
+                    cand_rows.sort(
+                        key=lambda p: (
+                            not bool((p.repo_id or "").strip()),
+                            p.brand_id is None,
+                            p.pk,
+                        )
+                    )
+                    winner_id = cand_rows[0].pk
+                    candidate_ids = {winner_id}
+                    if edge_ids:
+                        edge_ids = {winner_id}
+                    if alias_ids:
+                        alias_ids = {winner_id}
             if native_ids is None:
                 identity_conflict = True
             elif len(candidate_ids) == 1 and (trusted_publisher or (edge_ids | alias_ids) == candidate_ids):
@@ -2165,12 +2275,14 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
     reviewed_ids = [pk for pk, _s, _c, has_rev in filtered_rows if has_rev][:2]
     if len(reviewed_ids) > 1:
         return {"status": "review_conflict", "merged_ids": [], "more_remaining": False}
-    consolidated_ids = [pk for pk, src_cnt, _c, has_rev in filtered_rows if (not has_rev) and src_cnt > 1][:2]
-    if len(consolidated_ids) > 1:
-        return {"status": "conflict", "merged_ids": [], "more_remaining": False}
+    consolidated_ids = [pk for pk, src_cnt, _c, has_rev in filtered_rows if (not has_rev) and src_cnt > 1]
+    # Deterministically keep the single canonical unreviewed consolidated dossier
+    # (highest source_count, earliest first_seen_at, lowest PK) so duplicate clusters
+    # merge instead of deadlocking forever on status='conflict' (U3).
+    canonical_consolidated = consolidated_ids[:1]
     more_candidates = len(filtered_rows) > candidate_limit
     ids = [pk for pk, _s, _c, _r in filtered_rows[:candidate_limit]]
-    required_ids = {current.pk, *reviewed_ids, *consolidated_ids}
+    required_ids = {current.pk, *reviewed_ids, *canonical_consolidated}
     if len(required_ids) > candidate_limit:
         return {"status": "candidate_limit", "merged_ids": [], "more_remaining": True}
     for required in required_ids:
@@ -2219,8 +2331,7 @@ def _reconcile_product_release_events(*, claim_id, candidate_limit, claim_limit,
     if not eligible:
         return {"status": "unresolved", "merged_ids": [], "more_remaining": False}
     consolidated = [dossier for dossier, _ in eligible if not binding_review(dossier) and counts[dossier.pk][0] > 1]
-    if len(consolidated) > 1:
-        return {"status": "conflict", "merged_ids": [], "more_remaining": False}
+    consolidated.sort(key=lambda d: (-counts[d.pk][0], d.first_seen_at, str(d.pk)))
     reviewed_target = reviewed[0][0] if reviewed else None
     consolidated_target = consolidated[0] if consolidated else None
     launch_times = {}
@@ -2432,8 +2543,9 @@ def _reconcile_missing_release_metadata(*, claim_id, candidate_limit, claim_limi
         return empty
     reviewed = [item for item in eligible if binding_review(item[0])]
     consolidated = [item for item in eligible if not binding_review(item[0]) and len(item[1]) > 1]
-    if len(reviewed) > 1 or len(consolidated) > 1:
+    if len(reviewed) > 1:
         return empty
+    consolidated.sort(key=lambda item: (-len(item[1]), item[0].first_seen_at, str(item[0].pk)))
     reviewed_target = reviewed[0][0] if reviewed else None
     consolidated_target = consolidated[0][0] if consolidated else None
     consolidated_posts = consolidated[0][4] if consolidated else None
@@ -2556,15 +2668,12 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
 
     category = finding.get("category")
     category_row = ProductType.objects.filter(code=category).first() if category else None
-    lock_scope = owner_brand or "_corroborated"
-    with connection.cursor() as cursor:
-        lock_key = int(digest(["pulse-create-v1", lock_scope, wanted_key])[:15], 16)
-        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_key])
-        if not cursor.fetchone()[0]:
-            return None
+    if not _acquire_product_create_lock(owner_brand, name):
+        return None
 
-    # Check for an existing compatible Product via unified lookup before creating.
-    from core.product_aliases import lookup_product_identifiers
+    # Check for an existing compatible active Product via unified lookup before creating.
+    from core.product_aliases import lookup_product_identifiers, normalize_name_alias
+    from core.smart_matcher import same_company_brands
 
     hit_ids = sorted(
         {
@@ -2574,7 +2683,7 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
                 min_trust="confirmed",
                 brand_id=owner_brand,
                 finding=finding,
-                include_inactive=True,
+                include_inactive=False,
             )
         }
     )
@@ -2582,18 +2691,32 @@ def _resolve_corroborated_or_repo_product(dossier, claim, finding):
         list(
             Product.objects.select_for_update(of=("self",))
             .filter(pk__in=hit_ids)
+            .exclude(disabled=True)
             .select_related("product_type")
-            .order_by("pk")[:3]
+            .order_by("pk")[:10]
         )
         if hit_ids
         else []
     )
     compatible = [
         p for p in existing
-        if (not owner_brand or not p.brand_id or p.brand_id == owner_brand)
+        if (not owner_brand or not p.brand_id or same_company_brands(p.brand_id, owner_brand))
         and release_category_supports_product(p, category, post_id=post.pk if post else None, name=name)
     ]
-    if len(compatible) > 1 or (existing and not compatible):
+    if len(compatible) > 1:
+        same_keys = {normalize_name_alias(p.display_name or "") for p in compatible}
+        if len(same_keys) == 1:
+            compatible.sort(
+                key=lambda p: (
+                    not bool((p.repo_id or "").strip()),
+                    p.brand_id is None,
+                    p.pk,
+                )
+            )
+            compatible = [compatible[0]]
+        else:
+            return None
+    if existing and not compatible:
         return None
     if len(compatible) == 1:
         product, created = compatible[0], False

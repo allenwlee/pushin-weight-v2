@@ -101,7 +101,7 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
 
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
         result = drain_due_hf_acquisitions(
-            client=client, limit=1, execute=True, job_ids=[job_id]
+            client=client, limit=1, execute=True, job_ids=[job_id], max_seconds=65.0
         )
     _wake_release_acquisition_retry(result)
     if _busy_release_integration(result):
@@ -246,9 +246,9 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
             budget_deferred = True
             source_detection = {"status": "deferred"}
 
-        if _work_remaining() >= 5:
+        if _work_remaining() >= 15:
             try:
-                registrations = recover_release_registrations(limit=25)
+                registrations = recover_release_registrations(limit=15)
             except SoftTimeLimitExceeded:
                 raise
             except Exception:
@@ -258,9 +258,9 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
             budget_deferred = True
             registrations = {"status": "deferred"}
 
-        if _work_remaining() >= 5:
+        if _work_remaining() >= 15:
             try:
-                projections = recover_release_projection_followups(limit=25)
+                projections = recover_release_projection_followups(limit=15)
             except SoftTimeLimitExceeded:
                 raise
             except Exception:
@@ -270,9 +270,9 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
             budget_deferred = True
             projections = {"status": "deferred"}
 
-        if _work_remaining() >= 5:
+        if _work_remaining() >= 12:
             try:
-                projection_drain = drain_pending_release_projections(limit=10)
+                projection_drain = drain_pending_release_projections(limit=8)
             except SoftTimeLimitExceeded:
                 raise
             except Exception:
@@ -284,7 +284,7 @@ def recover_due_product_releases(*, identity_retry: int = 0, dossier_ids=None) -
 
         with httpx.Client(follow_redirects=False, trust_env=False) as client:
             hf_remaining = _work_remaining()
-            if hf_remaining >= 5:
+            if hf_remaining >= 8:
                 hf_budget = min(25.0, hf_remaining)
                 try:
                     result = drain_due_hf_acquisitions(
