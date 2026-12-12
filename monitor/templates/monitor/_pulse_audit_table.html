@@ -1,0 +1,98 @@
+<section id="pulse-audit" class="panel account-section" aria-labelledby="pulse-audit-title" data-pulse-audit>
+  <h2 id="pulse-audit-title">Pulse Audit Table</h2>
+  <p class="muted" data-pulse-health-strip>
+    Last dossier: <strong>{{ pulse_audit.health.last_dossier_age }}</strong>
+    · 24h created: <strong>{{ pulse_audit.health.count_24h }}{% if pulse_audit.health.capped_24h %}+{% endif %}</strong>
+    · Product linked: <strong>{{ pulse_audit.health.linked_product_pct }}%</strong>
+    · Supported date: <strong>{{ pulse_audit.health.supported_date_pct }}%</strong>
+    · Chartable: <strong>{{ pulse_audit.health.chartable_pct }}%</strong>
+    · Conflicts: <strong>{{ pulse_audit.health.conflicts_pct }}%</strong>
+  </p>
+
+  <nav class="admin-tabs" aria-label="Pulse audit filters">
+    {% for item in pulse_audit_filter_links %}
+      <a href="{{ item.url }}#pulse-audit" data-pulse-filter="{{ item.key }}"{% if pulse_audit.active_filter == item.key %} aria-current="page"{% endif %}>{{ item.label }}</a>
+    {% endfor %}
+  </nav>
+
+  <form method="get" action="#pulse-audit" class="candidate-filters">
+    <input type="hidden" name="section" value="product-release">
+    <input type="hidden" name="locale" value="{{ active_locale }}">
+    <input type="hidden" name="pulse_filter" value="{{ pulse_audit.active_filter }}">
+    <label>Search Pulse cards (name, product, brand, or dossier ID)
+      <input type="search" name="pulse_q" value="{{ pulse_audit.query }}" placeholder="e.g. Qwen, claude, or UUID prefix">
+    </label>
+    <button type="submit" class="approve">Filter</button>
+  </form>
+
+  <div class="table-scroll">
+    <table class="pulse-audit-table">
+      <thead>
+        <tr>
+          <th>Dates (UTC)</th>
+          <th>Product / Family / Brand / Co</th>
+          <th>Product Details</th>
+          <th>Sources</th>
+          <th>Novelty &amp; State</th>
+          <th>Chart &amp; Providers</th>
+          <th>Flags</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in pulse_audit.rows %}
+        <tr data-pulse-audit-row="{{ row.id }}">
+          <td>
+            <div><span class="muted">Created:</span> {{ row.created_at|date:"Y-m-d H:i" }}</div>
+            <div><span class="muted">Discovered:</span> {{ row.first_seen_at|date:"Y-m-d H:i" }}</div>
+            <div><span class="muted">Supported:</span> {% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }} <span class="muted">({{ row.supported_date_kind }})</span>{% else %}<span class="muted">pending</span>{% endif %}</div>
+          </td>
+          <td>
+            <div><strong><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a></strong> <span class="muted">({{ row.short_id }})</span></div>
+            <div><span class="muted">Product:</span> {% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}{% if row.product_key %} · {{ row.product_key }}{% endif %}]</span>{% else %}<span class="muted">pending</span>{% endif %}</div>
+            <div><span class="muted">Family:</span> {{ row.family|default:"—" }}</div>
+            <div><span class="muted">Brand:</span> {{ row.brand|default:"—" }} · <span class="muted">Co:</span> {% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</div>
+          </td>
+          <td>
+            <div><span class="muted">Type:</span> {{ row.product_type }}</div>
+            {% if row.access_channels %}<div><span class="muted">Access:</span> {{ row.access_channels|join:", " }}</div>{% endif %}
+            {% if row.description %}<div class="muted">{{ row.description }}</div>{% endif %}
+          </td>
+          <td>
+            <div><a href="{% url 'pulse_sources' row.id %}?locale={{ active_locale }}">{{ row.sources_count }} source{% if row.sources_count != 1 %}s{% endif %}</a></div>
+            {% for src in row.sources %}
+              <div class="muted">{% if src.post_id %}<a href="{% url 'post_detail' src.post_id %}">{{ src.label }}</a>{% else %}{{ src.label }}{% endif %}</div>
+            {% endfor %}
+          </td>
+          <td>
+            <div><span class="muted">Novelty:</span> {{ row.novelty }}</div>
+            <div><span class="muted">Review:</span> {{ row.review_state }}</div>
+            <div><span class="muted">Intake:</span> {{ row.intake_outcome }}</div>
+            {% if row.merged_into %}<div><span class="muted">Merged →</span> {{ row.merged_into }}</div>{% endif %}
+          </td>
+          <td>
+            <div><strong>{% if row.can_open_chart %}Chart: ✓{% else %}Chart: —{% endif %}</strong></div>
+            <div class="muted">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}no providers{% endif %}</div>
+          </td>
+          <td>
+            {% if row.flags %}
+              <span class="pulse-flags">{{ row.flags|join:", " }}</span>
+            {% else %}
+              <span class="muted">OK</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% empty %}
+        <tr>
+          <td colspan="7" class="muted">No Pulse cards match this filter.</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <nav class="pagination" aria-label="Pulse audit pagination">
+    {% if pulse_audit_prev_url %}<a href="{{ pulse_audit_prev_url }}#pulse-audit">← Newer</a>{% endif %}
+    <span class="muted">Page {{ pulse_audit.page }} ({{ pulse_audit.rows|length }} shown, max {{ pulse_audit.page_size }}/page)</span>
+    {% if pulse_audit_next_url %}<a href="{{ pulse_audit_next_url }}#pulse-audit">Older →</a>{% endif %}
+  </nav>
+</section>

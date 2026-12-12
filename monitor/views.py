@@ -7227,16 +7227,79 @@ def _product_review_context(
         params["locale"] = locale
         params["accounts_tab"] = key
         tabs.append({"key": key, "label": label, "count": count, "url": "?" + params.urlencode()})
-    proposals = (
-        ProductVerificationProposal.objects.select_related(
-            "source_post", "account", "proposed_brand", "proposed_candidate"
-        ).filter(review_status="pending").order_by("created_at", "id")
+    from core.pulse_admin_audit import (
+        ADMIN_MENU_SECTIONS,
+        canary_admin_context,
+        pulse_audit_page,
     )
+
+    raw_section = (request.GET.get("section") or "").strip()
+    valid_sections = {k for k, _ in ADMIN_MENU_SECTIONS}
+    if raw_section in valid_sections:
+        admin_section = raw_section
+    elif any(k in request.GET for k in ("accounts_tab", "candidate_status", "candidate_page", "accounts_page")):
+        admin_section = "official-accounts"
+    else:
+        admin_section = "product-release"
+
+    admin_menu = [
+        {
+            "key": key,
+            "label": label,
+            "url": reverse("product_review") + "?" + urlencode({"section": key, "locale": locale}),
+        }
+        for key, label in ADMIN_MENU_SECTIONS
+    ]
+
+    try:
+        pulse_page_num = max(1, int(request.GET.get("pulse_page", "1")))
+    except (TypeError, ValueError):
+        pulse_page_num = 1
+    pulse_audit = (
+        pulse_audit_page(
+            filter_key=request.GET.get("pulse_filter", "all"),
+            query=request.GET.get("pulse_q", ""),
+            page=pulse_page_num,
+        )
+        if admin_section == "product-release"
+        else None
+    )
+    canary_admin = canary_admin_context() if admin_section == "canary" else None
+
+    def _pulse_audit_url(*, filter_key: str | None = None, page_num: int = 1) -> str:
+        params = request.GET.copy()
+        params["section"] = "product-release"
+        params["locale"] = locale
+        params["pulse_filter"] = filter_key if filter_key is not None else (pulse_audit["active_filter"] if pulse_audit else "all")
+        if page_num > 1:
+            params["pulse_page"] = str(page_num)
+        else:
+            params.pop("pulse_page", None)
+        return "?" + params.urlencode()
+
+    pulse_audit_filter_links = (
+        [
+            {"key": key, "label": label, "url": _pulse_audit_url(filter_key=key, page_num=1)}
+            for key, label in pulse_audit["filters"]
+        ]
+        if pulse_audit
+        else []
+    )
+    pulse_audit_prev_url = (
+        _pulse_audit_url(page_num=pulse_audit["page"] - 1) if pulse_audit and pulse_audit["has_prev"] else ""
+    )
+    pulse_audit_next_url = (
+        _pulse_audit_url(page_num=pulse_audit["page"] + 1) if pulse_audit and pulse_audit["has_next"] else ""
+    )
+
     return {
         "active_locale": locale,
         "copy": _PRODUCT_REVIEW_COPY.get(copy_locale, _PRODUCT_REVIEW_COPY["en"]),
         **admin_context(),
         "admin_copy": admin_copy,
+        "admin_section": admin_section,
+        "admin_menu": admin_menu,
+        "canary_admin": canary_admin,
         "accounts_tab": accounts_tab,
         "account_tabs": tabs,
         "account_section_title": admin_copy["history_tab"] if accounts_tab == "history" else admin_copy["accounts"],
@@ -7264,11 +7327,14 @@ def _product_review_context(
             {"value": key, "label": candidate_copy[key]} for key in CANDIDATE_STATUSES
         ],
         "candidate_refreshed_at": django_timezone.now(),
-        "proposals": proposals,
+        "pulse_audit": pulse_audit,
+        "pulse_audit_filter_links": pulse_audit_filter_links,
+        "pulse_audit_prev_url": pulse_audit_prev_url,
+        "pulse_audit_next_url": pulse_audit_next_url,
         "proposal": proposal,
-        "brands": Brand.objects.filter(is_sentinel=False).order_by("nickname"),
-        "companies": Company.objects.prefetch_related("labels").order_by("nickname"),
-        "product_types": product_type_choices(),
+        "brands": Brand.objects.filter(is_sentinel=False).order_by("nickname") if proposal else (),
+        "companies": Company.objects.prefetch_related("labels").order_by("nickname") if proposal else (),
+        "product_types": product_type_choices() if proposal else (),
     }
 
 

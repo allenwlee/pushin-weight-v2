@@ -1905,71 +1905,13 @@ def _persist_categories(
 
 
 def _persist_release_proposal(post, record, model_name, brand, candidate, dossier, *, publisher_scoped=False):
-    candidate_repo_id = _text(record.get("candidate_repo_id"), maximum=256) or ""
-    if post.author_id and (brand is not None or candidate is not None):
-        source_identity_evidence = source_repo_evidence(post, candidate_repo_id)
-        proposal, _ = ProductVerificationProposal.objects.get_or_create(
-            proposal_key=_hash(
-                {
-                    "post": str(post.pk),
-                    "account": str(post.author_id),
-                    "model": model_name,
-                    "repo": candidate_repo_id.casefold(),
-                    **({"publisher": str(brand.pk) if brand else f"candidate:{candidate.pk}"}
-                       if publisher_scoped else {}),
-                }
-            ),
-            defaults={
-                "source_post": post,
-                "source_dossier": dossier,
-                "proposed_brand": brand,
-                "proposed_candidate": candidate,
-                "account_id": post.author_id,
-                "account_handle_snapshot": post.author_handle or "",
-                "observed_name": model_name,
-                "candidate_repo_id": candidate_repo_id,
-                "account_evidence": {
-                    "stable_account_id": post.author.author_id,
-                    "handle": post.author_handle or "",
-                    "account_handle_at_extraction": post.author.handle or "",
-                    "account_verified_type": code_for(post.author, "verified_type"),
-                    "post_author_verified_type": code_for(post, "author_verified_type"),
-                    **source_identity_evidence,
-                },
-                "policy_version": POLICY_VERSION,
-                "hf_outcome": "pending" if candidate_repo_id else "deferred",
-                "rule_trace": [
-                    (
-                        "awaiting_exact_public_hf_metadata"
-                        if source_identity_evidence["exact_hf_repo_link"]
-                        else "source_exact_repo_link_missing_owner_review_required"
-                    )
-                    if candidate_repo_id
-                    else "candidate_repo_id_missing_owner_review_required",
-                ],
-            },
-        )
-        if proposal.source_dossier_id is None:
-            proposal.source_dossier = dossier
-            proposal.save(update_fields=["source_dossier"])
-        release_stops = {"automatic_verification_stopped:release_superseded",
-                         "automatic_verification_stopped:release_reassessment_pending",
-                         "automatic_verification_stopped:release_evidence_stale"}
-        if proposal.review_status == "pending" and release_stops.intersection(proposal.rule_trace):
-            trace = [item for item in proposal.rule_trace if item not in release_stops]
-            proposal.account_evidence = {**dict(proposal.account_evidence or {}), **source_identity_evidence}
-            if source_identity_evidence["exact_hf_repo_link"]:
-                trace = [item for item in trace if item != "automatic_verification_stopped:source_exact_repo_link_missing"]
-                if candidate_repo_id and proposal.hf_outcome == "deferred":
-                    proposal.hf_outcome = "pending"
-            if not any(str(item).startswith("automatic_verification_stopped:") for item in trace):
-                trace = [item for item in trace if item != "automatic_verification_stopped"]
-            proposal.rule_trace = trace
-            proposal.source_dossier = dossier
-            proposal.save(update_fields=["source_dossier", "account_evidence", "hf_outcome", "rule_trace", "updated_at"])
-        # The established proposal key can cover several distinct reports
-        # from the same Post. Keep its first linked dossier and preserve
-        # every additional report as its own source claim.
+    """Retired legacy manual-approval ticket writer (replaced by Pulse EventDossier).
+
+    Intentionally a no-op as of 2026-12-12: writing one ProductVerificationProposal
+    per tweet flooded product_verification_proposals (~4,500/day, 29,681 pending)
+    and OOM-killed /admin while Pulse already manages release identity automatically.
+    """
+    return None
 
 
 def _merge_corrected_version_dossier(post, current):

@@ -398,12 +398,166 @@ def run_triage(
     )
 
 
+READONLY_QUEUE_HEALTH_SQL = """
+SELECT json_build_object(
+    'product_verification_proposals', (
+        SELECT json_build_object(
+            'pending', count(*) FILTER (WHERE review_status = 'pending'),
+            'new_24h', count(*) FILTER (WHERE created_at >= now() - interval '24 hours'),
+            'reviewed_14d', count(*) FILTER (WHERE review_status <> 'pending' AND reviewed_at >= now() - interval '14 days')
+        )
+        FROM product_verification_proposals
+    ),
+    'profile_movement_candidates', (
+        SELECT json_build_object(
+            'pending', count(*) FILTER (WHERE status = 'pending'),
+            'new_24h', count(*) FILTER (WHERE created_at >= now() - interval '24 hours'),
+            'reviewed_14d', count(*) FILTER (WHERE status <> 'pending' AND updated_at >= now() - interval '14 days')
+        )
+        FROM profile_movement_candidates
+    ),
+    'pulse_dossiers', (
+        SELECT json_build_object(
+            'new_12h', count(*) FILTER (WHERE d.created_at >= now() - interval '12 hours'),
+            'new_24h', count(*) FILTER (WHERE d.created_at >= now() - interval '24 hours')
+        )
+        FROM event_dossiers d
+        JOIN event_kinds k ON k.id = d.event_kind_id
+        WHERE k.code = 'product_release'
+    )
+)::text;
+""".strip()
+
+
+@dataclass(frozen=True)
+class QueueHealthFinding:
+    """Evaluated health signal for one operational or human-review queue."""
+
+    queue_name: str
+    status: str  # "ok", "flood", "zombie", "stalled", "error"
+    detail: str
+
+
+def evaluate_queue_health(snapshot: dict[str, Any]) -> tuple[QueueHealthFinding, ...]:
+    """Detect backlog floods, zombie human-review queues, and stalled Pulse intake."""
+    findings: list[QueueHealthFinding] = []
+
+    pvp = snapshot.get("product_verification_proposals") or {}
+    pvp_new_24h = int(pvp.get("new_24h") or 0)
+    pvp_pending = int(pvp.get("pending") or 0)
+    if pvp_new_24h > 0:
+        findings.append(
+            QueueHealthFinding(
+                "product_verification_proposals",
+                "flood",
+                f"Retired proposal writer still inserted {pvp_new_24h} rows in last 24h (pending={pvp_pending})",
+            )
+        )
+    else:
+        findings.append(
+            QueueHealthFinding(
+                "product_verification_proposals",
+                "ok",
+                f"0 new rows in 24h (historical pending={pvp_pending})",
+            )
+        )
+
+    pmc = snapshot.get("profile_movement_candidates") or {}
+    pmc_pending = int(pmc.get("pending") or 0)
+    pmc_new_24h = int(pmc.get("new_24h") or 0)
+    pmc_rev_14d = int(pmc.get("reviewed_14d") or 0)
+    if pmc_pending > 500 or pmc_new_24h > 250:
+        findings.append(
+            QueueHealthFinding(
+                "profile_movement_candidates",
+                "flood",
+                f"pending={pmc_pending}, new_24h={pmc_new_24h}, reviewed_14d={pmc_rev_14d}",
+            )
+        )
+    elif pmc_pending > 50 and pmc_rev_14d == 0:
+        findings.append(
+            QueueHealthFinding(
+                "profile_movement_candidates",
+                "zombie",
+                f"pending={pmc_pending} with 0 human reviews in 14d (new_24h={pmc_new_24h})",
+            )
+        )
+    else:
+        findings.append(
+            QueueHealthFinding(
+                "profile_movement_candidates",
+                "ok",
+                f"pending={pmc_pending}, new_24h={pmc_new_24h}, reviewed_14d={pmc_rev_14d}",
+            )
+        )
+
+    pulse = snapshot.get("pulse_dossiers") or {}
+    pulse_12h = int(pulse.get("new_12h") or 0)
+    pulse_24h = int(pulse.get("new_24h") or 0)
+    if pulse_12h == 0:
+        findings.append(
+            QueueHealthFinding(
+                "pulse_dossiers",
+                "stalled",
+                f"0 new product_release dossiers in last 12h (new_24h={pulse_24h})",
+            )
+        )
+    else:
+        findings.append(
+            QueueHealthFinding(
+                "pulse_dossiers",
+                "ok",
+                f"new_12h={pulse_12h}, new_24h={pulse_24h}",
+            )
+        )
+
+    return tuple(findings)
+
+
+def run_queue_health_check(
+    *,
+    prod_db_id: str = DEFAULT_PROD_DB_ID,
+    runner: CommandRunner = default_command_runner,
+    timeout_seconds: float = 10.0,
+) -> tuple[QueueHealthFinding, ...]:
+    """Run read-only queue-health & zombie-queue SQL against production Postgres."""
+    import json  # noqa: PLC0415
+
+    code, stdout, stderr = runner(
+        ["render", "psql", prod_db_id, "--command", READONLY_QUEUE_HEALTH_SQL],
+        timeout_seconds,
+    )
+    if code != 0:
+        detail = scrub_secrets((stderr or stdout or f"exit {code}").strip())[:160]
+        return (QueueHealthFinding("queue_health_probe", "error", detail),)
+
+    json_line = ""
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            json_line = stripped
+            break
+    if not json_line:
+        return (QueueHealthFinding("queue_health_probe", "error", "no JSON payload in psql output"),)
+
+    try:
+        snapshot = json.loads(json_line)
+    except json.JSONDecodeError as exc:
+        return (QueueHealthFinding("queue_health_probe", "error", f"invalid JSON: {exc}"),)
+    return evaluate_queue_health(snapshot)
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PushinWeight read-only canary incident triage.")
     parser.add_argument(
         "--triage-now",
         action="store_true",
         help="Run the live canary checks and generate a read-only incident packet for any failures (or health snapshot if all pass).",
+    )
+    parser.add_argument(
+        "--check-queues",
+        action="store_true",
+        help="Run read-only backlog-flood, zombie-queue, and Pulse-stall checks against prod Postgres.",
     )
     parser.add_argument(
         "--base-url",
@@ -423,8 +577,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.check_queues:
+        findings = run_queue_health_check(timeout_seconds=args.timeout_seconds)
+        any_bad = False
+        for item in findings:
+            tag = "PASS" if item.status == "ok" else item.status.upper()
+            print(f"[{tag}] {item.queue_name:<32} {item.detail}")
+            if item.status != "ok":
+                any_bad = True
+        return 1 if any_bad else 0
+
     if not args.triage_now:
-        print("Pass --triage-now to run an on-demand read-only diagnostic packet.", file=sys.stderr)
+        print("Pass --triage-now or --check-queues to run read-only diagnostics.", file=sys.stderr)
         return 2
 
     # Allow importing sibling public_surface_canary.py whether run from repo or standalone dir.

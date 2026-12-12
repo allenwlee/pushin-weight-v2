@@ -423,3 +423,33 @@ def test_canary_main_triage_on_alert_attaches_only_on_open_and_survives_errors(
     assert canary.main(base_argv) == 1
     assert len(sent_messages) == 1
     assert "Auto-triage skipped (RuntimeError)." in sent_messages[0]
+
+
+def test_canary_triage_queue_health_detects_flood_zombie_and_stall():
+    from scripts.probes import canary_triage
+
+    findings = canary_triage.evaluate_queue_health(
+        {
+            "product_verification_proposals": {"pending": 29681, "new_24h": 4500, "reviewed_14d": 0},
+            "profile_movement_candidates": {"pending": 120, "new_24h": 15, "reviewed_14d": 0},
+            "pulse_dossiers": {"new_12h": 0, "new_24h": 10},
+        }
+    )
+    by_name = {f.queue_name: f.status for f in findings}
+    assert by_name["product_verification_proposals"] == "flood"
+    assert by_name["profile_movement_candidates"] == "zombie"
+    assert by_name["pulse_dossiers"] == "stalled"
+
+    healthy = canary_triage.evaluate_queue_health(
+        {
+            "product_verification_proposals": {"pending": 29681, "new_24h": 0, "reviewed_14d": 0},
+            "profile_movement_candidates": {"pending": 10, "new_24h": 2, "reviewed_14d": 3},
+            "pulse_dossiers": {"new_12h": 40, "new_24h": 120},
+        }
+    )
+    assert all(f.status == "ok" for f in healthy)
+
+    err = canary_triage.run_queue_health_check(
+        runner=lambda cmd, timeout: (124, "", "timed out after 10s")
+    )
+    assert len(err) == 1 and err[0].status == "error"

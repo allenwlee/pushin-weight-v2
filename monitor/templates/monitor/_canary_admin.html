@@ -1,0 +1,89 @@
+<section id="canary-panel" class="panel account-section" aria-labelledby="canary-title" data-admin-canary>
+  <h2 id="canary-title">Canary &amp; Queue Health</h2>
+  <p class="muted">
+    Live canary alerts post to Discord <strong>#pw-alerts</strong> every 10 minutes from <code>fuchitalee</code>.
+  </p>
+  <div class="admin-tabs">
+    {% if canary_admin.discord_channel_url %}
+      <a href="{{ canary_admin.discord_channel_url }}" target="_blank" rel="noopener noreferrer" data-canary-discord-link>Open Discord #pw-alerts →</a>
+    {% else %}
+      <span class="muted">Set <code>PUSHINWEIGHT_DISCORD_ALERTS_CHANNEL_URL</code> (https://discord.com/channels/...) to enable direct Discord jump link.</span>
+    {% endif %}
+    <a href="{{ canary_admin.render_web_logs_url }}" target="_blank" rel="noopener noreferrer">Render Web Logs →</a>
+    <a href="{{ canary_admin.render_cron_logs_url }}" target="_blank" rel="noopener noreferrer">Render Home-Counts Cron Logs →</a>
+  </div>
+
+  <h3>Queue &amp; Pipeline Health (Live DB)</h3>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Queue / Pipeline</th>
+          <th>Status</th>
+          <th>Counts</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for q in canary_admin.queues %}
+        <tr>
+          <td><code>{{ q.name }}</code></td>
+          <td><span class="pulse-flags">{{ q.status }}</span></td>
+          <td>{{ q.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Materialization Freshness</h3>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Dataset</th>
+          <th>Cutoff (UTC)</th>
+          <th>Last Refreshed (UTC)</th>
+          <th>Dirty IDs</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in canary_admin.materializations %}
+        <tr>
+          <td><code>{{ m.dataset_key }}</code></td>
+          <td>{{ m.cutoff|date:"Y-m-d H:i"|default:"—" }}</td>
+          <td>{{ m.refreshed_at|date:"Y-m-d H:i"|default:"—" }}</td>
+          <td>{% if m.n_dirty != None %}{{ m.n_dirty }}{% else %}<span class="muted">NULL</span>{% endif %}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="4" class="muted">No materialization_state rows.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Recent Local Incident Packets</h3>
+  {% if canary_admin.incidents %}
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Packet</th>
+            <th>Title</th>
+            <th>Summary</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for inc in canary_admin.incidents %}
+          <tr>
+            <td><code>{{ inc.filename }}</code></td>
+            <td>{{ inc.title }}</td>
+            <td class="muted">{{ inc.summary|default:"—" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted">No local incident packets on this host (packets are stored on <code>fuchitalee</code> under <code>~/.local/state/pushinweight/incidents/</code> and summarized in Discord <strong>#pw-alerts</strong>).</p>
+  {% endif %}
+</section>
