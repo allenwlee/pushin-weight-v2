@@ -216,7 +216,8 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert 'data-pulse-scroll-top' in html
     assert 'data-pulse-scroll-main' in html
     assert 'data-pulse-scroll-bottom' in html
-    assert '@supports not selector(::-webkit-scrollbar)' in html
+    assert 'data-pulse-scroll-range' in html
+    assert 'data-local-dt' in html
     assert 'text-overflow: ellipsis' in html
     assert 'desc-col { min-width: 220px; max-width: 340px; white-space: normal; }' not in html
     assert 'id="pulse-control"' not in html
@@ -228,8 +229,8 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert "HF" in html
     assert "Legacy Flood Model 0" not in html
     for col_header in (
-        "<th>Created</th>",
-        "<th>Discovered</th>",
+        '<th>Created <span class="muted" data-local-tz-label>(UTC)</span></th>',
+        '<th>Discovered <span class="muted" data-local-tz-label>(UTC)</span></th>',
         "<th>Supported Date</th>",
         "<th>Date Kind</th>",
         "<th>Card</th>",

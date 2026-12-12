@@ -25,15 +25,17 @@
     <button type="submit" class="approve">Filter</button>
   </form>
 
-  <div class="pulse-audit-scroll-bar pulse-audit-scroll-top" data-pulse-scroll-top aria-hidden="true">
-    <div class="pulse-audit-scroll-bar-inner"></div>
+  <div class="pulse-audit-scroll-bar pulse-audit-scroll-top" data-pulse-scroll-top>
+    <button type="button" class="pulse-scroll-btn" data-pulse-scroll-step="-360" aria-label="Scroll table left">◀</button>
+    <input type="range" class="pulse-scroll-range" min="0" max="0" value="0" data-pulse-scroll-range aria-label="Scroll table horizontally">
+    <button type="button" class="pulse-scroll-btn" data-pulse-scroll-step="360" aria-label="Scroll table right">▶</button>
   </div>
   <div class="table-scroll pulse-audit-scroll" data-pulse-scroll-main>
     <table class="pulse-audit-table" data-pulse-audit-table>
       <thead>
         <tr>
-          <th>Created</th>
-          <th>Discovered</th>
+          <th>Created <span class="muted" data-local-tz-label>(UTC)</span></th>
+          <th>Discovered <span class="muted" data-local-tz-label>(UTC)</span></th>
           <th>Supported Date</th>
           <th>Date Kind</th>
           <th>Card</th>
@@ -55,8 +57,8 @@
       <tbody>
         {% for row in pulse_audit.rows %}
         <tr data-pulse-audit-row="{{ row.id }}">
-          <td class="nowrap">{{ row.created_at|date:"Y-m-d H:i" }}</td>
-          <td class="nowrap">{{ row.first_seen_at|date:"Y-m-d H:i" }}</td>
+          <td class="nowrap"><time data-local-dt datetime="{{ row.created_at|date:'c' }}">{{ row.created_at|date:"Y-m-d H:i" }}</time></td>
+          <td class="nowrap"><time data-local-dt datetime="{{ row.first_seen_at|date:'c' }}">{{ row.first_seen_at|date:"Y-m-d H:i" }}</time></td>
           <td class="nowrap">{% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }}{% else %}—{% endif %}</td>
           <td class="nowrap muted">{{ row.supported_date_kind|default:"—" }}</td>
           <td class="nowrap" title="{{ row.name }} ({{ row.short_id }})"><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a> <span class="muted">({{ row.short_id }})</span></td>
@@ -82,41 +84,84 @@
       </tbody>
     </table>
   </div>
-  <div class="pulse-audit-scroll-bar pulse-audit-scroll-bottom" data-pulse-scroll-bottom aria-hidden="true">
-    <div class="pulse-audit-scroll-bar-inner"></div>
+  <div class="pulse-audit-scroll-bar pulse-audit-scroll-bottom" data-pulse-scroll-bottom>
+    <button type="button" class="pulse-scroll-btn" data-pulse-scroll-step="-360" aria-label="Scroll table left">◀</button>
+    <input type="range" class="pulse-scroll-range" min="0" max="0" value="0" data-pulse-scroll-range aria-label="Scroll table horizontally">
+    <button type="button" class="pulse-scroll-btn" data-pulse-scroll-step="360" aria-label="Scroll table right">▶</button>
   </div>
 
   <script>
     (function () {
-      const topEl = document.querySelector("[data-pulse-scroll-top]");
+      const pad = (n) => String(n).padStart(2, "0");
+      document.querySelectorAll("time[data-local-dt]").forEach((el) => {
+        const iso = el.getAttribute("datetime");
+        if (!iso) return;
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return;
+        el.textContent = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        el.title = `UTC: ${iso}`;
+      });
+      try {
+        const tzPart = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" })
+          .formatToParts(new Date())
+          .find((p) => p.type === "timeZoneName");
+        if (tzPart && tzPart.value) {
+          document.querySelectorAll("[data-local-tz-label]").forEach((el) => {
+            el.textContent = `(${tzPart.value})`;
+          });
+        }
+      } catch (_) {}
+
       const mainEl = document.querySelector("[data-pulse-scroll-main]");
-      const bottomEl = document.querySelector("[data-pulse-scroll-bottom]");
       const tableEl = document.querySelector("[data-pulse-audit-table]");
-      if (!mainEl || !tableEl) return;
-      const bars = [topEl, bottomEl].filter(Boolean);
-      const syncWidth = () => {
-        const w = tableEl.scrollWidth + "px";
-        bars.forEach((bar) => {
-          if (bar.firstElementChild) bar.firstElementChild.style.width = w;
+      const ranges = Array.from(document.querySelectorAll("[data-pulse-scroll-range]"));
+      const stepBtns = Array.from(document.querySelectorAll("[data-pulse-scroll-step]"));
+      if (!mainEl || !tableEl || !ranges.length) return;
+
+      const syncRangeBounds = () => {
+        const maxScroll = Math.max(0, tableEl.scrollWidth - mainEl.clientWidth);
+        ranges.forEach((r) => {
+          r.max = String(maxScroll);
+          r.value = String(Math.min(maxScroll, Math.round(mainEl.scrollLeft)));
         });
       };
+
       let syncing = false;
-      const all = [mainEl, ...bars];
-      all.forEach((src) => {
-        src.addEventListener("scroll", () => {
-          if (syncing) return;
-          syncing = true;
-          const x = src.scrollLeft;
-          all.forEach((dst) => {
-            if (dst !== src) dst.scrollLeft = x;
-          });
-          syncing = false;
+      const setScroll = (x) => {
+        if (syncing) return;
+        syncing = true;
+        const maxScroll = Math.max(0, tableEl.scrollWidth - mainEl.clientWidth);
+        const clamped = Math.max(0, Math.min(maxScroll, x));
+        mainEl.scrollLeft = clamped;
+        ranges.forEach((r) => {
+          r.value = String(Math.round(clamped));
+        });
+        syncing = false;
+      };
+
+      ranges.forEach((r) => {
+        r.addEventListener("input", () => setScroll(Number(r.value)));
+      });
+      stepBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          setScroll(mainEl.scrollLeft + Number(btn.getAttribute("data-pulse-scroll-step") || 0));
         });
       });
-      syncWidth();
-      window.addEventListener("resize", syncWidth);
+      mainEl.addEventListener("scroll", () => {
+        if (syncing) return;
+        syncing = true;
+        const x = Math.round(mainEl.scrollLeft);
+        ranges.forEach((r) => {
+          r.value = String(x);
+        });
+        syncing = false;
+      });
+
+      syncRangeBounds();
+      window.addEventListener("resize", syncRangeBounds);
       if (window.ResizeObserver) {
-        new ResizeObserver(syncWidth).observe(tableEl);
+        new ResizeObserver(syncRangeBounds).observe(tableEl);
+        new ResizeObserver(syncRangeBounds).observe(mainEl);
       }
     })();
   </script>
