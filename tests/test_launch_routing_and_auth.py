@@ -75,3 +75,43 @@ def test_owner_email_user_can_access_dashboard(client, settings):
 
     resp_dash = client.get("/dashboard/each", secure=True)
     assert resp_dash.status_code == 200
+
+
+def test_google_oauth_verified_email_auto_connects_existing_user():
+    """Google OAuth with a verified email matching an existing auth_user signs straight in."""
+    from allauth.account.models import EmailAddress
+    from allauth.socialaccount.adapter import get_adapter
+    from allauth.socialaccount.models import SocialAccount, SocialLogin
+    from django.test import RequestFactory
+
+    User = get_user_model()
+    existing = User.objects.create_user(
+        username="yoko_existing", email="allen@quantma.com", password="pw"
+    )
+    req = RequestFactory().get("/accounts/google/login/callback/")
+    provider = get_adapter().get_provider(req, "google")
+
+    # Verified Google email -> resolves existing user and auto-connects
+    verified_login = SocialLogin(
+        provider=provider,
+        user=User(email="allen@quantma.com"),
+        account=SocialAccount(provider="google", uid="google-uid-12345"),
+        email_addresses=[
+            EmailAddress(email="allen@quantma.com", verified=True, primary=True)
+        ],
+    )
+    verified_login.lookup()
+    assert verified_login.is_existing is True
+    assert verified_login.user.pk == existing.pk
+
+    # Unverified email -> must NOT auto-connect to existing user
+    unverified_login = SocialLogin(
+        provider=provider,
+        user=User(email="allen@quantma.com"),
+        account=SocialAccount(provider="google", uid="google-uid-99999"),
+        email_addresses=[
+            EmailAddress(email="allen@quantma.com", verified=False, primary=True)
+        ],
+    )
+    unverified_login.lookup()
+    assert unverified_login.is_existing is False

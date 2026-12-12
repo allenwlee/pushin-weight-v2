@@ -248,6 +248,10 @@ SOCIALACCOUNT_PROVIDERS = {
     },
 }
 SOCIALACCOUNT_LOGIN_ON_GET = True  # one-click sign-in flow
+# Google cryptographically verifies email ownership; auto-connect matching
+# existing auth_user accounts instead of bouncing to /accounts/3rdparty/signup/.
+SOCIALACCOUNT_EMAIL_AUTHENTICATION = True
+SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT = True
 
 # Chart results are shared by web workers on the same instance. The cache is
 # disposable, bounded, and separate from Celery's broker. Other Django callers
