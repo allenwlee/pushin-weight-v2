@@ -50,12 +50,22 @@
     .admin-tabs a { padding: 12px 16px; border: 1px solid #3a4658; border-radius: 8px; text-decoration: none; }
     .admin-tabs a[aria-current="page"] { background: #1e344b; border-color: #8bc4fa; color: #eef3fa; }
     .admin-tabs a:focus-visible { outline: 2px solid #8bc4fa; outline-offset: 3px; }
-    .pulse-audit-scroll { max-height: 75vh; overflow: auto; border: 1px solid #293342; border-radius: 6px; }
+    .pulse-audit-scroll-top { overflow-x: auto; overflow-y: hidden; margin-bottom: 4px; scrollbar-width: auto; scrollbar-color: #465873 #0d131d; }
+    .pulse-audit-scroll-top-inner { height: 1px; }
+    .pulse-audit-scroll { max-height: 75vh; overflow: auto; border: 1px solid #293342; border-radius: 6px; scrollbar-width: auto; scrollbar-color: #465873 #0d131d; }
+    .pulse-audit-scroll-top::-webkit-scrollbar,
+    .pulse-audit-scroll::-webkit-scrollbar { height: 12px; width: 12px; }
+    .pulse-audit-scroll-top::-webkit-scrollbar-track,
+    .pulse-audit-scroll::-webkit-scrollbar-track { background: #0d131d; border-radius: 6px; }
+    .pulse-audit-scroll-top::-webkit-scrollbar-thumb,
+    .pulse-audit-scroll::-webkit-scrollbar-thumb { background: #465873; border-radius: 6px; border: 2px solid #0d131d; }
+    .pulse-audit-scroll-top::-webkit-scrollbar-thumb:hover,
+    .pulse-audit-scroll::-webkit-scrollbar-thumb:hover { background: #647da3; }
     .pulse-audit-table { font-size: 0.8rem; line-height: 1.35; border-collapse: collapse; width: max-content; min-width: 100%; }
     .pulse-audit-table th { position: sticky; top: 0; z-index: 2; background: #161e2b; font-weight: 600; white-space: nowrap; padding: 6px 8px; }
-    .pulse-audit-table td { max-width: none; padding: 5px 8px; border-bottom: 1px solid #1f2836; }
+    .pulse-audit-table td { max-width: 220px; padding: 5px 8px; border-bottom: 1px solid #1f2836; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pulse-audit-table td.nowrap { white-space: nowrap; }
-    .pulse-audit-table td.desc-col { min-width: 220px; max-width: 340px; white-space: normal; }
+    .pulse-audit-table td.desc-col { max-width: 260px; }
     .pulse-flags { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.78rem; color: #f6b26b; }
     .pulse-dash-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
     .pulse-dash-header h2 { margin: 0 0 4px; }

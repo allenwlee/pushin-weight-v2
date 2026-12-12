@@ -25,8 +25,11 @@
     <button type="submit" class="approve">Filter</button>
   </form>
 
-  <div class="table-scroll pulse-audit-scroll">
-    <table class="pulse-audit-table">
+  <div class="pulse-audit-scroll-top" data-pulse-scroll-top aria-hidden="true">
+    <div class="pulse-audit-scroll-top-inner"></div>
+  </div>
+  <div class="table-scroll pulse-audit-scroll" data-pulse-scroll-main>
+    <table class="pulse-audit-table" data-pulse-audit-table>
       <thead>
         <tr>
           <th>Created</th>
@@ -56,20 +59,20 @@
           <td class="nowrap">{{ row.first_seen_at|date:"Y-m-d H:i" }}</td>
           <td class="nowrap">{% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }}{% else %}—{% endif %}</td>
           <td class="nowrap muted">{{ row.supported_date_kind|default:"—" }}</td>
-          <td class="nowrap"><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a> <span class="muted">({{ row.short_id }})</span></td>
-          <td class="nowrap">{% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}]</span>{% else %}—{% endif %}</td>
-          <td class="nowrap">{{ row.family|default:"—" }}</td>
-          <td class="nowrap">{{ row.brand|default:"—" }}</td>
-          <td class="nowrap">{% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</td>
+          <td class="nowrap" title="{{ row.name }} ({{ row.short_id }})"><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a> <span class="muted">({{ row.short_id }})</span></td>
+          <td class="nowrap" title="{% if row.product_name %}{{ row.product_name }} [{{ row.product_identity_state }}]{% endif %}">{% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}]</span>{% else %}—{% endif %}</td>
+          <td class="nowrap" title="{{ row.family|default:'' }}">{{ row.family|default:"—" }}</td>
+          <td class="nowrap" title="{{ row.brand|default:'' }}">{{ row.brand|default:"—" }}</td>
+          <td class="nowrap" title="{% if row.companies %}{{ row.companies|join:', ' }}{% endif %}">{% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</td>
           <td class="nowrap">{{ row.product_type }}</td>
-          <td class="nowrap">{% if row.access_channels %}{{ row.access_channels|join:", " }}{% else %}—{% endif %}</td>
-          <td class="desc-col muted">{{ row.description|default:"—" }}</td>
+          <td class="nowrap" title="{% if row.access_channels %}{{ row.access_channels|join:', ' }}{% endif %}">{% if row.access_channels %}{{ row.access_channels|join:", " }}{% else %}—{% endif %}</td>
+          <td class="desc-col muted" title="{{ row.description|default:'' }}">{{ row.description|default:"—" }}</td>
           <td class="nowrap"><a href="{% url 'pulse_sources' row.id %}?locale={{ active_locale }}">{{ row.sources_count }}</a>{% if row.sources %} · {% for src in row.sources %}{% if src.post_id %}<a href="{% url 'post_detail' src.post_id %}">{{ src.label }}</a>{% else %}{{ src.label }}{% endif %}{% if not forloop.last %}, {% endif %}{% endfor %}{% endif %}</td>
           <td class="nowrap">{{ row.novelty }}</td>
           <td class="nowrap">{{ row.review_state }}{% if row.intake_outcome != "—" %} / {{ row.intake_outcome }}{% endif %}{% if row.merged_into %} → {{ row.merged_into }}{% endif %}</td>
           <td class="nowrap">{% if row.can_open_chart %}✓{% else %}—{% endif %}</td>
-          <td class="nowrap muted">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}—{% endif %}</td>
-          <td class="nowrap">{% if row.flags %}<span class="pulse-flags">{{ row.flags|join:", " }}</span>{% else %}<span class="muted">OK</span>{% endif %}</td>
+          <td class="nowrap muted" title="{% if row.providers %}{{ row.providers|join:' · ' }}{% endif %}">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}—{% endif %}</td>
+          <td class="nowrap" title="{% if row.flags %}{{ row.flags|join:', ' }}{% endif %}">{% if row.flags %}<span class="pulse-flags">{{ row.flags|join:", " }}</span>{% else %}<span class="muted">OK</span>{% endif %}</td>
         </tr>
         {% empty %}
         <tr>
@@ -79,6 +82,37 @@
       </tbody>
     </table>
   </div>
+
+  <script>
+    (function () {
+      const topEl = document.querySelector("[data-pulse-scroll-top]");
+      const mainEl = document.querySelector("[data-pulse-scroll-main]");
+      const tableEl = document.querySelector("[data-pulse-audit-table]");
+      if (!topEl || !mainEl || !tableEl) return;
+      const innerEl = topEl.firstElementChild;
+      const syncWidth = () => {
+        if (innerEl) innerEl.style.width = tableEl.scrollWidth + "px";
+      };
+      let syncing = false;
+      topEl.addEventListener("scroll", () => {
+        if (syncing) return;
+        syncing = true;
+        mainEl.scrollLeft = topEl.scrollLeft;
+        syncing = false;
+      });
+      mainEl.addEventListener("scroll", () => {
+        if (syncing) return;
+        syncing = true;
+        topEl.scrollLeft = mainEl.scrollLeft;
+        syncing = false;
+      });
+      syncWidth();
+      window.addEventListener("resize", syncWidth);
+      if (window.ResizeObserver) {
+        new ResizeObserver(syncWidth).observe(tableEl);
+      }
+    })();
+  </script>
 
   <nav class="pagination" aria-label="Pulse audit pagination">
     {% if pulse_audit_prev_url %}<a href="{{ pulse_audit_prev_url }}#pulse-audit">← Newer</a>{% endif %}

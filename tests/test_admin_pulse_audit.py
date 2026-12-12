@@ -213,6 +213,10 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert 'data-admin-section="canary"' in html
     assert 'data-pulse-audit' in html
     assert 'pulse-audit-scroll' in html
+    assert 'data-pulse-scroll-top' in html
+    assert 'data-pulse-scroll-main' in html
+    assert 'text-overflow: ellipsis' in html
+    assert 'desc-col { min-width: 220px; max-width: 340px; white-space: normal; }' not in html
     assert 'id="pulse-control"' not in html
     assert 'data-pulse-health-strip' in html
     assert "DeepSeek V4.1 Flash" in html
