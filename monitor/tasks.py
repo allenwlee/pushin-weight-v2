@@ -97,8 +97,13 @@ def acquire_product_release(*, job_id: str) -> dict[str, object]:
 
     if not settings.PRODUCT_RELEASE_BACKGROUND_ENABLED:
         return {"status": "disabled", "provider_calls": 0}
-    from core.product_release_acquisition import dispatch_due_recovery, drain_due_hf_acquisitions
+    from core.product_release_acquisition import (
+        clear_acquisition_job_wakeup,
+        dispatch_due_recovery,
+        drain_due_hf_acquisitions,
+    )
 
+    clear_acquisition_job_wakeup(job_id)
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
         result = drain_due_hf_acquisitions(
             client=client, limit=1, execute=True, job_ids=[job_id], max_seconds=65.0
@@ -591,6 +596,9 @@ def refresh_editorial(envelope):
              ignore_result=True, acks_late=True, reject_on_worker_lost=True,
              soft_time_limit=600, time_limit=660)
 def chatter_stage(stage, *args):
+    from monitor.editorial.dispatch import clear_chatter_wakeup
+
+    clear_chatter_wakeup(stage, args)
     if stage == "gather":
         from monitor.editorial.chatter_chain import enqueue
         from monitor.editorial.chatter_gathering import gather_trends

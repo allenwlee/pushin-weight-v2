@@ -163,6 +163,7 @@ DATABASES = {
     ),
 }
 DATABASES["default"]["ATOMIC_REQUESTS"] = False  # harvest wants explicit tx control
+DATABASES["default"]["CONN_HEALTH_CHECKS"] = True  # recover cleanly from dropped Render Postgres sockets
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

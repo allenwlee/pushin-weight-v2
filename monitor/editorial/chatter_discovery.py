@@ -258,8 +258,9 @@ def validate_selection(raw, candidates, incumbents, group_policy_ref):
             raise ValueError("selected lead is outside its eligible pool")
         if not decision["reason"].strip():
             raise ValueError("pool decision requires a reason")
+    allowed_history = set(by_ref) | {ref for ref in incumbents.values() if ref}
     requested = raw.get("history_requests", [])
-    if not set(requested) <= set(by_ref):
+    if not set(requested) <= allowed_history:
         raise ValueError("unknown read-only history reference")
     return raw
 

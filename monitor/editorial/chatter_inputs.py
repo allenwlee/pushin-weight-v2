@@ -30,6 +30,7 @@ _SELECTION_V2 = "chatter-selection-v2"
 _SELECTION_V3 = "chatter-selection-v3"
 _SELECTION_V4 = "chatter-selection-v4"
 _SELECTION_V5 = "chatter-selection-v5"
+_SELECTION_V6 = "chatter-selection-v6"
 _SELECTOR_EXCERPT_BYTES = 1200
 
 # Personalized Trends already performs discovery and ranking. Keep this selector
@@ -47,8 +48,105 @@ _ROLLING_SELECTOR_SYSTEM = (
     "Give concise reasons and preserve uncertainty. Return JSON matching output_schema."
 )
 
+_ROLLING_SELECTOR_SYSTEM_V6 = (
+    _ROLLING_SELECTOR_SYSTEM
+    + " For history_requests, return [] unless you need prior coverage on up to 3 exact IDs "
+    "copied verbatim from candidates[].candidate_ref or incumbents values; never write prose. "
+    "For every pool in group_decisions, copy incumbent_ref exactly from incumbents[scope_ref] "
+    "(or null if absent). When lead_action is keep, incumbent_ref must be non-null, lead_ref "
+    "MUST equal incumbent_ref (never null), and no other candidate may have outcome selected. "
+    "When lead_action is none, lead_ref must be null and no candidate may be selected."
+)
+
+
+def _constrain_selection_schema(base_schema, rendered):
+    schema = deepcopy(base_schema)
+    candidate_refs = sorted({
+        c["candidate_ref"]
+        for c in rendered.get("candidates", [])
+        if isinstance(c, dict) and isinstance(c.get("candidate_ref"), str) and c["candidate_ref"]
+    })
+    incumbent_refs = sorted({
+        ref
+        for ref in (rendered.get("incumbents") or {}).values()
+        if isinstance(ref, str) and ref
+    })
+    allowed_history = sorted(set(candidate_refs) | set(incumbent_refs))
+    props = schema["properties"]
+    if rendered.get("history_expansion_complete") or not allowed_history:
+        props["history_requests"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 0,
+            "uniqueItems": True,
+            "description": "Must be empty []. No further history expansion is available.",
+        }
+    else:
+        props["history_requests"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": allowed_history},
+            "maxItems": 3,
+            "uniqueItems": True,
+            "description": (
+                "Optional up to 3 exact IDs from candidates[].candidate_ref or incumbents values; "
+                "never prose descriptions. Leave [] when supplied evidence suffices."
+            ),
+        }
+    group_item = props["group_decisions"]["items"]
+    group_props = group_item["properties"]
+    group_props["incumbent_ref"] = {
+        "type": ["string", "null"],
+        "enum": [None, *incumbent_refs],
+        "description": "Copy incumbents[scope_ref] verbatim, or null when the pool has no incumbent.",
+    }
+    group_props["lead_ref"] = {
+        "type": ["string", "null"],
+        "enum": [None, *allowed_history],
+        "description": (
+            "Must equal incumbent_ref when lead_action is keep, null when lead_action is none, "
+            "or the selected eligible candidate_ref for publish/follow_up/replace."
+        ),
+    }
+    group_item["allOf"] = [
+        {
+            "if": {"properties": {"lead_action": {"const": "none"}}},
+            "then": {"properties": {"lead_ref": {"type": "null"}}},
+        },
+        {
+            "if": {"properties": {"lead_action": {"const": "keep"}}},
+            "then": {
+                "properties": {
+                    "incumbent_ref": {"type": "string"},
+                    "lead_ref": {"type": "string"},
+                }
+            },
+        },
+        {
+            "if": {"properties": {"lead_action": {"enum": ["publish", "follow_up", "replace"]}}},
+            "then": {"properties": {"lead_ref": {"type": "string"}}},
+        },
+    ]
+    return schema
+
 
 def _selector_request(rendered, cfg, builder):
+    if builder == _SELECTION_V6:
+        base_schema = prompts()["selection"]["schema"]
+        has_event_history = any("event_history" in c for c in rendered.get("candidates", []))
+        if has_event_history:
+            from .chatter_coverage import SELECTOR_INSTRUCTION, event_schema
+
+            system = _ROLLING_SELECTOR_SYSTEM_V6 + SELECTOR_INSTRUCTION
+            base_schema = event_schema(base_schema)
+        else:
+            system = _ROLLING_SELECTOR_SYSTEM_V6
+        return request(
+            "selection",
+            rendered,
+            cfg,
+            system_override=system,
+            schema_override=_constrain_selection_schema(base_schema, rendered),
+        )
     if builder == _SELECTION_V5:
         from .chatter_coverage import SELECTOR_INSTRUCTION, event_schema
         return request("selection", rendered, cfg, system_override=_ROLLING_SELECTOR_SYSTEM + SELECTOR_INSTRUCTION,
@@ -205,13 +303,15 @@ def _selection_packet(run, cfg):
     return payload
 
 
-def _bound_event_history(run, stage, stored, cfg):
+def _bound_event_history(run, stage, stored, cfg, *, builder=_SELECTION_V6):
     """Share the actual remaining wire bytes among candidates in closest-first rounds."""
-    ref = {"run_id": run.pk, "stage": stage, "builder": _SELECTION_V5}
-    _, rendered = _render_selection_input(run, stage, stored, ref)
+    ref = {"run_id": run.pk, "stage": stage, "builder": builder}
+    # Measure with base rendering (before excerpt-shrinking) so event_history yields
+    # space before evidence passages are compressed.
+    _, rendered = _render_selection_input(run, stage, stored, ref, cfg=None)
     ceiling = cfg.max_packet_bytes + cfg.max_schema_bytes + 30000
     def wire_bytes():
-        request = _selector_request(rendered, cfg, _SELECTION_V5)
+        request = _selector_request(rendered, cfg, builder)
         body = request_payload(cfg.chatter.selector, request)
         return len(request_fingerprint(body)[0])
 
@@ -291,18 +391,168 @@ def _selection_request(run, stage, payload, cfg):
     prior = run.provider_calls.filter(stage=stage, batch_key="").only("request_packet").first()
     reference = prior.request_packet["input_reference"] if prior else {
         "run_id": run.pk, "stage": stage,
-        "builder": (_SELECTION_V5 if any("event_history" in c for c in stored["payload"]["candidates"])
-                    else _SELECTION_V4 if run.scope_key == DECISION_SCOPE else _SELECTION_V2),
+        "builder": (
+            _SELECTION_V6
+            if any("event_history" in c for c in stored["payload"]["candidates"])
+            or run.scope_key == DECISION_SCOPE
+            else _SELECTION_V2
+        ),
     }
-    full, rendered = _render_selection_input(current, stage, stored, reference)
+    full, rendered = _render_selection_input(current, stage, stored, reference, cfg=cfg)
     built = _selector_request(rendered, cfg, reference["builder"])
     built["input_reference"] = reference
     return built, full
 
 
-def _render_selection_input(run, stage, stored, reference):
+def _truncate_utf8(text, max_bytes):
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    return encoded[:max_bytes].decode("utf-8", "ignore"), True
+
+
+def _apply_excerpt_cap(rendered, cap, *, include_parent=False):
+    fields = ("original_text", "stored_quote", "local_parent") if include_parent else ("original_text", "stored_quote")
+    out = deepcopy(rendered)
+    for candidate in out.get("candidates", []):
+        for source in candidate.get("evidence", []):
+            for key in fields:
+                text = source.get(key)
+                if isinstance(text, str):
+                    trimmed, changed = _truncate_utf8(text, cap)
+                    if changed:
+                        source[key] = trimmed
+                        source["excerpt_truncated"] = True
+    return out
+
+
+def _compact_rendered_evidence(rendered):
+    out = deepcopy(rendered)
+    omittable_empty = (
+        "stored_quote", "local_parent", "quoted_author_handle", "parent_author_handle",
+        "quoted_post_id", "parent_post_id", "images", "brand_keys",
+    )
+    omittable_false = ("is_quote", "is_reply", "is_retweet")
+    for candidate in out.get("candidates", []):
+        for source in candidate.get("evidence", []):
+            for key in omittable_empty:
+                if key in source and not source[key]:
+                    del source[key]
+            for key in omittable_false:
+                if source.get(key) is False:
+                    del source[key]
+        if "source_identities" in candidate and isinstance(candidate["source_identities"], list):
+            candidate["source_identities"] = [
+                {k: item[k] for k in ("source_id", "author_handle") if k in item}
+                if isinstance(item, dict) else item
+                for item in candidate["source_identities"]
+            ]
+    return out
+
+
+def _compact_rendered_measurements(rendered, *, keep_posts=10):
+    out = deepcopy(rendered)
+    for entry in out.get("measurements", []):
+        posts = entry.get("posts")
+        if not isinstance(posts, list) or len(posts) <= keep_posts:
+            continue
+        ranked = sorted(
+            posts,
+            key=lambda p: (
+                sum(
+                    (p.get("cumulative") or {}).get(k) or 0
+                    for k in ("likes", "reposts", "replies", "quotes")
+                ),
+                p.get("source_id", ""),
+            ),
+            reverse=True,
+        )
+        entry["posts"] = ranked[:keep_posts]
+        entry["posts_omitted_count"] = len(posts) - len(entry["posts"])
+    if isinstance(out.get("expanded_history"), dict):
+        for identity, rows in out["expanded_history"].items():
+            if isinstance(rows, list):
+                out["expanded_history"][identity] = [
+                    {
+                        k: v for k, v in row.items()
+                        if k not in {"source_refs", "selection"}
+                    }
+                    if isinstance(row, dict) else row
+                    for row in rows
+                ]
+    return out
+
+
+def _compact_rendered_tail(rendered):
+    out = deepcopy(rendered)
+    for candidate in out.get("candidates", []):
+        if "source_identities" in candidate:
+            candidate["source_identities"] = []
+        if "source_usages" in candidate and isinstance(candidate["source_usages"], dict):
+            candidate["source_usages"] = {
+                k: v for k, v in candidate["source_usages"].items() if v != "consideration"
+            }
+    for entry in out.get("measurements", []):
+        posts = entry.get("posts")
+        if isinstance(posts, list) and len(posts) > 3:
+            entry["posts_omitted_count"] = entry.get("posts_omitted_count", 0) + len(posts) - 3
+            entry["posts"] = posts[:3]
+    for lang in out.get("source_language_evidence", []):
+        sources = lang.get("sources")
+        if isinstance(sources, list) and len(sources) > 20:
+            counts = {}
+            for item in sources:
+                code = item.get("language", "") if isinstance(item, dict) else ""
+                counts[code] = counts.get(code, 0) + 1
+            lang["sources"] = sources[:20]
+            lang["language_counts"] = counts
+    return out
+
+
+def _bound_selection_wire_request(rendered, cfg, builder):
+    """Deterministically size the entire rendered selector wire request under the provider cap."""
+    ceiling = cfg.max_packet_bytes + cfg.max_schema_bytes + 30000
+
+    def wire_bytes(candidate_rendered):
+        built = _selector_request(candidate_rendered, cfg, builder)
+        body = request_payload(cfg.chatter.selector, built)
+        return len(request_fingerprint(body)[0])
+
+    def search_cap(base_rendered, low_bound):
+        if wire_bytes(_apply_excerpt_cap(base_rendered, _SELECTOR_EXCERPT_BYTES, include_parent=True)) <= ceiling:
+            return _apply_excerpt_cap(base_rendered, _SELECTOR_EXCERPT_BYTES, include_parent=True)
+        if wire_bytes(_apply_excerpt_cap(base_rendered, low_bound, include_parent=True)) > ceiling:
+            return None
+        low, high = low_bound, _SELECTOR_EXCERPT_BYTES
+        while low < high:
+            mid = (low + high + 1) // 2
+            if wire_bytes(_apply_excerpt_cap(base_rendered, mid, include_parent=True)) <= ceiling:
+                low = mid
+            else:
+                high = mid - 1
+        return _apply_excerpt_cap(base_rendered, low, include_parent=True)
+
+    fitted = search_cap(rendered, 160)
+    if fitted is not None:
+        return fitted
+    compact = _compact_rendered_evidence(rendered)
+    fitted = search_cap(compact, 64)
+    if fitted is not None:
+        return fitted
+    compact = _compact_rendered_measurements(compact, keep_posts=10)
+    fitted = search_cap(compact, 32)
+    if fitted is not None:
+        return fitted
+    compact = _compact_rendered_tail(compact)
+    fitted = search_cap(compact, 0)
+    if fitted is not None:
+        return fitted
+    return _apply_excerpt_cap(compact, 0, include_parent=True)
+
+
+def _render_selection_input(run, stage, stored, reference, *, cfg=None):
     builder = reference.get("builder")
-    if (builder not in {_SELECTION_V1, _SELECTION_V2, _SELECTION_V3, _SELECTION_V4, _SELECTION_V5}
+    if (builder not in {_SELECTION_V1, _SELECTION_V2, _SELECTION_V3, _SELECTION_V4, _SELECTION_V5, _SELECTION_V6}
             or reference != {"run_id": run.pk, "stage": stage, "builder": builder}):
         raise ValueError("unknown selection input builder")
     if set(stored) != {"schema_version", "payload"} or stored["schema_version"] != 1:
@@ -312,7 +562,7 @@ def _render_selection_input(run, stage, stored, reference):
     for candidate in payload["candidates"]:
         candidate["evidence"] = [sources[identity] for identity in candidate["post_ids"]]
     rendered = payload
-    if builder in {_SELECTION_V2, _SELECTION_V3, _SELECTION_V4, _SELECTION_V5} and payload["coverage"].get("gathering") is not None:
+    if builder in {_SELECTION_V2, _SELECTION_V3, _SELECTION_V4, _SELECTION_V5, _SELECTION_V6} and payload["coverage"].get("gathering") is not None:
         gathering = payload["coverage"]["gathering"]
         # Execution receipts remain in the immutable projection, outside model context.
         summary = {
@@ -333,14 +583,12 @@ def _render_selection_input(run, stage, stored, reference):
     if builder in {_SELECTION_V4, _SELECTION_V5}:
         # The immutable source packet stays complete for the writer and audit.
         # Only selector excerpts are bounded; every post and identity remains.
-        rendered = deepcopy(rendered)
-        for candidate in rendered["candidates"]:
-            for source in candidate["evidence"]:
-                for key in ("original_text", "stored_quote"):
-                    text = source.get(key)
-                    if isinstance(text, str) and len(text.encode("utf-8")) > _SELECTOR_EXCERPT_BYTES:
-                        source[key] = text.encode("utf-8")[:_SELECTOR_EXCERPT_BYTES].decode("utf-8", "ignore")
-                        source["excerpt_truncated"] = True
+        rendered = _apply_excerpt_cap(rendered, _SELECTOR_EXCERPT_BYTES, include_parent=False)
+    elif builder == _SELECTION_V6:
+        if cfg is None:
+            rendered = _apply_excerpt_cap(rendered, _SELECTOR_EXCERPT_BYTES, include_parent=True)
+        else:
+            rendered = _bound_selection_wire_request(rendered, cfg, builder)
     # History expansion uses the full saved projection, rather than re-projecting a summary.
     return payload, rendered
 
@@ -393,8 +641,8 @@ def reconstruct_selection_request(call):
     run = call.run
     cfg = EditorialConfig.model_validate(run.config_snapshot["editorial"])
     stored = run.outcome["selection_inputs"][call.stage]
-    _, payload = _render_selection_input(run, call.stage, stored, call.request_packet["input_reference"])
     ref = call.request_packet["input_reference"]
+    _, payload = _render_selection_input(run, call.stage, stored, ref, cfg=cfg)
     body = request_payload(cfg.chatter.selector, _selector_request(payload, cfg, ref["builder"]))
     if (
         request_fingerprint(body)[1]

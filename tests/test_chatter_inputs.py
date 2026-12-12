@@ -92,7 +92,7 @@ def test_large_saved_retrieval_ledger_does_not_block_the_real_selector_send(
 
 
 @pytest.mark.parametrize("ranked", [1], indirect=True)
-@pytest.mark.parametrize("builder", ["chatter-selection-v1", "chatter-selection-v2", "chatter-selection-v3"])
+@pytest.mark.parametrize("builder", ["chatter-selection-v1", "chatter-selection-v2", "chatter-selection-v3", "chatter-selection-v4", "chatter-selection-v5"])
 def test_saved_selector_request_keeps_its_builder_and_reconstructs_after_lease(
     ranked, builder
 ):
@@ -102,7 +102,7 @@ def test_saved_selector_request_keeps_its_builder_and_reconstructs_after_lease(
     if builder.endswith("v1"):
         built = request("selection", payload, cfg)
     reference = {"run_id": run.pk, "stage": "selector:0", "builder": builder}
-    if builder.endswith("v3"):
+    if builder in {"chatter-selection-v3", "chatter-selection-v4", "chatter-selection-v5"}:
         from monitor.editorial.chatter_inputs import (
             _render_selection_input,
             _selector_request,
@@ -132,7 +132,7 @@ def test_saved_selector_request_keeps_its_builder_and_reconstructs_after_lease(
 
 @pytest.mark.parametrize("ranked", [1], indirect=True)
 def test_rolling_selector_uses_short_prompt_and_reconstructs_exactly(ranked, monkeypatch):
-    from monitor.editorial.chatter_inputs import _ROLLING_SELECTOR_SYSTEM
+    from monitor.editorial.chatter_inputs import _ROLLING_SELECTOR_SYSTEM_V6
     from monitor.editorial.chatter_trends import DECISION_SCOPE
 
     run, cfg = gathered(ranked, 3)
@@ -141,8 +141,8 @@ def test_rolling_selector_uses_short_prompt_and_reconstructs_exactly(ranked, mon
     monkeypatch.setenv(cfg.chatter.selector.key_env, "fixture-only")
     payload = _selection_packet(run, cfg)
     built, full = _selection_request(run, "selector:0", payload, cfg)
-    assert built["system"] == _ROLLING_SELECTOR_SYSTEM
-    assert built["input_reference"]["builder"] == "chatter-selection-v4"
+    assert built["system"] == _ROLLING_SELECTOR_SYSTEM_V6
+    assert built["input_reference"]["builder"] == "chatter-selection-v6"
     assert json.loads(built["user"])["candidates"] == payload["candidates"]
     sent = []
 

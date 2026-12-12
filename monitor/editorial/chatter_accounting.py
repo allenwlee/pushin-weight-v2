@@ -4,7 +4,7 @@ import re
 from decimal import ROUND_CEILING, Decimal
 from uuid import uuid4
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Case, DecimalField, F, Q, Sum, When
 from django.utils import timezone
 
@@ -318,6 +318,8 @@ def call_once(run, stage, kind, ceiling, cfg, send, *, request_metadata=None):
 
             reply = validate_rank_reply(reply, stage)
     except Exception as exc:
+        if not connection.in_atomic_block:
+            connection.close_if_unusable_or_obsolete()
         code = exc.code if isinstance(exc, ProviderReplyError) else type(exc).__name__
         if not re.fullmatch(r"[a-zA-Z0-9_:-]{1,64}", code):
             code = "provider_failure"
@@ -329,6 +331,8 @@ def call_once(run, stage, kind, ceiling, cfg, send, *, request_metadata=None):
             now=timezone.now(),
         )
         raise
+    if not connection.in_atomic_block:
+        connection.close_if_unusable_or_obsolete()
     actual = completed_text_cost(reply, metadata)
     provenance = None
     if metadata["provider"] == "openrouter.ai":

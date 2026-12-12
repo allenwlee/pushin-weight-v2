@@ -648,7 +648,13 @@ def test_rolling_selector_and_writer_replay_jensen(frozen_chatter, monkeypatch, 
     from pathlib import Path
     from uuid import UUID
 
-    from core.models import EventDossier, EventDossierClaim, OriginalContentText, Post
+    from core.models import (
+        EventDossier,
+        EventDossierClaim,
+        OriginalContentSource,
+        OriginalContentText,
+        Post,
+    )
     from monitor.editorial import chatter_history, graphics_pipeline
     from monitor.editorial.chatter_chain import (
         reconcile_chatter_graphics,
@@ -659,22 +665,49 @@ def test_rolling_selector_and_writer_replay_jensen(frozen_chatter, monkeypatch, 
     from monitor.editorial.graphics_contracts import WRITER_LED
     from monitor.editorial.graphics_packages import materialize_package
     from monitor.editorial.readers import find_saved_edition
+    from monitor.original_content import digest
     from tests.test_chatter_chain import wire
     from tests.test_chatter_discovery import selection
     from tests.test_original_content_consideration import consideration
 
     fixture = json.loads((Path(__file__).parent / "fixtures/chatter_jensen_continuation.json").read_text())
-    row, _, _ = frozen_chatter
+    row, physical, _ = frozen_chatter
     cfg = personalized(row)
     cfg = cfg.model_copy(update={"chatter": cfg.chatter.model_copy(update={"discovery_lane": ROLLING_LANE})})
     run = row.run
     run.scope_key, run.workflow_version = DECISION_SCOPE, workflow_version(ROLLING_LANE)
     run.config_snapshot["editorial"] = cfg.model_dump(mode="json")
     cutoff = datetime.fromisoformat("2026-11-25T04:32:00+00:00")
+    earlier = (cutoff - timedelta(days=1)).isoformat()
+    physical.run.refresh_from_db()
+    run.refresh_from_db()
+    physical_snap = dict(physical.run.snapshot)
+    physical_snap["sources"] = {
+        sid: {**src, "created_at": earlier}
+        for sid, src in physical_snap["sources"].items()
+    }
+    physical_snap = chatter_history.validated_packet(physical_snap)
+    physical.run.facts_as_of = cutoff - timedelta(hours=1)
+    physical.run.snapshot = physical_snap
+    physical.run.save(update_fields=["facts_as_of", "snapshot"])
+    run_snap = dict(run.snapshot)
+    refs = dict(run_snap.get("source_refs", {}))
+    for sid, src in physical_snap["sources"].items():
+        new_hash = digest(src)
+        if sid in refs:
+            refs[sid] = {**refs[sid], "sha256": new_hash}
+        OriginalContentSource.objects.filter(
+            content__in=[physical, row], post_id=sid
+        ).update(source_hash=new_hash)
+    if refs:
+        run_snap["source_refs"] = refs
+    run.scope_key, run.workflow_version = DECISION_SCOPE, workflow_version(ROLLING_LANE)
+    run.config_snapshot["editorial"] = cfg.model_dump(mode="json")
+    run.snapshot = run_snap
     run.facts_as_of = cutoff
     recap = scenario.startswith("recap")
     run.outcome = {"event_coverage_version": 1, "incumbent_refs": {"en-rest": str(row.development_id)} if scenario == "recap_kept" else {}}
-    run.save(update_fields=["scope_key", "workflow_version", "config_snapshot", "outcome", "facts_as_of"])
+    run.save(update_fields=["scope_key", "workflow_version", "config_snapshot", "snapshot", "outcome", "facts_as_of"])
     old = []
     for edition in fixture["prior"]:
         when = datetime.fromisoformat(edition["published"])

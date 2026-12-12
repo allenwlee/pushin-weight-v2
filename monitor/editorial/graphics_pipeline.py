@@ -463,8 +463,8 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
             if assignment := handoff.get('continuation_assignment'):
                 standing = next(call['user'] for call in pack['model_call_plan']['calls'] if call['id'] == 'C1')
                 instruction = assignment + '\n\n' + standing
-            request = build_text_request(pack, 'C1', handoff, writer_route=route, attachments=assets, instruction=instruction)
             try:
+                request = build_text_request(pack, 'C1', handoff, writer_route=route, attachments=assets, instruction=instruction)
                 outcome = _run_text_stage(run, content, claim, 'C1', request, key, pack,
                                           transport=transport, configured_daily_limit=configured_daily_limit, references=recipe_refs(assets),
                                           load_bytes=load_bytes, writer_cast=new_cast)
@@ -473,10 +473,17 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
             except BudgetHeld:
                 _skip_stage(run, claim, 'C1', 'budget_or_capacity_unavailable')
                 return {'state': 'budget_or_capacity_unavailable', 'stage': 'C1', 'next_action': None}
+            except (ValueError, TypeError):
+                return _invalid_saved(run, claim, 'C1', 'deterministic_request_error')
             result = {'state': outcome['state'], 'stage': 'C1',
                       'next_action': 'advance' if outcome['state'] == 'completed' else None}
             if outcome['state'] == 'completed' and early_copy:
-                text = _publish_chatter_copy(run, content, claim, pack)
+                try:
+                    text = _publish_chatter_copy(run, content, claim, pack)
+                except (ValueError, TypeError) as exc:
+                    if str(exc) == 'stale Chatter publication':
+                        raise
+                    return _invalid_saved(run, claim, 'publication', 'publication_citation_invalid')
                 if text is None:
                     return {'state': 'reconsider' if run.decisions.get('chatter_repeat') == 'coverage_changed' else 'repeat',
                             'stage': 'C1', 'next_action': None}
@@ -493,7 +500,13 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
             return _invalid_saved(run, claim, 'C1', 'invalid_saved_response')
         if early_copy:
             if content.status == 'prepared':
-                if _publish_chatter_copy(run, content, claim, pack) is None:
+                try:
+                    published = _publish_chatter_copy(run, content, claim, pack)
+                except (ValueError, TypeError) as exc:
+                    if str(exc) == 'stale Chatter publication':
+                        raise
+                    return _invalid_saved(run, claim, 'publication', 'publication_citation_invalid')
+                if published is None:
                     return {'state': 'reconsider' if run.decisions.get('chatter_repeat') == 'coverage_changed' else 'repeat',
                             'stage': 'C1', 'next_action': None}
                 content.refresh_from_db()
@@ -516,18 +529,21 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
                 manifest.extend({'asset_ref': f'person:{ref.person_media_id}',
                     'role': 'identity_reference', 'credit': ref.credit, 'sha256': ref.sha256}
                     for ref in references.references)
-            request = build_text_request(pack, 'G0', {
-                'candidates': c1.response_payload['candidates'],
-                'facts': saved['handoff']['fact_items'],
-                'available_assets': manifest, 'prior_searches': [],
-            })
             try:
+                request = build_text_request(pack, 'G0', {
+                    'candidates': c1.response_payload['candidates'],
+                    'facts': saved['handoff']['fact_items'],
+                    'available_assets': manifest, 'prior_searches': [],
+                })
                 outcome = _run_text_stage(run, content, claim, 'G0', request, key, pack,
                     transport=transport, configured_daily_limit=configured_daily_limit)
             except CapacityHeld:
                 return {'state': 'capacity_unavailable', 'stage': 'G0', 'next_action': None}
             except BudgetHeld:
                 ok = _skip_stage(run, claim, 'G0', 'budget_or_capacity_unavailable')
+                return {'state': 'skipped' if ok else 'claim_lost', 'stage': 'G0', 'next_action': 'advance' if ok else None}
+            except (ValueError, TypeError):
+                ok = _skip_stage(run, claim, 'G0', 'deterministic_request_error')
                 return {'state': 'skipped' if ok else 'claim_lost', 'stage': 'G0', 'next_action': 'advance' if ok else None}
             return {'state': outcome['state'], 'stage': 'G0',
                     'next_action': 'advance' if outcome['state'] in {'completed', 'failed', 'ambiguous'} else None}
@@ -569,21 +585,24 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
                 _skip_stage(run, claim, 'G1', 'input_unavailable')
                 return {'state': 'skipped', 'stage': 'G1', 'next_action': 'advance'}
             manifest = [{k: v for k, v in a.items() if k not in {'data', 'storage_alias', 'storage_name'}} for a in assets]
-            request = build_text_request(pack, 'G1', {
-                'candidates': c1.response_payload['candidates'],
-                'visual_approaches': g0.response_payload.get('approaches', []) if g0.state == 'completed' else [],
-                'actual_asset_manifest': manifest, 'source_discovery': source_record['evidence'],
-                'facts': saved['handoff']['fact_items'],
-                'constraints': {'one_still_per_candidate': True, 'complete_native_lettering': True, 'video_seconds': 5},
-            }, attachments=assets)
-            refs = [{k: a[k] for k in ('storage_alias', 'storage_name', 'mime', 'sha256')} for a in assets]
             try:
+                request = build_text_request(pack, 'G1', {
+                    'candidates': c1.response_payload['candidates'],
+                    'visual_approaches': g0.response_payload.get('approaches', []) if g0.state == 'completed' else [],
+                    'actual_asset_manifest': manifest, 'source_discovery': source_record['evidence'],
+                    'facts': saved['handoff']['fact_items'],
+                    'constraints': {'one_still_per_candidate': True, 'complete_native_lettering': True, 'video_seconds': 5},
+                }, attachments=assets)
+                refs = [{k: a[k] for k in ('storage_alias', 'storage_name', 'mime', 'sha256')} for a in assets]
                 outcome = _run_text_stage(run, content, claim, 'G1', request, key, pack,
                     transport=transport, configured_daily_limit=configured_daily_limit, references=refs)
             except CapacityHeld:
                 return {'state': 'capacity_unavailable', 'stage': 'G1', 'next_action': None}
             except BudgetHeld:
                 ok = _skip_stage(run, claim, 'G1', 'budget_or_capacity_unavailable')
+                return {'state': 'skipped' if ok else 'claim_lost', 'stage': 'G1', 'next_action': 'advance' if ok else None}
+            except (ValueError, TypeError):
+                ok = _skip_stage(run, claim, 'G1', 'deterministic_request_error')
                 return {'state': 'skipped' if ok else 'claim_lost', 'stage': 'G1', 'next_action': 'advance' if ok else None}
             return {'state': outcome['state'], 'stage': 'G1',
                     'next_action': 'advance' if outcome['state'] in {'completed', 'failed', 'ambiguous'} else None}
@@ -615,6 +634,9 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
                     return {'state': 'capacity_unavailable', 'stage': 'I-A', 'next_action': None}
                 except BudgetHeld:
                     outcome = {'state': 'budget_or_capacity_unavailable'}
+                except (ValueError, TypeError):
+                    _skip_stage(run, claim, 'I-A', 'deterministic_request_error')
+                    return {'state': 'skipped', 'stage': 'I-A', 'next_action': 'advance'}
                 if outcome['state'] in {'completed', 'failed', 'ambiguous'}:
                     return {'state': outcome['state'], 'stage': 'I-A', 'next_action': 'advance'}
             if early_copy:
@@ -633,9 +655,13 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
                         picture.content_id = str(text.public_id)
                         picture.save(update_fields=['text', 'content_kind', 'content_id'])
             except ValueError as exc:
-                if str(exc) != 'stale featured publication':
+                if str(exc) == 'stale featured publication':
+                    return _invalid_saved(run, claim, 'publication', 'superseded')
+                if str(exc) == 'stale Chatter publication':
                     raise
-                return _invalid_saved(run, claim, 'publication', 'superseded')
+                return _invalid_saved(run, claim, 'publication', 'publication_citation_invalid')
+            except TypeError:
+                return _invalid_saved(run, claim, 'publication', 'publication_citation_invalid')
             fallback_due = bool(image_call and image_call.state == 'failed' and g1.state == 'completed')
             return {'state': 'published', 'stage': 'publication', 'text_id': text.pk,
                     'next_action': 'advance' if fallback_due else ('video' if picture else 'review'),
@@ -670,6 +696,9 @@ def advance_step(run_id, *, owner=None, keys=None, transport=None,
                     return {'state': 'capacity_unavailable', 'stage': 'I-B', 'next_action': None}
                 except BudgetHeld:
                     _skip_stage(run, claim, 'I-B', 'budget_or_capacity_unavailable')
+                    return {'state': 'skipped', 'stage': 'I-B', 'next_action': 'review'}
+                except (ValueError, TypeError):
+                    _skip_stage(run, claim, 'I-B', 'deterministic_request_error')
                     return {'state': 'skipped', 'stage': 'I-B', 'next_action': 'review'}
                 return {'state': outcome['state'], 'stage': 'I-B', 'next_action': 'advance'}
             if reserve and reserve.state == 'completed':
@@ -752,6 +781,8 @@ def review_step(run_id, *, owner=None, keys=None, transport=None, configured_dai
         prior = _stage_call(run_id, 'E1')
         if prior:
             return {'state': prior.state}
+        if 'E1' in run.decisions.get('graphics_skipped_stages', {}):
+            return {'state': 'skipped'}
         credentials = os.environ if keys is None else keys
         key = credentials.get('OPENROUTER_API_KEY', '')
         if not key:
@@ -781,11 +812,11 @@ def review_step(run_id, *, owner=None, keys=None, transport=None, configured_dai
         assets = assets[:12]
         manifest = [{k: v for k, v in a.items() if k not in {'data', 'storage_alias', 'storage_name'}} for a in assets]
         pack = load_pack(Path(settings.BASE_DIR) / 'config/editorial_prompts/editorial-creative-roles-v1.json')
-        request = build_text_request(pack, 'E1', {'text_id': text.pk, 'content_revision': revision,
-            'publication': publication, 'handoff': saved['handoff'], 'selected_asset_manifest': manifest},
-            attachments=assets)
-        refs = [{k: a[k] for k in ('storage_alias', 'storage_name', 'mime', 'sha256')} for a in assets]
         try:
+            request = build_text_request(pack, 'E1', {'text_id': text.pk, 'content_revision': revision,
+                'publication': publication, 'handoff': saved['handoff'], 'selected_asset_manifest': manifest},
+                attachments=assets)
+            refs = [{k: a[k] for k in ('storage_alias', 'storage_name', 'mime', 'sha256')} for a in assets]
             outcome = _run_text_stage(run, content, claim, 'E1', request, key, pack, transport=transport,
                 configured_daily_limit=configured_daily_limit, references=refs,
                 expected_review=(text.pk, revision))
@@ -794,6 +825,9 @@ def review_step(run_id, *, owner=None, keys=None, transport=None, configured_dai
         except BudgetHeld:
             _skip_stage(run, claim, 'E1', 'budget_or_capacity_unavailable')
             return {'state': 'budget_or_capacity_unavailable'}
+        except (ValueError, TypeError):
+            _skip_stage(run, claim, 'E1', 'deterministic_request_error')
+            return {'state': 'skipped'}
         return {'state': outcome['state']}
     finally:
         release_package(run_id, owner=claim.owner, fence=claim.fence)

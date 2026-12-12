@@ -15,13 +15,73 @@ def editorial_task():
     return refresh_editorial
 
 
+CHATTER_WAKEUP_KEY_PREFIX = "pushinweight:chatter:wakeup:v1:"
+CHATTER_WAKEUP_TTL_SECONDS = 600
+
+
+def _chatter_wakeup_key(task, args):
+    if not args or not isinstance(args[0], str):
+        return None
+    if getattr(task, "name", "") != "monitor.tasks.chatter_stage":
+        return None
+    stage = args[0]
+    if stage == "discover" and len(args) >= 2 and isinstance(args[1], dict) and args[1].get("run_id"):
+        return f"discover:{args[1]['run_id']}"
+    if stage in {"select", "gather", "resume-discovery", "review"} and len(args) >= 2 and args[1]:
+        return f"{stage}:{args[1]}"
+    return None
+
+
+def clear_chatter_wakeup(stage, args):
+    """Release broker-side coalescing token once a Chatter stage starts executing."""
+    from core.product_release_acquisition import _pulse_wakeup_redis
+
+    if not isinstance(stage, str):
+        return
+    key_suffix = None
+    if stage == "discover" and args and isinstance(args[0], dict) and args[0].get("run_id"):
+        key_suffix = f"discover:{args[0]['run_id']}"
+    elif stage in {"select", "gather", "resume-discovery", "review"} and args and args[0]:
+        key_suffix = f"{stage}:{args[0]}"
+    if key_suffix is None:
+        return
+    client = _pulse_wakeup_redis()
+    if client is None:
+        return
+    try:
+        client.delete(f"{CHATTER_WAKEUP_KEY_PREFIX}{key_suffix}")
+    except Exception:  # noqa: BLE001 - fail open
+        logger.debug("failed to clear chatter wakeup key %s", key_suffix)
+
+
 def _send(task, args, countdown=0, priority=None):
+    client = None
+    acquired_key = None
+    if not countdown:
+        key_suffix = _chatter_wakeup_key(task, args)
+        if key_suffix is not None:
+            from core.product_release_acquisition import _pulse_wakeup_redis
+
+            client = _pulse_wakeup_redis()
+            if client is not None:
+                key = f"{CHATTER_WAKEUP_KEY_PREFIX}{key_suffix}"
+                try:
+                    if not client.set(key, "1", nx=True, ex=CHATTER_WAKEUP_TTL_SECONDS):
+                        return
+                    acquired_key = key
+                except Exception:  # noqa: BLE001 - fail open to Celery enqueue
+                    acquired_key = None
     try:
         task.apply_async(
             args=args, queue="trend-narratives", expires=900, countdown=countdown,
             **({"priority": priority} if priority is not None else {}),
         )
     except Exception:
+        if client is not None and acquired_key is not None:
+            try:
+                client.delete(acquired_key)
+            except Exception:  # noqa: BLE001 - best-effort release
+                logger.debug("failed to release chatter wakeup key %s", acquired_key)
         logger.exception("editorial queue dispatch failed")
 
 
@@ -110,6 +170,83 @@ def dispatch_chatter_due_slot(source_cycle_id, started, *, cfg=None, task=None, 
     return {"status": "enqueued", "run_id": run.pk}
 
 
+def _is_obsolete_capture(run, state, now):
+    from datetime import timedelta
+
+    from .chatter_trends import CAPTURE_SCOPE
+
+    return (
+        run.scope_key == CAPTURE_SCOPE
+        and state.observation is None
+        and state.phase == "queued"
+        and now >= state.slot + timedelta(minutes=15)
+    )
+
+
+def _hold_obsolete_capture(current, state, now):
+    held = state.model_copy(update={
+        "phase": "held",
+        "error_code": "official_observation_window_elapsed",
+        "terminal_at": now,
+        "deferred_until": None,
+    })
+    current.outcome = {
+        **current.outcome,
+        "phase": "held",
+        "error_code": "official_observation_window_elapsed",
+        "trends": held.model_dump(mode="json"),
+    }
+    current.discovery_state = "failed"
+    current.execution_state = "failed"
+    current.fence += 1
+    current.claim_owner = ""
+    current.lease_until = None
+    current.save(update_fields=[
+        "outcome", "discovery_state", "execution_state", "fence",
+        "claim_owner", "lease_until", "updated_at",
+    ])
+
+
+def _expire_obsolete_captures(now, *, scope=None, limit=100):
+    """Retire expired rolling capture slots in DB so recovery never floods the broker."""
+    from datetime import timedelta
+
+    from django.core.exceptions import ObjectDoesNotExist
+
+    from core.models import OriginalContentRun
+
+    from .chatter_trends import CAPTURE_SCOPE, checkpoint, runs_in_trial
+
+    obsolete = runs_in_trial(
+        OriginalContentRun.objects.filter(
+            scope_key=CAPTURE_SCOPE,
+            interval__gte=now - timedelta(days=8),
+            interval__lte=now - timedelta(minutes=15),
+            outcome__trends__phase="queued",
+        )
+        .exclude(execution_state="completed")
+        .exclude(outcome__phase="held")
+        .exclude(claim_owner__gt="", lease_until__gt=now)
+        .order_by("interval"),
+        scope,
+    )
+    expired_count = 0
+    for run_id in obsolete.values_list("pk", flat=True)[:limit]:
+        try:
+            with transaction.atomic():
+                current = OriginalContentRun.objects.select_for_update().get(pk=run_id)
+                if current.claim_owner and current.lease_until and current.lease_until > now:
+                    continue
+                state = checkpoint(current)
+                if not _is_obsolete_capture(current, state, now):
+                    continue
+                _hold_obsolete_capture(current, state, now)
+                expired_count += 1
+        except (ValueError, KeyError, TypeError, ObjectDoesNotExist):
+            logger.exception("Chatter obsolete capture retirement failed for run_id=%s", run_id)
+    return expired_count
+
+
 def _enqueue_chatter_start(run, task):
     from datetime import timedelta
 
@@ -132,6 +269,11 @@ def _enqueue_chatter_start(run, task):
             current.execution_state != "completed" or current.discovery_state != "complete")
         continuation = state.phase in {"ranked", "empty"} and phase != "held" and (
             phase != "complete" or empty_repair)
+        if _is_obsolete_capture(current, state, now) and not (
+            current.claim_owner and current.lease_until and current.lease_until > now
+        ):
+            _hold_obsolete_capture(current, state, now)
+            return False
         if (current.execution_state == "completed" and not empty_repair
                 or state.phase in {"ranked", "empty"} and not continuation
                 or state.phase not in {"queued", "observing", "observed", "ranking", "ranked", "empty"}
@@ -250,6 +392,7 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
             return False
 
     if cfg.chatter.discovery_lane == ROLLING_LANE:
+        from .chatter_trends import CAPTURE_SCOPE
         from .chatter_window_runs import (
             PENDING_RANK_PHASES,
             expired_rankings,
@@ -259,6 +402,7 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
 
         trial = cfg.chatter.trial
         scope = trial.scope if trial else None
+        _expire_obsolete_captures(now, scope=scope)
         candidates = runs_in_trial(candidates, scope)
         ranking = candidates.filter(
             scope_key=DECISION_SCOPE, outcome__trends__phase__in=PENDING_RANK_PHASES,
@@ -272,6 +416,17 @@ def recover_chatter_starts(*, cfg=None, task=None, limit=4):
             if enqueue_candidate(run, decisions=decisions):
                 count = 1
                 break
+        # Prioritize still-actionable fresh captures ahead of older continuations so a
+        # dropped capture never misses its 15-minute observation window.
+        fresh_captures = candidates.filter(
+            scope_key=CAPTURE_SCOPE,
+            interval__gt=now - timedelta(minutes=15),
+        ).order_by("-interval")
+        candidates = candidates.exclude(pk__in=fresh_captures)
+        for run in fresh_captures[:limit]:
+            if count >= limit:
+                break
+            count += int(enqueue_candidate(run))
     for run in candidates[:100]:
         if count >= limit:
             break

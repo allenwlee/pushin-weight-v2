@@ -3,6 +3,10 @@
 from core.product_release_intake import SourceRecord, TextEvidence, detect, search_leads
 
 _PULSE_ASSERTION_SCOPE = "pulse-assertion-v1:"
+PULSE_DETECTION_DRAIN_PRIORITY = 3
+PULSE_BACKGROUND_PRIORITY = 6
+PULSE_ACQUISITION_JOB_KEY_PREFIX = "pushinweight:pulse:wakeup:acq-job:v1:"
+PULSE_ACQUISITION_JOB_TTL_SECONDS = 300
 
 
 def _flush_dispatched_jobs(job_ids):
@@ -27,14 +31,35 @@ def _flush_dispatched_jobs(job_ids):
     )
     from monitor.tasks import acquire_product_release
 
+    client = _pulse_wakeup_redis()
     for job in jobs:
         if job.last_success_id and job.pk not in pending_ids:
             continue
+        acquired_key = None
+        if client is not None:
+            key = f"{PULSE_ACQUISITION_JOB_KEY_PREFIX}{job.pk}"
+            try:
+                if not client.set(key, "1", nx=True, ex=PULSE_ACQUISITION_JOB_TTL_SECONDS):
+                    continue
+                acquired_key = key
+            except Exception:  # noqa: BLE001 - fail open to Celery enqueue
+                acquired_key = None
         try:
             acquire_product_release.apply_async(
-                kwargs={"job_id": str(job.pk)}, queue="trend-narratives", retry=False,
+                kwargs={"job_id": str(job.pk)},
+                queue="trend-narratives",
+                priority=PULSE_BACKGROUND_PRIORITY,
+                retry=False,
             )
         except Exception:
+            if client is not None and acquired_key is not None:
+                try:
+                    client.delete(acquired_key)
+                except Exception:  # noqa: BLE001 - best-effort release
+                    logging.getLogger(__name__).debug(
+                        "Failed to release acquisition wakeup key %s after dispatch error",
+                        acquired_key,
+                    )
             logging.getLogger(__name__).exception(
                 "Release acquisition dispatch failed for job %s; recovery sweep can retry", job.pk,
             )
@@ -173,6 +198,23 @@ def _acquire_delayed_token(client, key: str, *, delay_seconds: int, max_ttl: int
     return False
 
 
+def clear_acquisition_job_wakeup(job_id: str) -> None:
+    """Clear per-job acquisition coalescing token at task start so follow-ups can re-enqueue."""
+    if not job_id:
+        return
+    client = _pulse_wakeup_redis()
+    if client is None:
+        return
+    try:
+        client.delete(f"{PULSE_ACQUISITION_JOB_KEY_PREFIX}{job_id}")
+    except Exception:  # noqa: BLE001 - fail open
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "Failed to clear acquisition wakeup key for job %s", job_id,
+        )
+
+
 def clear_detection_drain_wakeup() -> None:
     """Clear queued-drain coalescing tokens at task start so new arrivals can schedule one follow-up."""
     client = _pulse_wakeup_redis()
@@ -306,7 +348,11 @@ def dispatch_due_recovery(*, countdown=None, identity_retry=0, dossier_ids=None)
                 arguments["dossier_ids"] = normalized_dossiers
             options = {"kwargs": arguments} if arguments else {}
             recover_due_product_releases.apply_async(
-                queue="trend-narratives", retry=False, countdown=effective_countdown, **options,
+                queue="trend-narratives",
+                priority=PULSE_BACKGROUND_PRIORITY,
+                retry=False,
+                countdown=effective_countdown,
+                **options,
             )
         except Exception:
             if client is not None and acquired_key is not None:
@@ -371,7 +417,11 @@ def dispatch_detection_drain(*, countdown=None, identity_retry=0):
             arguments = {"identity_retry": identity_retry} if identity_retry else {}
             options = {"kwargs": arguments} if arguments else {}
             drain_product_release_detections.apply_async(
-                queue="trend-narratives", retry=False, countdown=effective_countdown, **options,
+                queue="trend-narratives",
+                priority=PULSE_DETECTION_DRAIN_PRIORITY,
+                retry=False,
+                countdown=effective_countdown,
+                **options,
             )
         except Exception:
             if client is not None and acquired_key is not None:

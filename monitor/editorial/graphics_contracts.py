@@ -18,13 +18,18 @@ def load_pack(path):
     return pack
 
 
-def build_task(instruction, data, schema):
+def build_task(instruction, data, schema, *, compact=False):
+    dumps_kwargs = (
+        {'ensure_ascii': False, 'separators': (',', ':')}
+        if compact
+        else {'ensure_ascii': False, 'indent': 2}
+    )
     return (
         instruction
         + '\n\nSUPPLIED INPUTS:\n'
-        + json.dumps(data, ensure_ascii=False, indent=2)
+        + json.dumps(data, **dumps_kwargs)
         + '\n\nOUTPUT JSON SCHEMA FOR THIS REQUEST:\n'
-        + json.dumps(schema, ensure_ascii=False, indent=2)
+        + json.dumps(schema, **dumps_kwargs)
         + '\nReturn valid JSON only, without Markdown wrapping or additional prose.'
     )
 
@@ -129,7 +134,7 @@ def bind_copy_contract(pack, handoff):
     return result
 
 
-def build_messages(pack, stage, data, *, instruction=None):
+def build_messages(pack, stage, data, *, instruction=None, compact=False):
     if stage == 'C1':
         pack = bind_copy_contract(pack, data)
     call = next((item for item in pack['model_call_plan']['calls'] if item['id'] == stage), None)
@@ -137,7 +142,12 @@ def build_messages(pack, stage, data, *, instruction=None):
         raise ValueError('Unknown Graphics language-model stage')
     return {
         'system': call['system'],
-        'task': build_task(instruction if instruction is not None else call['user'], data, call['response_schema']),
+        'task': build_task(
+            instruction if instruction is not None else call['user'],
+            data,
+            call['response_schema'],
+            compact=compact,
+        ),
     }
 
 
@@ -148,8 +158,18 @@ def validate_stage_output(pack, stage, response):
         raise ValueError('Unknown Graphics language-model stage')
     validate(response, call['response_schema'])
     expected = ['A'] if pack.get('copy_contract') == WRITER_LED else ['A', 'B']
-    if stage == 'C1' and [item['id'] for item in response['candidates']] != expected:
-        raise ValueError('Expected one candidate ' + ' and one '.join(expected))
+    if stage == 'C1':
+        if [item['id'] for item in response['candidates']] != expected:
+            raise ValueError('Expected one candidate ' + ' and one '.join(expected))
+        if not response['article'].strip() or any(
+            not item['headline'].strip() for item in response['candidates']
+        ):
+            raise ValueError('C1 output requires non-empty headline and article')
+        if any(
+            not (response['used_fact_ids'] or item['used_fact_ids'])
+            for item in response['candidates']
+        ):
+            raise ValueError('C1 output requires cited fact references')
     if stage == 'G0' and sorted(item['candidate_id'] for item in response['approaches']) != ['A', 'B']:
         raise ValueError('Expected one Graphics approach for A and one for B')
     if stage == 'G1' and sorted(item['candidate_id'] for item in response['treatments']) != expected:
@@ -229,12 +249,21 @@ def build_publication(
 
 
 def validate_copy_fact_ids(copy, fact_items):
-    """Ensure the exact C1 article and both options cite supplied fact IDs only."""
+    """Ensure the exact C1 article and every option cite supplied fact IDs."""
     facts = {item['fact_id'] for item in fact_items}
     if not set(copy['used_fact_ids']) <= facts or any(
         not set(candidate['used_fact_ids']) <= facts for candidate in copy['candidates']
     ):
         raise ValueError('Unknown fact reference')
+    if not str(copy.get('article', '')).strip() or any(
+        not str(candidate.get('headline', '')).strip() for candidate in copy['candidates']
+    ):
+        raise ValueError('Copy requires non-empty headline and article')
+    if any(
+        not (set(copy['used_fact_ids']) | set(candidate['used_fact_ids']))
+        for candidate in copy['candidates']
+    ):
+        raise ValueError('Copy requires cited fact references')
 
 
 def normalize_treatments(pack, result):

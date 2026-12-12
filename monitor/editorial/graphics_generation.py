@@ -4,6 +4,7 @@ Construction is pure; credentials and network transports are supplied at runtime
 """
 
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -77,16 +78,30 @@ def _data_uri(asset):
     return 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')
 
 
-def build_text_request(pack, stage, data, *, attachments=(), instruction=None, writer_route=None):
-    if stage not in {'C1', 'G0', 'G1', 'E1'}:
-        raise ValueError('Not a Graphics language-model stage')
-    messages = build_messages(pack, stage, data, instruction=instruction)
-    if len(attachments) > 12:
-        raise ValueError('Too many image attachments')
-    content = [{'type': 'text', 'text': messages['task']}]
-    for index, asset in enumerate(attachments, 1):
-        content.append({'type': 'text', 'text': f"Image {index}: asset_ref={asset['asset_ref']}; role={asset['role']}"})
-        content.append({'type': 'image_url', 'image_url': {'url': _data_uri(asset)}})
+_ESSENTIAL_FACT_KEYS = frozenset({
+    'fact_id',
+    'source_post_id',
+    'dossier_source_id',
+    'source_refs',
+    'snapshot_hash',
+    'speaker',
+    'source_role',
+    'source_usage',
+    'edition_role',
+    'supporting_passage',
+    'passage_truncated',
+})
+
+
+def _truncate_utf8(text, max_bytes):
+    encoded = text.encode('utf-8')
+    if len(encoded) <= max_bytes:
+        return text, False
+    return encoded[:max_bytes].decode('utf-8', 'ignore'), True
+
+
+def _assemble_text_body(pack, stage, data, *, attachments, image_urls, instruction, writer_route, compact):
+    messages = build_messages(pack, stage, data, instruction=instruction, compact=compact)
     if writer_route is not None:
         from .providers import request_payload
 
@@ -94,9 +109,13 @@ def build_text_request(pack, stage, data, *, attachments=(), instruction=None, w
             raise ValueError('configured writer route is only for text C1')
         route = copy_writer_route(writer_route)
         body = request_payload(route, {'system': messages['system'], 'user': messages['task'],
-            'images': [_data_uri(asset) for asset in attachments], 'visual_essential': bool(attachments)})
+            'images': list(image_urls), 'visual_essential': bool(attachments)})
         return {'endpoint': route.endpoint, 'body': body, 'timeout': route.timeout_seconds,
                 'writer_route': route.model_dump(mode='json')}
+    content = [{'type': 'text', 'text': messages['task']}]
+    for index, (asset, url) in enumerate(zip(attachments, image_urls, strict=True), 1):
+        content.append({'type': 'text', 'text': f"Image {index}: asset_ref={asset['asset_ref']}; role={asset['role']}"})
+        content.append({'type': 'image_url', 'image_url': {'url': url}})
     body = {
         'model': TEXT_MODEL,
         'messages': [
@@ -111,6 +130,116 @@ def build_text_request(pack, stage, data, *, attachments=(), instruction=None, w
                      'max_price': {'prompt': 2.5, 'completion': 10.0}},
     }
     return {'endpoint': OPENROUTER_URL, 'body': body, 'timeout': 140}
+
+
+def _stage_fact_list(stage, payload):
+    if stage == 'C1' and isinstance(payload, dict) and isinstance(payload.get('fact_items'), list):
+        return payload['fact_items']
+    if stage in {'G0', 'G1'} and isinstance(payload, dict) and isinstance(payload.get('facts'), list):
+        return payload['facts']
+    if (stage == 'E1' and isinstance(payload, dict) and isinstance(payload.get('handoff'), dict)
+            and isinstance(payload['handoff'].get('fact_items'), list)):
+        return payload['handoff']['fact_items']
+    return None
+
+
+def _fit_text_stage_data(pack, stage, data, *, attachments, instruction, writer_route, max_template_bytes):
+    """Fit serialized stage input under _MAX_TEMPLATE_BYTES without mutating caller data
+    or losing source identities, source_refs, or snapshot_hash citations."""
+    placeholder_urls = [_MARKER + str(index) for index in range(len(attachments))]
+
+    def template_size(candidate_data, *, compact):
+        built = _assemble_text_body(
+            pack, stage, candidate_data, attachments=attachments, image_urls=placeholder_urls,
+            instruction=instruction, writer_route=writer_route, compact=compact,
+        )
+        return len(json.dumps(built['body'], ensure_ascii=False).encode())
+
+    if template_size(data, compact=False) <= max_template_bytes:
+        return data, False
+    if template_size(data, compact=True) <= max_template_bytes:
+        return data, True
+
+    base_facts = _stage_fact_list(stage, data)
+    if base_facts is None:
+        return data, True
+
+    def with_bounded_facts(source_data, cap, *, slim=False, protect_assignment=True):
+        candidate = copy.deepcopy(source_data)
+        target_facts = _stage_fact_list(stage, candidate)
+        for index, fact in enumerate(target_facts):
+            if not isinstance(fact, dict):
+                continue
+            item = {k: v for k, v in fact.items() if k in _ESSENTIAL_FACT_KEYS} if slim else fact
+            passage = item.get('supporting_passage')
+            is_assignment = protect_assignment and item.get('edition_role') == "today's assignment"
+            if isinstance(passage, str) and not is_assignment:
+                trimmed, changed = _truncate_utf8(passage, cap)
+                if changed:
+                    item['supporting_passage'] = trimmed
+                    item['passage_truncated'] = True
+            target_facts[index] = item
+        return candidate
+
+    def search_cap(source_data, *, slim=False, protect_assignment=True):
+        facts = _stage_fact_list(stage, source_data) or ()
+        max_len = max(
+            (len(item['supporting_passage'].encode('utf-8'))
+             for item in facts if isinstance(item, dict) and isinstance(item.get('supporting_passage'), str)),
+            default=0,
+        )
+        if template_size(with_bounded_facts(source_data, 0, slim=slim, protect_assignment=protect_assignment), compact=True) > max_template_bytes:
+            return None
+        low, high = 0, max_len
+        while low < high:
+            mid = (low + high + 1) // 2
+            if template_size(with_bounded_facts(source_data, mid, slim=slim, protect_assignment=protect_assignment), compact=True) <= max_template_bytes:
+                low = mid
+            else:
+                high = mid - 1
+        return with_bounded_facts(source_data, low, slim=slim, protect_assignment=protect_assignment)
+
+    for slim, protect in ((False, True), (False, False), (True, True), (True, False)):
+        fitted = search_cap(data, slim=slim, protect_assignment=protect)
+        if fitted is not None:
+            return fitted, True
+
+    # Secondary trimming only for non-C1 stages (G0/G1/E1 are never parsed by _saved_c1).
+    trimmed_base = copy.deepcopy(data)
+    if stage == 'E1' and isinstance(trimmed_base.get('handoff'), dict):
+        handoff = trimmed_base['handoff']
+        if isinstance(handoff.get('voice'), dict) and isinstance(handoff['voice'].get('instructions'), str):
+            handoff['voice'] = {**handoff['voice'], 'instructions': ''}
+        fitted = search_cap(trimmed_base, slim=True, protect_assignment=False)
+        if fitted is not None:
+            return fitted, True
+    if stage == 'G1' and isinstance(trimmed_base.get('source_discovery'), dict):
+        sd = trimmed_base['source_discovery']
+        trimmed_base['source_discovery'] = {
+            k: v for k, v in sd.items() if k in {'search_status', 'queries', 'search_requests'}
+        }
+        fitted = search_cap(trimmed_base, slim=True, protect_assignment=False)
+        if fitted is not None:
+            return fitted, True
+    return with_bounded_facts(trimmed_base, 0, slim=True, protect_assignment=False), True
+
+
+def build_text_request(pack, stage, data, *, attachments=(), instruction=None, writer_route=None,
+                       max_template_bytes=None):
+    if stage not in {'C1', 'G0', 'G1', 'E1'}:
+        raise ValueError('Not a Graphics language-model stage')
+    if len(attachments) > 12:
+        raise ValueError('Too many image attachments')
+    image_urls = [_data_uri(asset) for asset in attachments]
+    cap = _MAX_TEMPLATE_BYTES if max_template_bytes is None else max_template_bytes
+    bounded_data, compact = _fit_text_stage_data(
+        pack, stage, data, attachments=attachments, instruction=instruction,
+        writer_route=writer_route, max_template_bytes=cap,
+    )
+    return _assemble_text_body(
+        pack, stage, bounded_data, attachments=attachments, image_urls=image_urls,
+        instruction=instruction, writer_route=writer_route, compact=compact,
+    )
 
 
 def build_image_request(pack, stage, treatment, assets):
