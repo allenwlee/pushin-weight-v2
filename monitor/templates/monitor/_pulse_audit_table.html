@@ -1,5 +1,5 @@
 <section id="pulse-audit" class="panel account-section" aria-labelledby="pulse-audit-title" data-pulse-audit>
-  <h2 id="pulse-audit-title">Pulse Audit Table</h2>
+  <h2 id="pulse-audit-title">Product Release Audit</h2>
   <p class="muted" data-pulse-health-strip>
     Last dossier: <strong>{{ pulse_audit.health.last_dossier_age }}</strong>
     · 24h created: <strong>{{ pulse_audit.health.count_24h }}{% if pulse_audit.health.capped_24h %}+{% endif %}</strong>
@@ -19,71 +19,61 @@
     <input type="hidden" name="section" value="product-release">
     <input type="hidden" name="locale" value="{{ active_locale }}">
     <input type="hidden" name="pulse_filter" value="{{ pulse_audit.active_filter }}">
-    <label>Search Pulse cards (name, product, brand, or dossier ID)
-      <input type="search" name="pulse_q" value="{{ pulse_audit.query }}" placeholder="e.g. Qwen, claude, or UUID prefix">
+    <label>Search
+      <input type="search" name="pulse_q" value="{{ pulse_audit.query }}" placeholder="name, product, brand, or dossier ID">
     </label>
     <button type="submit" class="approve">Filter</button>
   </form>
 
-  <div class="table-scroll">
+  <div class="table-scroll pulse-audit-scroll">
     <table class="pulse-audit-table">
       <thead>
         <tr>
-          <th>Dates (UTC)</th>
-          <th>Product / Family / Brand / Co</th>
-          <th>Product Details</th>
+          <th>Created</th>
+          <th>Discovered</th>
+          <th>Supported Date</th>
+          <th>Date Kind</th>
+          <th>Card</th>
+          <th>Product</th>
+          <th>Family</th>
+          <th>Brand</th>
+          <th>Company</th>
+          <th>Type</th>
+          <th>Access</th>
+          <th>Description</th>
           <th>Sources</th>
-          <th>Novelty &amp; State</th>
-          <th>Chart &amp; Providers</th>
+          <th>Novelty</th>
+          <th>State</th>
+          <th>Chart</th>
+          <th>Providers</th>
           <th>Flags</th>
         </tr>
       </thead>
       <tbody>
         {% for row in pulse_audit.rows %}
         <tr data-pulse-audit-row="{{ row.id }}">
-          <td>
-            <div><span class="muted">Created:</span> {{ row.created_at|date:"Y-m-d H:i" }}</div>
-            <div><span class="muted">Discovered:</span> {{ row.first_seen_at|date:"Y-m-d H:i" }}</div>
-            <div><span class="muted">Supported:</span> {% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }} <span class="muted">({{ row.supported_date_kind }})</span>{% else %}<span class="muted">pending</span>{% endif %}</div>
-          </td>
-          <td>
-            <div><strong><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a></strong> <span class="muted">({{ row.short_id }})</span></div>
-            <div><span class="muted">Product:</span> {% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}{% if row.product_key %} · {{ row.product_key }}{% endif %}]</span>{% else %}<span class="muted">pending</span>{% endif %}</div>
-            <div><span class="muted">Family:</span> {{ row.family|default:"—" }}</div>
-            <div><span class="muted">Brand:</span> {{ row.brand|default:"—" }} · <span class="muted">Co:</span> {% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</div>
-          </td>
-          <td>
-            <div><span class="muted">Type:</span> {{ row.product_type }}</div>
-            {% if row.access_channels %}<div><span class="muted">Access:</span> {{ row.access_channels|join:", " }}</div>{% endif %}
-            {% if row.description %}<div class="muted">{{ row.description }}</div>{% endif %}
-          </td>
-          <td>
-            <div><a href="{% url 'pulse_sources' row.id %}?locale={{ active_locale }}">{{ row.sources_count }} source{% if row.sources_count != 1 %}s{% endif %}</a></div>
-            {% for src in row.sources %}
-              <div class="muted">{% if src.post_id %}<a href="{% url 'post_detail' src.post_id %}">{{ src.label }}</a>{% else %}{{ src.label }}{% endif %}</div>
-            {% endfor %}
-          </td>
-          <td>
-            <div><span class="muted">Novelty:</span> {{ row.novelty }}</div>
-            <div><span class="muted">Review:</span> {{ row.review_state }}</div>
-            <div><span class="muted">Intake:</span> {{ row.intake_outcome }}</div>
-            {% if row.merged_into %}<div><span class="muted">Merged →</span> {{ row.merged_into }}</div>{% endif %}
-          </td>
-          <td>
-            <div><strong>{% if row.can_open_chart %}Chart: ✓{% else %}Chart: —{% endif %}</strong></div>
-            <div class="muted">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}no providers{% endif %}</div>
-          </td>
-          <td>
-            {% if row.flags %}
-              <span class="pulse-flags">{{ row.flags|join:", " }}</span>
-            {% else %}
-              <span class="muted">OK</span>
-            {% endif %}
-          </td>
+          <td class="nowrap">{{ row.created_at|date:"Y-m-d H:i" }}</td>
+          <td class="nowrap">{{ row.first_seen_at|date:"Y-m-d H:i" }}</td>
+          <td class="nowrap">{% if row.supported_date %}{{ row.supported_date|date:"Y-m-d" }}{% else %}—{% endif %}</td>
+          <td class="nowrap muted">{{ row.supported_date_kind|default:"—" }}</td>
+          <td class="nowrap"><a href="{% url 'pulse_detail' row.id %}?locale={{ active_locale }}">{{ row.name }}</a> <span class="muted">({{ row.short_id }})</span></td>
+          <td class="nowrap">{% if row.product_name %}{{ row.product_name }} <span class="muted">[{{ row.product_identity_state }}]</span>{% else %}—{% endif %}</td>
+          <td class="nowrap">{{ row.family|default:"—" }}</td>
+          <td class="nowrap">{{ row.brand|default:"—" }}</td>
+          <td class="nowrap">{% if row.companies %}{{ row.companies|join:", " }}{% else %}—{% endif %}</td>
+          <td class="nowrap">{{ row.product_type }}</td>
+          <td class="nowrap">{% if row.access_channels %}{{ row.access_channels|join:", " }}{% else %}—{% endif %}</td>
+          <td class="desc-col muted">{{ row.description|default:"—" }}</td>
+          <td class="nowrap"><a href="{% url 'pulse_sources' row.id %}?locale={{ active_locale }}">{{ row.sources_count }}</a>{% if row.sources %} · {% for src in row.sources %}{% if src.post_id %}<a href="{% url 'post_detail' src.post_id %}">{{ src.label }}</a>{% else %}{{ src.label }}{% endif %}{% if not forloop.last %}, {% endif %}{% endfor %}{% endif %}</td>
+          <td class="nowrap">{{ row.novelty }}</td>
+          <td class="nowrap">{{ row.review_state }}{% if row.intake_outcome != "—" %} / {{ row.intake_outcome }}{% endif %}{% if row.merged_into %} → {{ row.merged_into }}{% endif %}</td>
+          <td class="nowrap">{% if row.can_open_chart %}✓{% else %}—{% endif %}</td>
+          <td class="nowrap muted">{% if row.providers %}{{ row.providers|join:" · " }}{% else %}—{% endif %}</td>
+          <td class="nowrap">{% if row.flags %}<span class="pulse-flags">{{ row.flags|join:", " }}</span>{% else %}<span class="muted">OK</span>{% endif %}</td>
         </tr>
         {% empty %}
         <tr>
-          <td colspan="7" class="muted">No Pulse cards match this filter.</td>
+          <td colspan="18" class="muted">No Pulse cards match this filter.</td>
         </tr>
         {% endfor %}
       </tbody>

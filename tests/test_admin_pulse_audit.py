@@ -211,13 +211,35 @@ def test_admin_pulse_audit_table_filters_and_bounded_queries():
     assert 'data-admin-section="product-release"' in html
     assert 'data-admin-section="canary"' in html
     assert 'data-pulse-audit' in html
+    assert 'pulse-audit-scroll' in html
     assert 'data-pulse-health-strip' in html
     assert "DeepSeek V4.1 Flash" in html
     assert "deepseek_ai" in html
     assert "Fast reasoning model with open weights." in html
-    assert "Chart: ✓" in html
+    assert "✓" in html
     assert "HF" in html
     assert "Legacy Flood Model 0" not in html
+    for col_header in (
+        "<th>Created</th>",
+        "<th>Discovered</th>",
+        "<th>Supported Date</th>",
+        "<th>Date Kind</th>",
+        "<th>Card</th>",
+        "<th>Product</th>",
+        "<th>Family</th>",
+        "<th>Brand</th>",
+        "<th>Company</th>",
+        "<th>Type</th>",
+        "<th>Access</th>",
+        "<th>Description</th>",
+        "<th>Sources</th>",
+        "<th>Novelty</th>",
+        "<th>State</th>",
+        "<th>Chart</th>",
+        "<th>Providers</th>",
+        "<th>Flags</th>",
+    ):
+        assert col_header in html, f"Missing flat column header: {col_header}"
 
     # Verify /admin?section=canary renders live queue health & logs links cleanly.
     with override_settings(
